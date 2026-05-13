@@ -1,0 +1,19 @@
+#goal 
+int8 arm_side                                   # 0=LEFT_ARM,  1=RIGHT_ARM
+uint8 cycles                                    # number of action
+int32 lift_angle                                # shoulder pitch to lift the arm (deg)
+int32 extend_angle                              # shoulder yaw to move arm outward (deg)
+int32 roll_angle                                # shoulder roll to roll arm (deg)
+int32 elbow_angle                               # elbow bend baseline (deg)
+float32 period_sec                              # period for one left-right cycle
+
+---
+#result
+bool success
+string message
+
+---
+# feedback
+float32 progress                                  # 0.0 ~ 1.0
+uint8 cycle_index
+uint8 cycle_total

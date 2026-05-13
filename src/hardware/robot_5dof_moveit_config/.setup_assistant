@@ -1,0 +1,25 @@
+moveit_setup_assistant_config:
+  urdf:
+    package: robot_5dof_description
+    relative_path: urdf/robot_5dof.urdf
+  srdf:
+    relative_path: config/robot_5dof.srdf
+  package_settings:
+    author_name: WANG Lei
+    author_email: 22532028@zju.edu.cn
+    generated_timestamp: 1772883911
+  control_xacro:
+    command:
+      - position
+    state:
+      - position
+      - velocity
+  modified_urdf:
+    xacros:
+      - control_xacro
+  control_xacro:
+    command:
+      - position
+    state:
+      - position
+      - velocity

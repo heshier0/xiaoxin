@@ -1,0 +1,1365 @@
+/*
+ * Copyright 2016 The Cartographer Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "cartographer/mapping/internal/2d/pose_graph_2d.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstdio>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <ctime>
+#include <sstream>
+#include <string>
+#include <fstream>
+#include <algorithm>
+
+#include "Eigen/Eigenvalues"
+#include "cartographer/common/make_unique.h"
+#include "cartographer/common/math.h"
+#include "cartographer/mapping/proto/pose_graph/constraint_builder_options.pb.h"
+#include "cartographer/mapping/internal/2d/scan_matching/fast_correlative_scan_matcher_2d.h"
+#include "cartographer/sensor/compressed_point_cloud.h"
+#include "cartographer/sensor/internal/voxel_filter.h"
+#include "glog/logging.h"
+
+#include "cartographer/mapping/2d/probability_grid.h"
+#include "cartographer/mapping/2d/xy_index.h"
+#include "cartographer/mapping/probability_values.h"
+
+namespace cartographer {
+namespace mapping {
+
+PoseGraph2D::PoseGraph2D(
+    const proto::PoseGraphOptions& options,
+    std::unique_ptr<optimization::OptimizationProblem2D> optimization_problem,
+    common::ThreadPool* thread_pool)
+    : options_(options),
+      real_time_correlative_scan_matcher_(CreateRelocalizationCSMOptions()),
+      // ceres_scan_matcher_(CreateRelocalizationCeresOptions())
+      optimization_problem_(std::move(optimization_problem)),
+      constraint_builder_(options_.constraint_builder_options(), thread_pool) {}
+
+PoseGraph2D::~PoseGraph2D() {
+  WaitForAllComputations();
+  common::MutexLocker locker(&mutex_);
+  CHECK(work_queue_ == nullptr);
+}
+
+// 创建开机重定位用的 CSM 配置。这里只用于新轨迹第一帧，不参与常规局部跟踪。
+scan_matching::proto::RealTimeCorrelativeScanMatcherOptions 
+PoseGraph2D::CreateRelocalizationCSMOptions() {
+  scan_matching::proto::RealTimeCorrelativeScanMatcherOptions csm_options;
+  
+  // 常规实时 CSM 不适合做全地图搜索，开机重定位使用 FastCSM。
+  // 保留一个小窗口作为成员初始化参数，避免误用于宽范围暴力搜索。
+  csm_options.set_linear_search_window(1.0);
+  csm_options.set_angular_search_window(M_PI / 2.0);
+  csm_options.set_translation_delta_cost_weight(0.0);
+  csm_options.set_rotation_delta_cost_weight(0.0);
+  
+  return csm_options;
+}
+
+std::vector<SubmapId> PoseGraph2D::InitializeGlobalSubmapPoses(
+    const int trajectory_id, const common::Time time,
+    const std::vector<std::shared_ptr<const Submap2D>>& insertion_submaps) {
+  CHECK(!insertion_submaps.empty());
+  const auto& submap_data = optimization_problem_->submap_data();
+  if (insertion_submaps.size() == 1) {
+    // If we don't already have an entry for the first submap, add one.
+    if (submap_data.SizeOfTrajectoryOrZero(trajectory_id) == 0) {
+      if (initial_trajectory_poses_.count(trajectory_id) > 0) {
+        trajectory_connectivity_state_.Connect(
+            trajectory_id,
+            initial_trajectory_poses_.at(trajectory_id).to_trajectory_id, time);
+      }
+      optimization_problem_->AddSubmap(
+          trajectory_id,
+          transform::Project2D(ComputeLocalToGlobalTransform(
+                                   global_submap_poses_, trajectory_id) *
+                               insertion_submaps[0]->local_pose()));
+    }
+    CHECK_EQ(1, submap_data.SizeOfTrajectoryOrZero(trajectory_id));
+    const SubmapId submap_id{trajectory_id, 0};
+    CHECK(submap_data_.at(submap_id).submap == insertion_submaps.front());
+    return {submap_id};
+  }
+  CHECK_EQ(2, insertion_submaps.size());
+  const auto end_it = submap_data.EndOfTrajectory(trajectory_id);
+  CHECK(submap_data.BeginOfTrajectory(trajectory_id) != end_it);
+  const SubmapId last_submap_id = std::prev(end_it)->id;
+  if (submap_data_.at(last_submap_id).submap == insertion_submaps.front()) {
+    // In this case, 'last_submap_id' is the ID of
+    // 'insertions_submaps.front()' and 'insertions_submaps.back()' is new.
+    const auto& first_submap_pose = submap_data.at(last_submap_id).global_pose;
+    optimization_problem_->AddSubmap(
+        trajectory_id,
+        first_submap_pose *
+            constraints::ComputeSubmapPose(*insertion_submaps[0]).inverse() *
+            constraints::ComputeSubmapPose(*insertion_submaps[1]));
+    return {last_submap_id,
+            SubmapId{trajectory_id, last_submap_id.submap_index + 1}};
+  }
+  CHECK(submap_data_.at(last_submap_id).submap == insertion_submaps.back());
+  const SubmapId front_submap_id{trajectory_id,
+                                 last_submap_id.submap_index - 1};
+  CHECK(submap_data_.at(front_submap_id).submap == insertion_submaps.front());
+  return {front_submap_id, last_submap_id};
+}
+
+ProbabilityGrid* PoseGraph2D::GetGlobalGrid() {
+  if(global_grid_ != nullptr) {
+    return global_grid_.get();
+  }
+  LOG(INFO) << "Starting global map stitching (Simplified)...";
+  // 1. Copy the submap pointers and poses we need under the mutex to avoid
+  // data races, then release the lock for the heavy work below.
+  std::vector<std::pair<std::shared_ptr<const Submap2D>, transform::Rigid2d>>
+      submaps_to_stitch;
+  {
+    common::MutexLocker locker(&mutex_);
+    for (int trajectory_id : frozen_trajectories_) {
+      if (submap_data_.SizeOfTrajectoryOrZero(trajectory_id) > 0) {
+        for (const auto& submap_id_data : submap_data_.trajectory(trajectory_id)) {
+          if (global_submap_poses_.Contains(submap_id_data.id)) {
+            auto submap_ptr =
+                std::dynamic_pointer_cast<const Submap2D>(
+                    submap_id_data.data.submap);
+            if (submap_ptr) {
+              submaps_to_stitch.emplace_back(
+                  submap_ptr, global_submap_poses_.at(submap_id_data.id).global_pose);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // If nothing to stitch, skip and return the original pose.
+  if (submaps_to_stitch.empty()) {
+    LOG(WARNING) << "No submaps found for stitching; skipping.";
+    return nullptr;
+  }
+
+  // 2. Compute Global Bounding Box and determine resolution.
+  double resolution = 0.05;
+  Eigen::AlignedBox2d global_bbox;
+  bool first_submap = true;
+  for (const auto& pair : submaps_to_stitch) {
+    const auto& submap_ptr = pair.first;
+    if (!submap_ptr) continue;
+    if (first_submap) {
+      resolution = submap_ptr->grid()->limits().resolution();
+      first_submap = false;
+    }
+    const auto& limits = submap_ptr->grid()->limits();
+    const double width = limits.cell_limits().num_x_cells * limits.resolution();
+    const double height = limits.cell_limits().num_y_cells * limits.resolution();
+    // Corners in local submap frame.
+    std::vector<Eigen::Vector2d> corners;
+    corners.push_back(limits.max());
+    corners.push_back(limits.max() - Eigen::Vector2d(width, 0));
+    corners.push_back(limits.max() - Eigen::Vector2d(0, height));
+    corners.push_back(limits.max() - Eigen::Vector2d(width, height));
+    const transform::Rigid2d global_pose = pair.second;
+    const transform::Rigid2d global_from_local = global_pose * transform::Project2D(submap_ptr->local_pose()).inverse();
+    for (const auto& corner : corners) {
+      global_bbox.extend(global_from_local * corner);
+    }
+  }
+
+  // 3. Create a local Global Grid for this call (do not store on the class).
+  const double grid_width = global_bbox.sizes().x();
+  const double grid_height = global_bbox.sizes().y();
+  const int num_x = std::max(1, static_cast<int>(std::ceil(grid_width / resolution)));
+  const int num_y = std::max(1, static_cast<int>(std::ceil(grid_height / resolution)));
+  MapLimits global_limits(resolution, global_bbox.max(), CellLimits(num_x, num_y));
+  global_grid_ = std::make_unique<ProbabilityGrid>(global_limits);
+
+  // 4. Paint Submaps onto the local global grid.
+  int valid_cells = 0;
+  for (const auto& pair : submaps_to_stitch) {
+      const auto& submap_ptr = pair.first;
+      const transform::Rigid2d global_pose = pair.second;
+      if (!submap_ptr) continue;
+
+    LOG(INFO) << "Global pose: " << global_pose.DebugString();
+    LOG(INFO) << "Local pose: " << submap_ptr->local_pose().DebugString();
+
+      const transform::Rigid2d global_from_local = global_pose * transform::Project2D(submap_ptr->local_pose()).inverse();
+
+      const ProbabilityGrid* local_grid = static_cast<const ProbabilityGrid*>(submap_ptr->grid());
+      const auto& local_limits = local_grid->limits();
+
+      for (const Eigen::Array2i& cell : XYIndexRangeIterator(local_limits.cell_limits())) {
+          if (!local_grid->IsKnown(cell)) continue;
+
+          // 1. 正确计算cell坐标（世界坐标系）
+          Eigen::Vector2d global_point = global_from_local * local_limits.GetCellPoint(cell).cast<double>();
+          
+          // 2. 转到全局栅格索引
+          const Eigen::Array2i global_idx = global_limits.GetCellIndex(global_point.cast<float>());
+          if (!global_limits.Contains(global_idx)) {
+            continue;
+          }
+
+          valid_cells++;
+
+          // 3 submap中的概率值
+          float probability = local_grid->GetProbability(cell);
+          probability = std::max(0.1f, std::min(probability, 0.9f));  // 限制极值，让重叠区域更容易融合
+
+          // 4. 取最大占据概率（或者采用Bayesian融合）
+          if (!global_grid_->IsKnown(global_idx)) {
+              global_grid_->SetProbability(global_idx, probability);
+          } else {
+              float existing = global_grid_->GetProbability(global_idx);
+              float odds_product = Odds(existing) * Odds(probability);
+              float fused_probability = ClampProbability(ProbabilityFromOdds(odds_product));
+              global_grid_->SetProbability(global_idx, fused_probability);
+          }
+      }
+  }
+  LOG(INFO) << "Stitching completed with " << valid_cells << " valid cells.";
+  // Optional debug PGM: set env CARTO_DEBUG_SAVE_STITCHED_GRID to a writable directory.
+  const char* debug_dir = std::getenv("CARTO_DEBUG_SAVE_STITCHED_GRID");
+  if (debug_dir != nullptr && debug_dir[0] != '\0' && global_grid_ != nullptr) {
+    auto* prob_grid = global_grid_.get();
+    if (prob_grid) {
+      const MapLimits& limits = prob_grid->limits();
+      const CellLimits& cell_limits = limits.cell_limits();
+      const int num_x = cell_limits.num_x_cells;
+      const int num_y = cell_limits.num_y_cells;
+      std::ostringstream fname;
+      fname << debug_dir << "/test_global_grid_stitched.pgm";
+      std::ofstream ofs(fname.str(), std::ios::binary);
+      if (ofs) {
+        ofs << "P5\n" << num_y << " " << num_x << "\n255\n";
+        for (int x = 0; x < num_x; ++x) {
+          for (int y = 0; y < num_y; ++y) {
+            Eigen::Array2i xy_index(x, y);
+            unsigned char pixel = 127;
+            if (prob_grid->IsKnown(xy_index)) {
+              const float p = prob_grid->GetProbability(xy_index);
+              const int v = static_cast<int>(std::round(std::min(1.f, std::max(0.f, 1.0f - p)) * 255.f));
+              pixel = static_cast<unsigned char>(v);
+            }
+            ofs.write(reinterpret_cast<const char*>(&pixel), 1);
+          }
+        }
+        ofs.close();
+        LOG(INFO) << "Saved stitched global grid image to: " << fname.str();
+      } else {
+        LOG(WARNING) << "Failed to open file for writing global grid image: " << fname.str();
+      }
+    }
+  }
+  return global_grid_.get();
+}
+
+transform::Rigid3d PoseGraph2D::search_traj_initial_pose(const transform::Rigid3d origin_pose, std::shared_ptr<const TrajectoryNode::Data> constant_data) {
+  GetGlobalGrid();
+  if (global_grid_ == nullptr) {
+    LOG(WARNING) << "Global grid is unavailable during relocalization. Keeping origin pose.";
+    return origin_pose;
+  }
+  if (constant_data->filtered_gravity_aligned_point_cloud.empty()) {
+    LOG(WARNING) << "Initial relocalization point cloud is empty. Keeping origin pose.";
+    return origin_pose;
+  }
+
+  constexpr double kProbeInitialRelocalizationScore = 0.0;
+  // Dedicated threshold for first-scan relocalization (not loop-closure min_score).
+  constexpr double kMinInitialRelocalizationScoreFloor = 0.40;
+  constexpr double kLocalLinearSearchWindow = 1.20;
+  constexpr double kLocalAngularSearchWindow = M_PI / 4.0;
+  constexpr double kMaxAcceptedCorrectionDistance = 1.50;
+  constexpr double kMaxAcceptedCorrectionYaw = M_PI / 3.0;
+
+  const double min_initial_relocalization_score = kMinInitialRelocalizationScoreFloor;
+
+  scan_matching::proto::FastCorrelativeScanMatcherOptions2D fast_options;
+  fast_options.set_linear_search_window(kLocalLinearSearchWindow);
+  fast_options.set_angular_search_window(kLocalAngularSearchWindow);
+  fast_options.set_branch_and_bound_depth(7);
+  scan_matching::FastCorrelativeScanMatcher2D fast_matcher(
+      *global_grid_, fast_options);
+
+  const auto origin_pose_2d = transform::Project2D(origin_pose);
+  transform::Rigid2d pose_estimate = origin_pose_2d;
+  const float origin_score = fast_matcher.ScorePose(
+      origin_pose_2d, constant_data->filtered_gravity_aligned_point_cloud);
+  float score = 0.f;
+  const bool matched = fast_matcher.Match(
+      origin_pose_2d,
+      constant_data->filtered_gravity_aligned_point_cloud,
+      kProbeInitialRelocalizationScore,
+      &score,
+      &pose_estimate);
+
+  const double correction_distance =
+      (pose_estimate.translation() - origin_pose_2d.translation()).norm();
+  const double correction_yaw = std::abs(common::NormalizeAngleDifference(
+      pose_estimate.rotation().angle() - origin_pose_2d.rotation().angle()));
+
+  LOG(INFO) << "Local initial relocalization score: " << score
+            << " matched: " << matched
+            << " origin_score: " << origin_score
+            << " correction_distance: " << correction_distance
+            << " correction_yaw: " << correction_yaw
+            << " Pose: " << pose_estimate;
+
+  if (matched && score >= min_initial_relocalization_score &&
+      correction_distance <= kMaxAcceptedCorrectionDistance &&
+      correction_yaw <= kMaxAcceptedCorrectionYaw) {
+      LOG(INFO) << "Accepted initial local relocalization pose with score "
+                << score << ", origin score " << origin_score
+                << ", min score " << min_initial_relocalization_score;
+      return transform::Embed3D(pose_estimate);
+  }
+
+  LOG(WARNING) << "Rejected initial local relocalization pose: matched="
+               << matched << ", score=" << score
+               << ", min_score=" << min_initial_relocalization_score
+               << ", correction_distance=" << correction_distance
+               << ", correction_yaw=" << correction_yaw
+               << ". Keeping origin pose.";
+  return origin_pose;
+}
+
+NodeId PoseGraph2D::AddNode(
+    std::shared_ptr<const TrajectoryNode::Data> constant_data,
+    const int trajectory_id,
+    const std::vector<std::shared_ptr<const Submap2D>>& insertion_submaps) {
+      
+  if(trajectory_id >= 1 && trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id) == 0) {
+    initial_trajectory_poses_[trajectory_id].relative_pose = search_traj_initial_pose(initial_trajectory_poses_[trajectory_id].relative_pose, constant_data);
+  }
+  
+  transform::Rigid3d optimized_pose(
+          GetLocalToGlobalTransform(trajectory_id) * constant_data->local_pose);
+      
+  common::MutexLocker locker(&mutex_);
+  AddTrajectoryIfNeeded(trajectory_id);
+  const NodeId node_id = trajectory_nodes_.Append(
+      trajectory_id, TrajectoryNode{constant_data, optimized_pose});
+  ++num_trajectory_nodes_;
+
+  // Test if the 'insertion_submap.back()' is one we never saw before.
+  // 获取子图指针
+  if (submap_data_.SizeOfTrajectoryOrZero(trajectory_id) == 0 ||
+      std::prev(submap_data_.EndOfTrajectory(trajectory_id))->data.submap !=
+          insertion_submaps.back()) {
+    // We grow 'submap_data_' as needed. This code assumes that the first
+    // time we see a new submap is as 'insertion_submaps.back()'.
+    const SubmapId submap_id =
+        submap_data_.Append(trajectory_id, InternalSubmapData());
+    LOG(INFO) << "Adding submap to PoseGraph" << submap_id;
+    submap_data_.at(submap_id).submap = insertion_submaps.back();
+  }
+
+  // We have to check this here, because it might have changed by the time we
+  // execute the lambda.
+  const bool newly_finished_submap = insertion_submaps.front()->finished();
+  AddWorkItem([=]() REQUIRES(mutex_) {
+    ComputeConstraintsForNode(node_id, insertion_submaps,
+                              newly_finished_submap);
+  });
+  return node_id;
+}
+
+void PoseGraph2D::AddWorkItem(const std::function<void()>& work_item) {
+  if (work_queue_ == nullptr) {
+    work_item();
+  } else {
+    work_queue_->push_back(work_item);
+  }
+}
+
+void PoseGraph2D::AddTrajectoryIfNeeded(const int trajectory_id) {
+  num_trajectories_ = std::max(num_trajectories_, trajectory_id + 1);
+  if (global_localization_samplers_.count(trajectory_id) > 0) {
+     return;
+  }
+
+  // 1. 识别并彻底删除所有“非冻结”轨迹（包括上一条同 ID 的残留、同层其他失败尝试）
+  std::set<int> trajectories_to_clear;
+  // 检查已有的所有子图
+  for (const auto& submap_id_data : submap_data_) {
+    if (frozen_trajectories_.count(submap_id_data.id.trajectory_id) == 0) {
+      trajectories_to_clear.insert(submap_id_data.id.trajectory_id);
+    }
+  }
+
+  if (!trajectories_to_clear.empty()) {
+    LOG(INFO) << "Performing deep cleanup of " << trajectories_to_clear.size() << " non-frozen trajectories.";
+    for (int itid : trajectories_to_clear) {
+      ClearTrajectoryData(itid);
+    }
+  }
+
+  // 2. 初始化新轨迹或重置采样器
+  trajectory_connectivity_state_.Add(trajectory_id);
+  global_localization_samplers_[trajectory_id] =
+      common::make_unique<common::FixedRatioSampler>(
+          options_.global_sampling_ratio());
+}
+
+void PoseGraph2D::AddImuData(const int trajectory_id,
+                             const sensor::ImuData& imu_data) {
+  common::MutexLocker locker(&mutex_);
+  AddWorkItem([=]() REQUIRES(mutex_) {
+    optimization_problem_->AddImuData(trajectory_id, imu_data);
+  });
+}
+
+void PoseGraph2D::AddOdometryData(const int trajectory_id,
+                                  const sensor::OdometryData& odometry_data) {
+  common::MutexLocker locker(&mutex_);
+  AddWorkItem([=]() REQUIRES(mutex_) {
+    optimization_problem_->AddOdometryData(trajectory_id, odometry_data);
+  });
+}
+
+void PoseGraph2D::AddFixedFramePoseData(
+    const int trajectory_id,
+    const sensor::FixedFramePoseData& fixed_frame_pose_data) {
+  LOG(FATAL) << "Not yet implemented for 2D.";
+}
+
+void PoseGraph2D::AddLandmarkData(int trajectory_id,
+                                  const sensor::LandmarkData& landmark_data)
+    EXCLUDES(mutex_) {
+  common::MutexLocker locker(&mutex_);
+  AddWorkItem([=]() REQUIRES(mutex_) {
+    for (const auto& observation : landmark_data.landmark_observations) {
+      landmark_nodes_[observation.id].landmark_observations.emplace_back(
+          LandmarkNode::LandmarkObservation{
+              trajectory_id, landmark_data.time,
+              observation.landmark_to_tracking_transform,
+              observation.translation_weight, observation.rotation_weight});
+    }
+  });
+}
+
+void PoseGraph2D::ComputeConstraint(const NodeId& node_id,
+                                    const SubmapId& submap_id) {
+  CHECK(submap_data_.at(submap_id).state == SubmapState::kFinished);
+
+  const common::Time node_time = GetLatestNodeTime(node_id, submap_id);
+  const common::Time last_connection_time =
+      trajectory_connectivity_state_.LastConnectionTime(
+          node_id.trajectory_id, submap_id.trajectory_id);
+  if (node_id.trajectory_id == submap_id.trajectory_id ||
+      node_time <
+          last_connection_time +
+              common::FromSeconds(
+                  options_.global_constraint_search_after_n_seconds())) {
+    // If the node and the submap belong to the same trajectory or if there
+    // has been a recent global constraint that ties that node's trajectory to
+    // the submap's trajectory, it suffices to do a match constrained to a
+    // local search window.
+    const transform::Rigid2d initial_relative_pose =
+        optimization_problem_->submap_data()
+            .at(submap_id)
+            .global_pose.inverse() *
+        optimization_problem_->node_data().at(node_id).global_pose_2d;
+    constraint_builder_.MaybeAddConstraint(
+        submap_id, submap_data_.at(submap_id).submap.get(), node_id,
+        trajectory_nodes_.at(node_id).constant_data.get(),
+        initial_relative_pose);
+  } else if (global_localization_samplers_[node_id.trajectory_id]->Pulse()) {
+    constraint_builder_.MaybeAddGlobalConstraint(
+        submap_id, submap_data_.at(submap_id).submap.get(), node_id,
+        trajectory_nodes_.at(node_id).constant_data.get());
+  }
+}
+
+void PoseGraph2D::ComputeConstraintsForOldNodes(const SubmapId& submap_id) {
+  const auto& submap_data = submap_data_.at(submap_id);
+  for (const auto& node_id_data : optimization_problem_->node_data()) {
+    const NodeId& node_id = node_id_data.id;
+    if (submap_data.node_ids.count(node_id) == 0) {
+      ComputeConstraint(node_id, submap_id);
+    }
+  }
+}
+
+// 和子图进行匹配，每增加一个node，都会计算约束，但是优化是optimize_every_n_nodes控制的
+void PoseGraph2D::ComputeConstraintsForNode(
+    const NodeId& node_id,
+    std::vector<std::shared_ptr<const Submap2D>> insertion_submaps,
+    const bool newly_finished_submap) {
+  const auto& constant_data = trajectory_nodes_.at(node_id).constant_data;
+  const std::vector<SubmapId> submap_ids = InitializeGlobalSubmapPoses(
+      node_id.trajectory_id, constant_data->time, insertion_submaps);
+  CHECK_EQ(submap_ids.size(), insertion_submaps.size());
+  const SubmapId matching_id = submap_ids.front();
+  const transform::Rigid2d local_pose_2d = transform::Project2D(
+      constant_data->local_pose *
+      transform::Rigid3d::Rotation(constant_data->gravity_alignment.inverse()));
+  const transform::Rigid2d global_pose_2d =
+      optimization_problem_->submap_data().at(matching_id).global_pose *
+      constraints::ComputeSubmapPose(*insertion_submaps.front()).inverse() *
+      local_pose_2d;
+  optimization_problem_->AddTrajectoryNode(
+      matching_id.trajectory_id,
+      optimization::NodeSpec2D{constant_data->time, local_pose_2d,
+                               global_pose_2d,
+                               constant_data->gravity_alignment});
+  for (size_t i = 0; i < insertion_submaps.size(); ++i) {
+    const SubmapId submap_id = submap_ids[i];
+    // Even if this was the last node added to 'submap_id', the submap will
+    // only be marked as finished in 'submap_data_' further below.
+    CHECK(submap_data_.at(submap_id).state == SubmapState::kActive);
+    submap_data_.at(submap_id).node_ids.emplace(node_id);
+    const transform::Rigid2d constraint_transform =
+        constraints::ComputeSubmapPose(*insertion_submaps[i]).inverse() *
+        local_pose_2d;
+    constraints_.push_back(Constraint{submap_id,
+                                      node_id,
+                                      {transform::Embed3D(constraint_transform),
+                                       options_.matcher_translation_weight(),
+                                       options_.matcher_rotation_weight()},
+                                      Constraint::INTRA_SUBMAP});
+  }
+
+  // 这里和已经结束的子图匹配
+  for (const auto& submap_id_data : submap_data_) {
+    if (submap_id_data.data.state == SubmapState::kFinished) {
+      CHECK_EQ(submap_id_data.data.node_ids.count(node_id), 0);
+      ComputeConstraint(node_id, submap_id_data.id);
+    }
+  }
+
+  if (newly_finished_submap) {
+    const SubmapId finished_submap_id = submap_ids.front();
+    InternalSubmapData& finished_submap_data =
+        submap_data_.at(finished_submap_id);
+    CHECK(finished_submap_data.state == SubmapState::kActive);
+    finished_submap_data.state = SubmapState::kFinished;
+    // We have a new completed submap, so we look into adding constraints for
+    // old nodes.
+    ComputeConstraintsForOldNodes(finished_submap_id);
+  }
+  constraint_builder_.NotifyEndOfNode();
+  ++num_nodes_since_last_loop_closure_;
+  CHECK(!run_loop_closure_);
+  if (options_.optimize_every_n_nodes() > 0 &&
+      num_nodes_since_last_loop_closure_ > options_.optimize_every_n_nodes()) {
+    DispatchOptimization();
+  }
+}
+
+void PoseGraph2D::DispatchOptimization() {
+  run_loop_closure_ = true;
+  // If there is a 'work_queue_' already, some other thread will take care.
+  if (work_queue_ == nullptr) {
+    work_queue_ = common::make_unique<std::deque<std::function<void()>>>();
+    constraint_builder_.WhenDone(
+        std::bind(&PoseGraph2D::HandleWorkQueue, this, std::placeholders::_1));
+  }
+}
+common::Time PoseGraph2D::GetLatestNodeTime(const NodeId& node_id,
+                                            const SubmapId& submap_id) const {
+  common::Time time = trajectory_nodes_.at(node_id).constant_data->time;
+  const InternalSubmapData& submap_data = submap_data_.at(submap_id);
+  if (!submap_data.node_ids.empty()) {
+    const NodeId last_submap_node_id =
+        *submap_data_.at(submap_id).node_ids.rbegin();
+    time = std::max(
+        time, trajectory_nodes_.at(last_submap_node_id).constant_data->time);
+  }
+  return time;
+}
+
+void PoseGraph2D::UpdateTrajectoryConnectivity(const Constraint& constraint) {
+  CHECK_EQ(constraint.tag, Constraint::INTER_SUBMAP);
+  const common::Time time =
+      GetLatestNodeTime(constraint.node_id, constraint.submap_id);
+  trajectory_connectivity_state_.Connect(constraint.node_id.trajectory_id,
+                                         constraint.submap_id.trajectory_id,
+                                         time);
+}
+
+void PoseGraph2D::HandleWorkQueue(
+    const constraints::ConstraintBuilder2D::Result& result) {
+  {
+    common::MutexLocker locker(&mutex_);
+    constraints_.insert(constraints_.end(), result.begin(), result.end());
+  }
+  RunOptimization();
+
+  if (global_slam_optimization_callback_) {
+    std::map<int, NodeId> trajectory_id_to_last_optimized_node_id;
+    std::map<int, SubmapId> trajectory_id_to_last_optimized_submap_id;
+    {
+      common::MutexLocker locker(&mutex_);
+      const auto& submap_data = optimization_problem_->submap_data();
+      const auto& node_data = optimization_problem_->node_data();
+      for (const int trajectory_id : node_data.trajectory_ids()) {
+        trajectory_id_to_last_optimized_node_id[trajectory_id] =
+            std::prev(node_data.EndOfTrajectory(trajectory_id))->id;
+        trajectory_id_to_last_optimized_submap_id[trajectory_id] =
+            std::prev(submap_data.EndOfTrajectory(trajectory_id))->id;
+      }
+    }
+    global_slam_optimization_callback_(
+        trajectory_id_to_last_optimized_submap_id,
+        trajectory_id_to_last_optimized_node_id);
+  }
+
+  common::MutexLocker locker(&mutex_);
+  for (const Constraint& constraint : result) {
+    UpdateTrajectoryConnectivity(constraint);
+  }
+  TrimmingHandle trimming_handle(this);
+  for (auto& trimmer : trimmers_) {
+    trimmer->Trim(&trimming_handle);
+  }
+  trimmers_.erase(
+      std::remove_if(trimmers_.begin(), trimmers_.end(),
+                     [](std::unique_ptr<PoseGraphTrimmer>& trimmer) {
+                       return trimmer->IsFinished();
+                     }),
+      trimmers_.end());
+
+  num_nodes_since_last_loop_closure_ = 0;
+  run_loop_closure_ = false;
+  while (!run_loop_closure_) {
+    if (work_queue_->empty()) {
+      work_queue_.reset();
+      return;
+    }
+    work_queue_->front()();
+    work_queue_->pop_front();
+  }
+  LOG(INFO) << "Remaining work items in queue: " << work_queue_->size();
+  // We have to optimize again.
+  constraint_builder_.WhenDone(
+      std::bind(&PoseGraph2D::HandleWorkQueue, this, std::placeholders::_1));
+}
+
+void PoseGraph2D::WaitForAllComputations() {
+  bool notification = false;
+  common::MutexLocker locker(&mutex_);
+  const int num_finished_nodes_at_start =
+      constraint_builder_.GetNumFinishedNodes();
+  while (!locker.AwaitWithTimeout(
+      [this]() REQUIRES(mutex_) {
+        return ((constraint_builder_.GetNumFinishedNodes() ==
+                 num_trajectory_nodes_) &&
+                !work_queue_);
+      },
+      common::FromSeconds(1.))) {
+    std::ostringstream progress_info;
+    progress_info << "Optimizing: " << std::fixed << std::setprecision(1)
+                  << 100. *
+                         (constraint_builder_.GetNumFinishedNodes() -
+                          num_finished_nodes_at_start) /
+                         (num_trajectory_nodes_ - num_finished_nodes_at_start)
+                  << "%...";
+    std::cout << "\r\x1b[K" << progress_info.str() << std::flush;
+  }
+  std::cout << "\r\x1b[KOptimizing: Done.     " << std::endl;
+  constraint_builder_.WhenDone(
+      [this,
+       &notification](const constraints::ConstraintBuilder2D::Result& result) {
+        common::MutexLocker locker(&mutex_);
+        constraints_.insert(constraints_.end(), result.begin(), result.end());
+        notification = true;
+      });
+  locker.Await([&notification]() { return notification; });
+}
+
+// 结束轨迹时，将所有子图标记为已完成，并调度优化
+void PoseGraph2D::FinishTrajectory(const int trajectory_id) {
+  common::MutexLocker locker(&mutex_);
+  AddWorkItem([this, trajectory_id]() REQUIRES(mutex_) {
+    CHECK_EQ(finished_trajectories_.count(trajectory_id), 0);
+    finished_trajectories_.insert(trajectory_id);
+
+    for (const auto& submap : submap_data_.trajectory(trajectory_id)) {
+      submap_data_.at(submap.id).state = SubmapState::kFinished;
+    }
+    CHECK(!run_loop_closure_);
+    DispatchOptimization();
+  });
+}
+
+bool PoseGraph2D::IsTrajectoryFinished(const int trajectory_id) const {
+  return finished_trajectories_.count(trajectory_id) > 0;
+}
+
+void PoseGraph2D::FreezeTrajectory(const int trajectory_id) {
+  common::MutexLocker locker(&mutex_);
+  trajectory_connectivity_state_.Add(trajectory_id);
+  AddWorkItem([this, trajectory_id]() REQUIRES(mutex_) {
+    CHECK_EQ(frozen_trajectories_.count(trajectory_id), 0);
+    frozen_trajectories_.insert(trajectory_id);
+  });
+}
+
+bool PoseGraph2D::IsTrajectoryFrozen(const int trajectory_id) const {
+  return frozen_trajectories_.count(trajectory_id) > 0;
+}
+
+void PoseGraph2D::AddSubmapFromProto(
+    const transform::Rigid3d& global_submap_pose, const proto::Submap& submap) {
+  if (!submap.has_submap_2d()) {
+    return;
+  }
+
+  const SubmapId submap_id = {submap.submap_id().trajectory_id(),
+                              submap.submap_id().submap_index()};
+  std::shared_ptr<const Submap2D> submap_ptr =
+      std::make_shared<const Submap2D>(submap.submap_2d());
+  const transform::Rigid2d global_submap_pose_2d =
+      transform::Project2D(global_submap_pose);
+
+  common::MutexLocker locker(&mutex_);
+  AddTrajectoryIfNeeded(submap_id.trajectory_id);
+  submap_data_.Insert(submap_id, InternalSubmapData());
+  submap_data_.at(submap_id).submap = submap_ptr;
+  // Immediately show the submap at the 'global_submap_pose'.
+  global_submap_poses_.Insert(
+      submap_id, optimization::SubmapSpec2D{global_submap_pose_2d});
+  AddWorkItem([this, submap_id, global_submap_pose_2d]() REQUIRES(mutex_) {
+    submap_data_.at(submap_id).state = SubmapState::kFinished;
+    optimization_problem_->InsertSubmap(submap_id, global_submap_pose_2d);
+  });
+}
+
+void PoseGraph2D::AddNodeFromProto(const transform::Rigid3d& global_pose,
+                                   const proto::Node& node) {
+  const NodeId node_id = {node.node_id().trajectory_id(),
+                          node.node_id().node_index()};
+  std::shared_ptr<const TrajectoryNode::Data> constant_data =
+      std::make_shared<const TrajectoryNode::Data>(FromProto(node.node_data()));
+
+  common::MutexLocker locker(&mutex_);
+  AddTrajectoryIfNeeded(node_id.trajectory_id);
+  trajectory_nodes_.Insert(node_id, TrajectoryNode{constant_data, global_pose});
+
+  AddWorkItem([this, node_id, global_pose]() REQUIRES(mutex_) {
+    const auto& constant_data = trajectory_nodes_.at(node_id).constant_data;
+    const auto gravity_alignment_inverse = transform::Rigid3d::Rotation(
+        constant_data->gravity_alignment.inverse());
+    optimization_problem_->InsertTrajectoryNode(
+        node_id,
+        optimization::NodeSpec2D{
+            constant_data->time,
+            transform::Project2D(constant_data->local_pose *
+                                 gravity_alignment_inverse),
+            transform::Project2D(global_pose * gravity_alignment_inverse),
+            constant_data->gravity_alignment});
+  });
+}
+
+void PoseGraph2D::SetTrajectoryDataFromProto(
+    const proto::TrajectoryData& data) {
+  LOG(ERROR) << "not implemented";
+}
+
+void PoseGraph2D::AddNodeToSubmap(const NodeId& node_id,
+                                  const SubmapId& submap_id) {
+  common::MutexLocker locker(&mutex_);
+  AddWorkItem([this, node_id, submap_id]() REQUIRES(mutex_) {
+    submap_data_.at(submap_id).node_ids.insert(node_id);
+  });
+}
+
+void PoseGraph2D::AddSerializedConstraints(
+    const std::vector<Constraint>& constraints) {
+  common::MutexLocker locker(&mutex_);
+  AddWorkItem([this, constraints]() REQUIRES(mutex_) {
+    for (const auto& constraint : constraints) {
+      CHECK(trajectory_nodes_.Contains(constraint.node_id));
+      CHECK(submap_data_.Contains(constraint.submap_id));
+      CHECK(trajectory_nodes_.at(constraint.node_id).constant_data != nullptr);
+      CHECK(submap_data_.at(constraint.submap_id).submap != nullptr);
+      switch (constraint.tag) {
+        case Constraint::Tag::INTRA_SUBMAP:
+          CHECK(submap_data_.at(constraint.submap_id)
+                    .node_ids.emplace(constraint.node_id)
+                    .second);
+          break;
+        case Constraint::Tag::INTER_SUBMAP:
+          UpdateTrajectoryConnectivity(constraint);
+          break;
+      }
+      const Constraint::Pose pose = {
+          constraint.pose.zbar_ij *
+              transform::Rigid3d::Rotation(
+                  trajectory_nodes_.at(constraint.node_id)
+                      .constant_data->gravity_alignment.inverse()),
+          constraint.pose.translation_weight, constraint.pose.rotation_weight};
+      constraints_.push_back(Constraint{
+          constraint.submap_id, constraint.node_id, pose, constraint.tag});
+    }
+    LOG(INFO) << "Loaded " << constraints.size() << " constraints.";
+  });
+}
+
+void PoseGraph2D::AddTrimmer(std::unique_ptr<PoseGraphTrimmer> trimmer) {
+  common::MutexLocker locker(&mutex_);
+  // C++11 does not allow us to move a unique_ptr into a lambda.
+  PoseGraphTrimmer* const trimmer_ptr = trimmer.release();
+  AddWorkItem([this, trimmer_ptr]()
+                  REQUIRES(mutex_) { trimmers_.emplace_back(trimmer_ptr); });
+}
+
+void PoseGraph2D::RunFinalOptimization() {
+  {
+    common::MutexLocker locker(&mutex_);
+    AddWorkItem([this]() REQUIRES(mutex_) {
+      optimization_problem_->SetMaxNumIterations(
+          options_.max_num_final_iterations());
+      DispatchOptimization();
+    });
+    AddWorkItem([this]() REQUIRES(mutex_) {
+      optimization_problem_->SetMaxNumIterations(
+          options_.optimization_problem_options()
+              .ceres_solver_options()
+              .max_num_iterations());
+    });
+  }
+  WaitForAllComputations();
+}
+
+void PoseGraph2D::RunOptimization() {
+  if (optimization_problem_->submap_data().empty()) {
+    return;
+  }
+  LOG(INFO) << "Running optimization with " << optimization_problem_->node_data().size()
+            << " nodes, " << optimization_problem_->submap_data().size()
+            << " submaps and " << constraints_.size() << " constraints.";
+  // No other thread is accessing the optimization_problem_, constraints_,
+  // frozen_trajectories_ and landmark_nodes_ when executing the Solve. Solve is
+  // time consuming, so not taking the mutex before Solve to avoid blocking
+  // foreground processing.
+  optimization_problem_->Solve(constraints_, frozen_trajectories_,
+                               landmark_nodes_);
+  common::MutexLocker locker(&mutex_);
+
+  const auto& submap_data = optimization_problem_->submap_data();
+  const auto& node_data = optimization_problem_->node_data();
+  for (const int trajectory_id : node_data.trajectory_ids()) {
+    for (const auto& node : node_data.trajectory(trajectory_id)) {
+      auto& mutable_trajectory_node = trajectory_nodes_.at(node.id);
+      mutable_trajectory_node.global_pose =
+          transform::Embed3D(node.data.global_pose_2d) *
+          transform::Rigid3d::Rotation(
+              mutable_trajectory_node.constant_data->gravity_alignment);
+    }
+
+    // Extrapolate all point cloud poses that were not included in the
+    // 'optimization_problem_' yet.
+    const auto local_to_new_global =
+        ComputeLocalToGlobalTransform(submap_data, trajectory_id);
+    const auto local_to_old_global =
+        ComputeLocalToGlobalTransform(global_submap_poses_, trajectory_id);
+    const transform::Rigid3d old_global_to_new_global =
+        local_to_new_global * local_to_old_global.inverse();
+    double trans = old_global_to_new_global.translation().norm();
+    double rot = std::abs(transform::GetYaw(old_global_to_new_global));
+    LOG(INFO) << "Post-Optimization Trajectory Jump [" << trajectory_id << "]: "
+                << "Trans=" << trans << "m "
+                << "Rot=" << rot << "rad";
+
+    const NodeId last_optimized_node_id =
+        std::prev(node_data.EndOfTrajectory(trajectory_id))->id;
+    auto node_it = std::next(trajectory_nodes_.find(last_optimized_node_id));
+    for (; node_it != trajectory_nodes_.EndOfTrajectory(trajectory_id);
+         ++node_it) {
+      auto& mutable_trajectory_node = trajectory_nodes_.at(node_it->id);
+      mutable_trajectory_node.global_pose =
+          old_global_to_new_global * mutable_trajectory_node.global_pose;
+    }
+  }
+  for (const auto& landmark : optimization_problem_->landmark_data()) {
+    landmark_nodes_[landmark.first].global_landmark_pose = landmark.second;
+  }
+  global_submap_poses_ = submap_data;
+}
+
+MapById<NodeId, TrajectoryNode> PoseGraph2D::GetTrajectoryNodes() const {
+  common::MutexLocker locker(&mutex_);
+  return trajectory_nodes_;
+}
+
+MapById<NodeId, TrajectoryNodePose> PoseGraph2D::GetTrajectoryNodePoses()
+    const {
+  MapById<NodeId, TrajectoryNodePose> node_poses;
+  common::MutexLocker locker(&mutex_);
+  for (const auto& node_id_data : trajectory_nodes_) {
+    common::optional<TrajectoryNodePose::ConstantPoseData> constant_pose_data;
+    if (node_id_data.data.constant_data != nullptr) {
+      constant_pose_data = TrajectoryNodePose::ConstantPoseData{
+          node_id_data.data.constant_data->time,
+          node_id_data.data.constant_data->local_pose};
+    }
+    node_poses.Insert(
+        node_id_data.id,
+        TrajectoryNodePose{node_id_data.data.global_pose, constant_pose_data});
+  }
+  return node_poses;
+}
+
+std::map<std::string, transform::Rigid3d> PoseGraph2D::GetLandmarkPoses()
+    const {
+  std::map<std::string, transform::Rigid3d> landmark_poses;
+  common::MutexLocker locker(&mutex_);
+  for (const auto& landmark : landmark_nodes_) {
+    // Landmark without value has not been optimized yet.
+    if (!landmark.second.global_landmark_pose.has_value()) continue;
+    landmark_poses[landmark.first] =
+        landmark.second.global_landmark_pose.value();
+  }
+  return landmark_poses;
+}
+
+void PoseGraph2D::SetLandmarkPose(const std::string& landmark_id,
+                                  const transform::Rigid3d& global_pose) {
+  common::MutexLocker locker(&mutex_);
+  AddWorkItem([=]() REQUIRES(mutex_) {
+    landmark_nodes_[landmark_id].global_landmark_pose = global_pose;
+  });
+}
+
+sensor::MapByTime<sensor::ImuData> PoseGraph2D::GetImuData() const {
+  common::MutexLocker locker(&mutex_);
+  return optimization_problem_->imu_data();
+}
+
+sensor::MapByTime<sensor::OdometryData> PoseGraph2D::GetOdometryData() const {
+  common::MutexLocker locker(&mutex_);
+  return optimization_problem_->odometry_data();
+}
+
+std::map<std::string /* landmark ID */, PoseGraphInterface::LandmarkNode>
+PoseGraph2D::GetLandmarkNodes() const {
+  common::MutexLocker locker(&mutex_);
+  return landmark_nodes_;
+}
+
+std::map<int, PoseGraphInterface::TrajectoryData>
+PoseGraph2D::GetTrajectoryData() const {
+  return {};  // Not implemented yet in 2D.
+}
+
+sensor::MapByTime<sensor::FixedFramePoseData>
+PoseGraph2D::GetFixedFramePoseData() const {
+  return {};  // Not implemented yet in 2D.
+}
+
+std::vector<PoseGraphInterface::Constraint> PoseGraph2D::constraints() const {
+  std::vector<PoseGraphInterface::Constraint> result;
+  common::MutexLocker locker(&mutex_);
+  for (const Constraint& constraint : constraints_) {
+    result.push_back(Constraint{
+        constraint.submap_id, constraint.node_id,
+        Constraint::Pose{constraint.pose.zbar_ij *
+                             transform::Rigid3d::Rotation(
+                                 trajectory_nodes_.at(constraint.node_id)
+                                     .constant_data->gravity_alignment),
+                         constraint.pose.translation_weight,
+                         constraint.pose.rotation_weight},
+        constraint.tag});
+  }
+  return result;
+}
+
+// 设置初始位姿
+void PoseGraph2D::SetInitialTrajectoryPose(const int from_trajectory_id,
+                                           const int to_trajectory_id,
+                                           const transform::Rigid3d& pose,
+                                           const common::Time time) {
+  common::MutexLocker locker(&mutex_);
+  initial_trajectory_poses_[from_trajectory_id] =
+      InitialTrajectoryPose{to_trajectory_id, pose, time};
+}
+
+transform::Rigid3d PoseGraph2D::GetInterpolatedGlobalTrajectoryPose(
+    const int trajectory_id, const common::Time time) const {
+  CHECK_GT(trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id), 0);
+  const auto it = trajectory_nodes_.lower_bound(trajectory_id, time);
+  if (it == trajectory_nodes_.BeginOfTrajectory(trajectory_id)) {
+    return trajectory_nodes_.BeginOfTrajectory(trajectory_id)->data.global_pose;
+  }
+  if (it == trajectory_nodes_.EndOfTrajectory(trajectory_id)) {
+    return std::prev(trajectory_nodes_.EndOfTrajectory(trajectory_id))
+        ->data.global_pose;
+  }
+  return transform::Interpolate(
+             transform::TimestampedTransform{std::prev(it)->data.time(),
+                                             std::prev(it)->data.global_pose},
+             transform::TimestampedTransform{it->data.time(),
+                                             it->data.global_pose},
+             time)
+      .transform;
+}
+
+transform::Rigid3d PoseGraph2D::GetLocalToGlobalTransform(
+    const int trajectory_id) const {
+  common::MutexLocker locker(&mutex_);
+  return ComputeLocalToGlobalTransform(global_submap_poses_, trajectory_id);
+}
+
+int PoseGraph2D::num_trajectories() const {
+  common::MutexLocker locker(&mutex_);
+  return num_trajectories_;
+}
+
+proto::PoseGraph PoseGraph2D::ToProto() const {
+  common::MutexLocker locker(&mutex_);
+  
+// === 增加防禦邏輯：如果一個全局位姿都還沒算出來，拒絕序列化 ===
+  if (submap_data_.size() > 0 && global_submap_poses_.size() == 0) {
+      LOG(FATAL) << "[ToProto] Optimization has not run yet. global_submap_poses_ is empty.";
+      return proto::PoseGraph(); // 程序主动退出
+  }
+
+  LOG(INFO) << "[ToProto] Starting serialization. Trajectories: " << num_trajectories_ 
+            << ", Nodes: " << trajectory_nodes_.size() 
+            << ", Submaps: " << submap_data_.size();
+
+  proto::PoseGraph proto;
+
+  std::map<int, proto::Trajectory* const> trajectory_protos;
+  const auto trajectory = [&proto, &trajectory_protos](
+                              const int trajectory_id) -> proto::Trajectory* {
+    if (trajectory_protos.count(trajectory_id) == 0) {
+      auto* const trajectory_proto = proto.add_trajectory();
+      trajectory_proto->set_trajectory_id(trajectory_id);
+      CHECK(trajectory_protos.emplace(trajectory_id, trajectory_proto).second);
+    }
+    return trajectory_protos.at(trajectory_id);
+  };
+
+  for (int i = 0; i < num_trajectories_; ++i) {
+    trajectory(i);
+  }
+
+  for (const auto& node_id_data : trajectory_nodes_) {
+    CHECK(node_id_data.data.constant_data != nullptr);
+    auto* const node_proto =
+        trajectory(node_id_data.id.trajectory_id)->add_node();
+    node_proto->set_node_index(node_id_data.id.node_index);
+    node_proto->set_timestamp(
+        common::ToUniversal(node_id_data.data.constant_data->time));
+    *node_proto->mutable_pose() =
+        transform::ToProto(node_id_data.data.global_pose);
+  }
+
+  for (const auto& submap_id_data : submap_data_) {
+    CHECK(submap_id_data.data.submap != nullptr);
+    
+    // === 重點加固與日誌 ===
+    // 檢查 global_submap_poses_ 中是否存在該 ID，這是最可疑的崩潰點
+    if (global_submap_poses_.Contains(submap_id_data.id) == 0) {
+        LOG(INFO) << "[ToProto] CRITICAL: Submap ID (" 
+                   << submap_id_data.id.trajectory_id << ", " 
+                   << submap_id_data.id.submap_index 
+                   << ") exists in submap_data_ but MISSING in global_submap_poses_!";
+        continue; // 防止崩潰，跳過這個子圖
+    }
+
+    auto* const submap_proto =
+        trajectory(submap_id_data.id.trajectory_id)->add_submap();
+    submap_proto->set_submap_index(submap_id_data.id.submap_index);
+    
+    // 使用 .at 之前已經用 count 檢查過，現在是安全的
+    *submap_proto->mutable_pose() =
+        transform::ToProto(transform::Embed3D(global_submap_poses_.at(submap_id_data.id).global_pose));
+  }
+
+  for (const auto& constraint : constraints_) {
+    *proto.add_constraint() = cartographer::mapping::ToProto(constraint);
+  }
+
+  for (const auto& id_pose : landmark_nodes_) {
+    if (id_pose.second.global_landmark_pose.has_value()) {
+      auto* landmark_proto = proto.add_landmark_poses();
+      landmark_proto->set_landmark_id(id_pose.first);
+      *landmark_proto->mutable_global_pose() = transform::ToProto(id_pose.second.global_landmark_pose.value());
+    }
+  }
+
+  LOG(INFO) << "[ToProto] Serialization completed successfully.";
+  return proto;
+}
+
+std::vector<std::vector<int>> PoseGraph2D::GetConnectedTrajectories() const {
+  return trajectory_connectivity_state_.Components();
+}
+
+PoseGraphInterface::SubmapData PoseGraph2D::GetSubmapData(
+    const SubmapId& submap_id) const {
+  common::MutexLocker locker(&mutex_);
+  return GetSubmapDataUnderLock(submap_id);
+}
+
+MapById<SubmapId, PoseGraphInterface::SubmapData>
+PoseGraph2D::GetAllSubmapData() const {
+  common::MutexLocker locker(&mutex_);
+  return GetSubmapDataUnderLock();
+}
+
+MapById<SubmapId, PoseGraphInterface::SubmapPose>
+PoseGraph2D::GetAllSubmapPoses() const {
+  common::MutexLocker locker(&mutex_);
+  MapById<SubmapId, SubmapPose> submap_poses;
+  for (const auto& submap_id_data : submap_data_) {
+    auto submap_data = GetSubmapDataUnderLock(submap_id_data.id);
+    submap_poses.Insert(
+        submap_id_data.id,
+        PoseGraph::SubmapPose{submap_data.submap->num_range_data(),
+                              submap_data.pose});
+  }
+  return submap_poses;
+}
+
+transform::Rigid3d PoseGraph2D::ComputeLocalToGlobalTransform(
+    const MapById<SubmapId, optimization::SubmapSpec2D>& global_submap_poses,
+    const int trajectory_id) const {
+  auto begin_it = global_submap_poses.BeginOfTrajectory(trajectory_id);
+  auto end_it = global_submap_poses.EndOfTrajectory(trajectory_id);
+  if (begin_it == end_it) {
+    const auto it = initial_trajectory_poses_.find(trajectory_id);
+    if (it != initial_trajectory_poses_.end()) {
+      return GetInterpolatedGlobalTrajectoryPose(it->second.to_trajectory_id,
+                                                 it->second.time) *
+             it->second.relative_pose;
+    } else {
+      return transform::Rigid3d::Identity();
+    }
+  }
+  const SubmapId last_optimized_submap_id = std::prev(end_it)->id;
+  // Accessing 'local_pose' in Submap is okay, since the member is const.
+  return transform::Embed3D(
+             global_submap_poses.at(last_optimized_submap_id).global_pose) *
+         submap_data_.at(last_optimized_submap_id)
+             .submap->local_pose()
+             .inverse();
+}
+
+PoseGraphInterface::SubmapData PoseGraph2D::GetSubmapDataUnderLock(
+    const SubmapId& submap_id) const {
+  const auto it = submap_data_.find(submap_id);
+  if (it == submap_data_.end()) {
+    return {};
+  }
+  auto submap = it->data.submap;
+  if (global_submap_poses_.Contains(submap_id)) {
+    // We already have an optimized pose.
+    return {submap,
+            transform::Embed3D(global_submap_poses_.at(submap_id).global_pose)};
+  }
+  // We have to extrapolate.
+  return {submap, ComputeLocalToGlobalTransform(global_submap_poses_,
+                                                submap_id.trajectory_id) *
+                      submap->local_pose()};
+}
+
+PoseGraph2D::TrimmingHandle::TrimmingHandle(PoseGraph2D* const parent)
+    : parent_(parent) {}
+
+int PoseGraph2D::TrimmingHandle::num_submaps(const int trajectory_id) const {
+  const auto& submap_data = parent_->optimization_problem_->submap_data();
+  return submap_data.SizeOfTrajectoryOrZero(trajectory_id);
+}
+
+MapById<SubmapId, PoseGraphInterface::SubmapData>
+PoseGraph2D::TrimmingHandle::GetOptimizedSubmapData() const {
+  MapById<SubmapId, PoseGraphInterface::SubmapData> submaps;
+  for (const auto& submap_id_data : parent_->submap_data_) {
+    if (submap_id_data.data.state != SubmapState::kFinished ||
+        !parent_->global_submap_poses_.Contains(submap_id_data.id)) {
+      continue;
+    }
+    submaps.Insert(submap_id_data.id,
+                   SubmapData{submap_id_data.data.submap,
+                              transform::Embed3D(parent_->global_submap_poses_
+                                                     .at(submap_id_data.id)
+                                                     .global_pose)});
+  }
+  return submaps;
+}
+
+void PoseGraph2D::TrimSubmap(const SubmapId& submap_id, bool check_finished) {
+  if (check_finished) {
+    CHECK(submap_data_.at(submap_id).state == SubmapState::kFinished);
+  }
+
+  // Compile all nodes that are still INTRA_SUBMAP constrained once the submap
+  // with 'submap_id' is gone.
+  std::set<NodeId> nodes_to_retain;
+  for (const Constraint& constraint : constraints_) {
+    if (constraint.tag == Constraint::Tag::INTRA_SUBMAP &&
+        constraint.submap_id != submap_id) {
+      nodes_to_retain.insert(constraint.node_id);
+    }
+  }
+  // Remove all 'constraints_' related to 'submap_id'.
+  std::set<NodeId> nodes_to_remove;
+  {
+    std::vector<Constraint> constraints;
+    for (const Constraint& constraint : constraints_) {
+      if (constraint.submap_id == submap_id) {
+        if (constraint.tag == Constraint::Tag::INTRA_SUBMAP &&
+            nodes_to_retain.count(constraint.node_id) == 0) {
+          // This node will no longer be INTRA_SUBMAP contrained and has to be
+          // removed.
+          nodes_to_remove.insert(constraint.node_id);
+        }
+      } else {
+        constraints.push_back(constraint);
+      }
+    }
+    constraints_ = std::move(constraints);
+  }
+  // Remove all 'constraints_' related to 'nodes_to_remove'.
+  {
+    std::vector<Constraint> constraints;
+    for (const Constraint& constraint : constraints_) {
+      if (nodes_to_remove.count(constraint.node_id) == 0) {
+        constraints.push_back(constraint);
+      }
+    }
+    constraints_ = std::move(constraints);
+  }
+
+  // Mark the submap with 'submap_id' as trimmed and remove its data.
+  // Original check was here too, but it's redundant now if check_finished is true.
+  submap_data_.Trim(submap_id);
+  constraint_builder_.DeleteScanMatcher(submap_id);
+  optimization_problem_->TrimSubmap(submap_id);
+
+  // Remove the 'nodes_to_remove' from the pose graph and the optimization
+  // problem.
+  num_trajectory_nodes_ -= nodes_to_remove.size();
+  for (const NodeId& node_id : nodes_to_remove) {
+    trajectory_nodes_.Trim(node_id);
+    optimization_problem_->TrimTrajectoryNode(node_id);
+  }
+}
+
+void PoseGraph2D::ClearTrajectoryData(const int trajectory_id) {
+  // 1. 清空所有该轨迹的子图（先检查是否存在）
+  if (submap_data_.SizeOfTrajectoryOrZero(trajectory_id) > 0) {
+    std::vector<SubmapId> submap_ids;
+    for (const auto& submap_id_data : submap_data_.trajectory(trajectory_id)) {
+      submap_ids.push_back(submap_id_data.id);
+    }
+    for (const auto& submap_id : submap_ids) {
+      TrimSubmap(submap_id, false /* check_finished */);
+    }
+  }
+
+  // 2. 强制收割该轨迹下任何残余的数据结构（即使没有被子图引用的孤立点）
+  num_trajectory_nodes_ -= trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id);
+  trajectory_nodes_.ClearTrajectory(trajectory_id);
+  submap_data_.ClearTrajectory(trajectory_id);
+  global_submap_poses_.ClearTrajectory(trajectory_id);
+  
+  // 3. 清理约束
+  {
+    std::vector<Constraint> constraints;
+    for (const Constraint& constraint : constraints_) {
+      if (constraint.submap_id.trajectory_id != trajectory_id &&
+          constraint.node_id.trajectory_id != trajectory_id) {
+        constraints.push_back(constraint);
+      }
+    }
+    constraints_ = std::move(constraints);
+  }
+
+  // 4. 清理优化器物理数据（IMU/Odom等）
+  optimization_problem_->TrimTrajectory(trajectory_id);
+
+  // 5. 清理地标、起始位姿等元数据
+  initial_trajectory_poses_.erase(trajectory_id);
+  for (auto& landmark : landmark_nodes_) {
+    auto& observations = landmark.second.landmark_observations;
+    observations.erase(std::remove_if(observations.begin(), observations.end(),
+                                      [trajectory_id](const LandmarkNode::LandmarkObservation& obs) {
+                                        return obs.trajectory_id == trajectory_id;
+                                      }),
+                       observations.end());
+  }
+  
+  // 6. 清理采样器
+  global_localization_samplers_.erase(trajectory_id);
+}
+
+
+std::vector<SubmapId> PoseGraph2D::TrimmingHandle::GetSubmapIds(
+    int trajectory_id) const {
+  std::vector<SubmapId> submap_ids;
+  const auto& submap_data = parent_->optimization_problem_->submap_data();
+  for (const auto& it : submap_data.trajectory(trajectory_id)) {
+    submap_ids.push_back(it.id);
+  }
+  return submap_ids;
+}
+
+const MapById<NodeId, TrajectoryNode>&
+PoseGraph2D::TrimmingHandle::GetTrajectoryNodes() const {
+  return parent_->trajectory_nodes_;
+}
+
+const std::vector<PoseGraphInterface::Constraint>&
+PoseGraph2D::TrimmingHandle::GetConstraints() const {
+  return parent_->constraints_;
+}
+
+bool PoseGraph2D::TrimmingHandle::IsFinished(const int trajectory_id) const {
+  return parent_->IsTrajectoryFinished(trajectory_id);
+}
+
+bool PoseGraph2D::TrimmingHandle::IsFrozen(const int trajectory_id) const {
+  return parent_->IsTrajectoryFrozen(trajectory_id);
+}
+
+void PoseGraph2D::TrimmingHandle::MarkSubmapAsTrimmed(
+    const SubmapId& submap_id) {
+  parent_->TrimSubmap(submap_id, true /* check_finished */);
+}
+
+MapById<SubmapId, PoseGraphInterface::SubmapData>
+PoseGraph2D::GetSubmapDataUnderLock() const {
+  MapById<SubmapId, PoseGraphInterface::SubmapData> submaps;
+  for (const auto& submap_id_data : submap_data_) {
+    submaps.Insert(submap_id_data.id,
+                   GetSubmapDataUnderLock(submap_id_data.id));
+  }
+  return submaps;
+}
+
+void PoseGraph2D::SetGlobalSlamOptimizationCallback(
+    PoseGraphInterface::GlobalSlamOptimizationCallback callback) {
+  global_slam_optimization_callback_ = callback;
+}
+
+}  // namespace mapping
+}  // namespace cartographer

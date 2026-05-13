@@ -1,0 +1,63 @@
+#OPEN_SERVER.PY
+
+import argparse
+import atexit
+import fcntl
+import os
+import sys
+
+from slam_control.site_paths import default_cartographer_map_prefix
+
+from robot_server.http_server import NavigationServer
+from robot_server.slam_process_manager import SlamProcessManager
+
+
+LOCK_PATH = "/tmp/robot_open_server.lock"
+
+
+def _acquire_singleton_lock():
+    lock_file = open(LOCK_PATH, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"open_server is already running (lock: {LOCK_PATH})")
+        sys.exit(1)
+    lock_file.write(str(os.getpid()))
+    lock_file.flush()
+
+    def _cleanup():
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+    atexit.register(_cleanup)
+    return lock_file
+
+
+def main():
+    _acquire_singleton_lock()
+    
+    parser = argparse.ArgumentParser(description="啟動機器人導航服務器")
+    # 添加 port 參數，設置默認值為 2444，類型為整數
+    parser.add_argument(
+        '--port', 
+        type=int, 
+        default=2333, 
+        help='指定服務器運行的端口 (預設: 2333)'
+    )
+    
+    args = parser.parse_args()
+    navigation_manager = SlamProcessManager(default_cartographer_map_prefix())
+    print("server port:", args.port)
+    server = NavigationServer(
+        host='0.0.0.0',
+        port=args.port,
+        debug=False)
+    server.set_nav_handle(navigation_manager)
+    server.start(use_thread=False)
+    
+    navigation_manager.carto.stop()
+
+if __name__ == "__main__":
+    main()

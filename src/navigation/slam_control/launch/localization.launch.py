@@ -1,0 +1,137 @@
+import os
+
+from ament_index_python.packages import get_package_share_directory
+
+from launch import LaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    EmitEvent,
+    IncludeLaunchDescription,
+    RegisterEventHandler,
+    TimerAction,
+)
+from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessStart
+from launch.events import matches_action
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch_ros.actions import LifecycleNode, Node
+from launch_ros.event_handlers import OnStateTransition
+from launch_ros.events.lifecycle import ChangeState
+from launch.substitutions import LaunchConfiguration
+from lifecycle_msgs.msg import Transition
+
+from slam_control.site_paths import default_cartographer_map_prefix
+
+
+def generate_launch_description():
+    use_sim_time = LaunchConfiguration('use_sim_time', default='false')
+    cpu_affinity = LaunchConfiguration('cpu_affinity', default='1-4')
+    wheel_base_m = LaunchConfiguration('wheel_base_m', default='0.349')
+    foot_state_topic = LaunchConfiguration('foot_state_topic', default='/foot_state')
+    launch_wheel_odometry_ekf = LaunchConfiguration(
+        'launch_wheel_odometry_ekf', default='true')
+
+    slam_share = get_package_share_directory('slam_control')
+    wheel_ekf_launch = os.path.join(slam_share, 'launch', 'wheel_odometry_ekf.launch.py')
+
+    wheel_ekf = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(wheel_ekf_launch),
+        condition=IfCondition(launch_wheel_odometry_ekf),
+        launch_arguments=[
+            ('use_sim_time', use_sim_time),
+            ('wheel_base_m', wheel_base_m),
+            ('foot_state_topic', foot_state_topic),
+        ],
+    )
+
+    cartographer_localization_arguments = [
+        '-configuration_directory', os.path.join(slam_share, 'config'),
+        '-configuration_basename', 'm10p_2d_localization.lua',
+        '-saved_pose_filename='
+    ]
+    pbstream_filename = [LaunchConfiguration('map_filename'), '.pbstream']
+    cartographer_node = Node(
+        package='cartographer_ros',
+        executable='cartographer_node',
+        name='cartographer_node',
+        prefix=['taskset -c ', cpu_affinity],
+        parameters=[{'use_sim_time': use_sim_time}],
+        arguments=cartographer_localization_arguments + [
+            '-load_state_filename', pbstream_filename
+        ],
+        remappings=[('/imu', '/imu/data_raw')],
+        output='screen',
+    )
+
+    yaml_filename = [LaunchConfiguration('map_filename'), '.yaml']
+    map_server = LifecycleNode(
+        package='nav2_map_server',
+        executable='map_server',
+        name='map_server',
+        namespace='',
+        output='screen',
+        parameters=[{
+            'yaml_filename': yaml_filename,
+            'use_sim_time': use_sim_time
+        }])
+
+    configure_map_server = EmitEvent(
+        event=ChangeState(
+            lifecycle_node_matcher=matches_action(map_server),
+            transition_id=Transition.TRANSITION_CONFIGURE,
+        )
+    )
+
+    activate_map_server = RegisterEventHandler(
+        OnStateTransition(
+            target_lifecycle_node=map_server,
+            goal_state='inactive',
+            entities=[
+                EmitEvent(
+                    event=ChangeState(
+                        lifecycle_node_matcher=matches_action(map_server),
+                        transition_id=Transition.TRANSITION_ACTIVATE,
+                    )
+                )
+            ],
+        )
+    )
+
+    delayed_map_server_configure = RegisterEventHandler(
+        OnProcessStart(
+            target_action=map_server,
+            on_start=[
+                TimerAction(
+                    period=2.0,
+                    actions=[configure_map_server],
+                )
+            ],
+        )
+    )
+
+    return LaunchDescription([
+        DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument(
+            'map_filename',
+            default_value=default_cartographer_map_prefix(),
+            description='No extension; uses ROBOT_MAP_DIR + ROBOT_DEFAULT_MAP_STEM if unset env.',
+        ),
+        DeclareLaunchArgument('cpu_affinity', default_value='1-4'),
+        DeclareLaunchArgument(
+            'wheel_base_m',
+            default_value='0.349',
+            description='Must match robot_control_node wheel_base_m (m).'),
+        DeclareLaunchArgument(
+            'foot_state_topic',
+            default_value='/foot_state',
+            description='FootSideState topic from robot_control_node.'),
+        DeclareLaunchArgument(
+            'launch_wheel_odometry_ekf',
+            default_value='true',
+            description='Set false when wheel_odometry_ekf is already running (e.g. start_robot_service / xiaoxin.service).'),
+        wheel_ekf,
+        cartographer_node,
+        map_server,
+        delayed_map_server_configure,
+        activate_map_server,
+    ])

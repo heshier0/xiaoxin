@@ -1,0 +1,29 @@
+# 安装: sudo cp src/navigation/robot_server/systemd/xiaoxin.service /etc/systemd/system/
+#       sudo systemctl daemon-reload && sudo systemctl enable --now xiaoxin.service
+#
+# 重启整机 ROS 栈:
+#   sudo systemctl restart xiaoxin.service
+# 状态与日志:
+#   systemctl status xiaoxin.service
+#   journalctl -u xiaoxin.service -f
+
+[Unit]
+Description=ROS2 Robot Xiaoxin Node
+After=network.target time-sync.target
+Wants=time-sync.target
+
+[Service]
+Type=simple
+User=user
+Group=user
+WorkingDirectory=/home/user
+# 可选：集中覆盖路径（KEY=value），见 robot_xiaoxin_ws/.../config/robot_site.env.sh
+# EnvironmentFile=-/etc/robot/xiaoxin.env
+ExecStart=/usr/bin/bash -lc '/home/user/start_robot_service.sh'
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

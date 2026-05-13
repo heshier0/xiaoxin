@@ -1,0 +1,385 @@
+bt_navigator:
+  ros__parameters:
+    use_sim_time: False 
+    global_frame: map
+    robot_base_frame: base_link
+    odom_topic: /odom
+    bt_loop_duration: 100
+    default_server_timeout: 2000
+    wait_for_service_timeout: 2000
+    # 绝对路径由 navigation.launch.py RewrittenYaml 按本机 install/share 重写
+    default_nav_to_pose_bt_xml: ""
+    default_nav_through_poses_bt_xml: ""
+    # 'default_nav_through_poses_bt_xml' and 'default_nav_to_pose_bt_xml' are use defaults:
+    # nav2_bt_navigator/navigate_to_pose_w_replanning_and_recovery.xml
+    # nav2_bt_navigator/navigate_through_poses_w_replanning_and_recovery.xml
+    # They can be set here or via a RewrittenYaml remap from a parent launch file to Nav2.
+    plugin_lib_names:
+      - nav2_compute_path_to_pose_action_bt_node
+      - nav2_compute_path_through_poses_action_bt_node
+      - nav2_smooth_path_action_bt_node
+      - nav2_follow_path_action_bt_node
+      - nav2_spin_action_bt_node
+      - nav2_wait_action_bt_node
+      - nav2_assisted_teleop_action_bt_node
+      - nav2_back_up_action_bt_node
+      - nav2_drive_on_heading_bt_node
+      - nav2_clear_costmap_service_bt_node
+      - nav2_is_stuck_condition_bt_node
+      - nav2_goal_reached_condition_bt_node
+      - nav2_goal_updated_condition_bt_node
+      - nav2_globally_updated_goal_condition_bt_node
+      - nav2_is_path_valid_condition_bt_node
+      - nav2_initial_pose_received_condition_bt_node
+      - nav2_reinitialize_global_localization_service_bt_node
+      - nav2_rate_controller_bt_node
+      - nav2_distance_controller_bt_node
+      - nav2_speed_controller_bt_node
+      - nav2_truncate_path_action_bt_node
+      - nav2_truncate_path_local_action_bt_node
+      - nav2_goal_updater_node_bt_node
+      - nav2_recovery_node_bt_node
+      - nav2_pipeline_sequence_bt_node
+      - nav2_round_robin_node_bt_node
+      - nav2_transform_available_condition_bt_node
+      - nav2_time_expired_condition_bt_node
+      - nav2_path_expiring_timer_condition
+      - nav2_distance_traveled_condition_bt_node
+      - nav2_single_trigger_bt_node
+      - nav2_goal_updated_controller_bt_node
+      - nav2_is_battery_low_condition_bt_node
+      - nav2_navigate_through_poses_action_bt_node
+      - nav2_navigate_to_pose_action_bt_node
+      - nav2_remove_passed_goals_action_bt_node
+      - nav2_planner_selector_bt_node
+      - nav2_controller_selector_bt_node
+      - nav2_goal_checker_selector_bt_node
+      - nav2_controller_cancel_bt_node
+      - nav2_path_longer_on_approach_bt_node
+      - nav2_wait_cancel_bt_node
+      - nav2_spin_cancel_bt_node
+      - nav2_back_up_cancel_bt_node
+      - nav2_assisted_teleop_cancel_bt_node
+      - nav2_drive_on_heading_cancel_bt_node
+      - nav2_is_battery_charging_condition_bt_node
+
+bt_navigator_navigate_through_poses_rclcpp_node:
+  ros__parameters:
+    use_sim_time: False 
+
+bt_navigator_navigate_to_pose_rclcpp_node:
+  ros__parameters:
+    use_sim_time: False 
+
+controller_server:
+  ros__parameters:
+    use_sim_time: False 
+    controller_frequency: 10.0
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.5
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 2.0
+    odom_topic: /odom
+    staged_goal_mode: true
+    staged_goal_distance: 0.55
+    staged_goal_min_path_length: 1.0
+    # Stage 1: reach staging point by XY only (ignore heading) to avoid spin at approach
+    staged_phase1_xy_tolerance: 0.18
+    staged_phase1_yaw_tolerance: 3.14
+    staged_phase2_xy_tolerance: 0.16
+    staged_phase2_yaw_tolerance: 0.22
+    final_goal_position_only_tolerance: 0.22
+    final_goal_strict_position_only_tolerance: 0.08
+    final_goal_yaw_tolerance: 0.35
+    final_goal_latch_time: 0.5
+    final_goal_max_speed: 0.035
+    final_goal_max_angular_speed: 0.06
+    final_goal_yaw_managed_by_post_spin: true
+    front_stop_base_distance: 0.33
+    # 巡航提高后略加强前向实时限速，避免门口/窄道“冲”
+    front_stop_speed_gain: 0.50
+    realtime_stop_min_cluster_points: 4
+    doorway_side_frame_y_margin: 0.04
+    laser_offset_x: 0.29374
+    laser_offset_y: -0.003
+    doorway_align_min_forward_speed: 0.06
+    doorway_align_min_forward_clearance: 0.50
+    doorway_exit_commit_hold_sec: 1.8
+    generic_realtime_avoidance_only: false
+    progress_checker_plugin: "progress_checker"
+    goal_checker_plugins: ["general_goal_checker", "position_goal_checker", "precise_goal_checker"]
+    controller_plugins: ["FollowPath"]
+
+    # Progress checker parameters
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.02
+      required_movement_angle: 0.03
+      movement_time_allowance: 40.0
+    # Goal checker parameters
+    precise_goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.25
+      yaw_goal_tolerance: 0.25
+      stateful: True
+    general_goal_checker:
+      stateful: True
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.15
+      yaw_goal_tolerance: 0.30
+    position_goal_checker:
+      stateful: True
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.16
+      yaw_goal_tolerance: 3.14
+    FollowPath:
+      plugin: "nav2_rotation_shim_controller::RotationShimController"
+      primary_controller: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      angular_dist_threshold: 0.85
+      angular_disengage_threshold: 0.35
+      forward_sampling_distance: 0.20
+      rotate_to_heading_angular_vel: 0.34
+      max_angular_accel: 1.35
+      simulate_ahead_time: 1.0
+      rotate_to_goal_heading: true
+      rotate_to_path_heading: false
+      closed_loop: false
+
+      # 室内巡航约 2×；靠代价层+接近缩放+碰撞监视减速，未改全局规划
+      desired_linear_vel: 0.22
+      lookahead_dist: 0.60
+      min_lookahead_dist: 0.38
+      max_lookahead_dist: 0.82
+      lookahead_time: 1.65
+      transform_tolerance: 0.5
+      use_velocity_scaled_lookahead_dist: false
+      use_interpolation: true
+      min_approach_linear_velocity: 0.035
+      # 略提前减速，补偿更高巡航速度
+      approach_velocity_scaling_dist: 0.72
+      max_allowed_time_to_collision_up_to_carrot: 1.0
+      # RPP's projected-footprint collision check is too conservative in tight
+      # door/corridor passages and can abort before our realtime scan safety
+      # layer gets a chance to classify the obstacle.
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 0.50
+      cost_scaling_gain: 0.85
+      inflation_cost_scaling_factor: 4.5
+      regulated_linear_scaling_min_radius: 0.90
+      regulated_linear_scaling_min_speed: 0.04
+      use_rotate_to_heading: true
+      rotate_to_heading_min_angle: 0.55
+      goal_rotation_mode_exit_tolerance_multiplier: 1.8
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      transform_tolerance: 2.5
+      update_frequency: 10.0
+      publish_frequency: 10.0
+      global_frame: odom 
+      robot_base_frame: base_link
+      use_sim_time: False 
+      rolling_window: true
+      width: 4
+      height: 4
+      resolution: 0.05
+      footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"
+      footprint_padding: 0.0
+      plugins: ["obstacle_layer", "inflation_layer"]
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 4.5
+        inflation_radius: 0.42
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"  # 这里从原来的VoxelLayer改为ObstacleLayer
+        enabled: True
+        observation_sources: scan
+        scan:
+          topic: /scan
+          max_obstacle_height: 2.0
+          clearing: True
+          marking: True
+          observation_persistence: 0.4
+          data_type: "LaserScan"
+          raytrace_max_range: 3.0
+          raytrace_min_range: 0.0
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.02
+      always_send_full_costmap: False
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      transform_tolerance: 2.5
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: map
+      robot_base_frame: base_link
+      use_sim_time: False 
+      # Planning footprint is slightly smaller than the physical footprint because
+      # static-map door-frame pixels are thick.  Keep it close enough to real size
+      # to bias SmacPlanner2D toward the center of 0.70-0.80 m door openings.
+      footprint: "[[0.35, 0.25], [0.35, -0.25], [-0.22, -0.25], [-0.22, 0.25]]"
+      footprint_padding: 0.0
+      resolution: 0.05
+      track_unknown_space: true
+      plugins: ["static_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.62
+      always_send_full_costmap: True
+
+map_server:
+  ros__parameters:
+    use_sim_time: False 
+    # Overridden in launch by the "map" launch configuration or provided default value.
+    # To use in yaml, remove the default "map" value in the tb3_simulation_launch.py file & provide full path to map below.
+    yaml_filename: ""
+
+map_saver:
+  ros__parameters:
+    use_sim_time: False 
+    save_map_timeout: 5.0
+    free_thresh_default: 0.25
+    occupied_thresh_default: 0.65
+    map_subscribe_transient_local: True
+
+planner_server:
+  ros__parameters:
+    expected_planner_frequency: 3.0
+    use_sim_time: False 
+    planner_plugins: ["GridBased"]
+    GridBased:
+      plugin: "nav2_smac_planner/SmacPlanner2D"
+      tolerance: 0.15                      # 允许规划到目标附近的可达安全点
+      use_astar: true                      # whether to use A* or Dijkstra
+      allow_unknown: false                  # allow planning in unknown space
+      max_iterations: 1000000              # maximum total iterations to search for before failing
+      max_on_lane_iterations: 1000000      # maximum iterations to search for if we're on a lane
+      max_planning_time: 2.0               # max time in s before failing
+      motion_model_for_search: "MOORE"     # "MOORE", "VON_NEUMANN", "DUBIN", "REEDS_SHEPP"
+      cost_travel_multiplier: 35.0         # 增强对膨胀层代价的敏感度，让全局路径更靠中线
+
+smoother_server:
+  ros__parameters:
+    use_sim_time: False 
+    smoother_plugins: ["simple_smoother"]
+    simple_smoother:
+      plugin: "nav2_smoother::SimpleSmoother"
+      tolerance: 1.0e-4
+      max_its: 80 
+      do_refinement: False 
+
+behavior_server:
+  ros__parameters:
+    costmap_topic: local_costmap/costmap_raw
+    footprint_topic: local_costmap/published_footprint
+    cycle_frequency: 1.0
+    behavior_plugins: ["spin", "backup", "drive_on_heading", "assisted_teleop", "wait"]
+    backup:
+      plugin: "nav2_behaviors/BackUp"
+    spin:
+      plugin: "nav2_behaviors/Spin"
+    drive_on_heading:
+      plugin: "nav2_behaviors/DriveOnHeading"
+    wait:
+      plugin: "nav2_behaviors/Wait"
+    assisted_teleop:
+      plugin: "nav2_behaviors/AssistedTeleop"
+    global_frame: odom
+    robot_base_frame: base_link
+    transform_tolerance: 2.0
+    use_sim_time: False 
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 0.3
+    min_rotational_vel: 0.05
+    rotational_acc_lim: 0.5
+
+robot_state_publisher:
+  ros__parameters:
+    use_sim_time: False 
+
+waypoint_follower:
+  ros__parameters:
+    use_sim_time: False 
+    loop_rate: 20
+    stop_on_failure: false
+    waypoint_task_executor_plugin: "wait_at_waypoint"
+    wait_at_waypoint:
+      plugin: "nav2_waypoint_follower::WaitAtWaypoint"
+      enabled: True
+      waypoint_pause_duration: 200
+
+collision_monitor:
+  ros__parameters:
+    use_sim_time: False
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+    cmd_vel_in_topic: "cmd_vel_pre_collision"
+    cmd_vel_out_topic: "cmd_vel"
+    transform_tolerance: 1.5
+    source_timeout: 0.8
+    base_shift_correction: True
+    stop_pub_timeout: 0.5
+      #polygons: ["SlowdownFront", "StopFrontCenter", "StopNearWide"]
+    polygons: ["SlowdownFront", "StopNearWide", "StopFrontCenter"]
+    SlowdownFront:
+      type: "polygon"
+        #points: [0.95, 0.28, 0.95, -0.28, 0.26, -0.28, 0.26, 0.28]
+      points: [0.82, 0.24, 0.82, -0.24, 0.28, -0.24, 0.28, 0.24]
+      action_type: "slowdown"
+      slowdown_ratio: 0.52
+      max_points: 2
+      visualize: True
+      polygon_pub_topic: "collision_slowdown_polygon"
+      enabled: True
+    StopFrontCenter:
+      type: "polygon"
+        #points: [0.66, 0.12, 0.66, -0.12, 0.46, -0.12, 0.46, 0.12]
+      points: [0.50, 0.12, 0.50, -0.12, 0.33, -0.12, 0.33, 0.12]
+      action_type: "stop"
+      max_points: 5 
+      visualize: True
+      polygon_pub_topic: "collision_stop_center_polygon"
+      enabled: True
+    StopNearWide:
+      type: "polygon"
+      points: [0.56, 0.31, 0.56, -0.31, 0.30, -0.31, 0.30, 0.31]
+      action_type: "slowdown"
+      slowdown_ratio: 0.36
+      max_points: 1
+      visualize: True
+      polygon_pub_topic: "collision_stop_near_polygon"
+      enabled: True
+    observation_sources: ["scan"]
+    scan:
+      type: "scan"
+      topic: "/scan"
+      enabled: True
+
+velocity_smoother: # 这里监听/cmd_vel_nav并发布到/cmd_vel
+  ros__parameters:
+    use_sim_time: False 
+    smoothing_frequency: 20.0
+    scale_velocities: False
+    feedback: "OPEN_LOOP"
+    #max_velocity: [0.2, 0.0, 0.3]
+    # 须 ≥ RPP desired_linear_vel；略留角速度余量
+    max_velocity: [0.26, 0.0, 0.52]
+    #min_velocity: [0.0, 0.0, -0.3]
+    min_velocity: [-0.08, 0.0, -0.5]
+    #max_accel: [0.5, 0.0, 0.5]
+    max_accel: [0.42, 0.0, 0.90]
+    #max_decel: [-0.5, 0.0, -0.5]
+    max_decel: [-0.70, 0.0, -1.00]
+    odom_topic: "/odom"
+    odom_duration: 0.1
+    deadband_velocity: [0.0, 0.0, 0.0]
+    velocity_timeout: 1.0

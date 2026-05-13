@@ -1,0 +1,32 @@
+# goal
+int8 hand_side                      # 0=LEFT_HAND, 1=RIGHT_HAND (与 unit::LEFT_HAND/RIGHT_HAND 对齐)
+string name                         # "wave" | "open" | "fist" | "ok" | "pose" | "sequence"
+uint16 speed                        # 关节速度
+
+#wave parmas
+string wave_axis                     # 选择up/down/raote中一个进行摆动
+uint16 wave_position                 # 腕关节摆动幅度(60 ~ 940)
+float32 period_sec                  # 一个来回周期
+uint8 cycles                        # 挥手次数(来回次数)
+
+#pose params (name=="pose")
+uint16[9] pose_positions            # 关节目标位置
+uint16[9] pose_speeds               # 关节速度（可不填，用speed）
+float32 duration_sec                # 持续时间（秒）
+
+#sequence params (name=="sequence")
+#每段9个位置/速度， 扁平化数组，长度必须是N*9
+uint16[] seq_positions
+uint16[] seq_speeds
+float32[] seq_durations             # N 段持续时间
+
+---
+# Result 
+bool success
+string message
+
+---
+#feedback
+float32 progress                    #0.0 ~ 1.0
+uint8 segment_index
+uint8 segment_total

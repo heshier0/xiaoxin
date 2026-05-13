@@ -1,0 +1,63 @@
+# This config file is used by ros2_control
+controller_manager:
+  ros__parameters:
+    update_rate: 100  # Hz - 控制器更新频率
+
+    # 左臂控制器
+    left_arm_group_controller:
+      type: joint_trajectory_controller/JointTrajectoryController # ← 接收 execute() 的轨迹
+
+    # 右臂控制器
+    right_arm_group_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+    # 关节状态广播器
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+left_arm_group_controller:
+  ros__parameters:
+    joints:
+      - l1_joint
+      - l2_joint
+      - l3_joint
+      - l4_joint
+      - l5_joint
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+
+    constraints:
+      stopped_velocity_tolerance: 0.01
+      goal_time: 0.0 # 设为 0 表示不限时间，直到位置达标
+      # 如果这里设置过大（比如 0.1 rad），机械臂差很远就会停止
+      l1_joint: { trajectory: 0.5, goal: 0.01 } 
+      l2_joint: { trajectory: 0.5, goal: 0.01 }
+      l3_joint: { trajectory: 0.5, goal: 0.01 }
+      l4_joint: { trajectory: 0.5, goal: 0.01 }
+      l5_joint: { trajectory: 0.5, goal: 0.01 }
+
+right_arm_group_controller:
+  ros__parameters:
+    joints:
+      - r1_joint
+      - r2_joint
+      - r3_joint
+      - r4_joint
+      - r5_joint
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+    constraints:
+      stopped_velocity_tolerance: 0.01
+      goal_time: 0.0 # 设为 0 表示不限时间，直到位置达标
+      # 如果这里设置过大（比如 0.1 rad），机械臂差很远就会停止
+      r1_joint: { trajectory: 0.5, goal: 0.01 }
+      r2_joint: { trajectory: 0.5, goal: 0.01 }
+      r3_joint: { trajectory: 0.5, goal: 0.01 }
+      r4_joint: { trajectory: 0.5, goal: 0.01 }
+      r5_joint: { trajectory: 0.5, goal: 0.01 }

@@ -1,0 +1,13 @@
+# Default initial positions for robot_5dof's ros2_control fake system
+
+initial_positions:
+  l1_joint: 0
+  l2_joint: 0
+  l3_joint: 0
+  l4_joint: 0
+  l5_joint: 0
+  r1_joint: 0
+  r2_joint: 0
+  r3_joint: 0
+  r4_joint: 0
+  r5_joint: 0

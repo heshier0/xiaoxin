@@ -1,0 +1,711 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- This URDF was automatically created by SolidWorks to URDF Exporter! Originally created by Stephen Brawner (brawner@gmail.com) 
+     Commit Version: 1.6.0-4-g7f85cfe  Build Version: 1.6.7995.38578
+     For more information, please see http://wiki.ros.org/sw_urdf_exporter -->
+<robot
+  name="robot_5dof">
+  <link
+    name="base_link">
+    <inertial>
+      <origin
+        xyz="0.00042638 0.029298 0.1864"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="12.411" />
+      <inertia
+        ixx="0.13587"
+        ixy="-4.0004E-05"
+        ixz="7.3057E-06"
+        iyy="0.15308"
+        iyz="-0.016709"
+        izz="0.13776" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/base_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/base_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link
+    name="l1_link">
+    <inertial>
+      <origin
+        xyz="0.00111508288223527 0.0215097870815701 -0.055118318400767"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.0951969985280164" />
+      <inertia
+        ixx="5.62048838574681E-05"
+        ixy="1.85223049164457E-06"
+        ixz="1.35912287910266E-06"
+        iyy="8.5942375437268E-05"
+        iyz="-3.21043068638522E-06"
+        izz="0.000110842564517965" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l1_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l1_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="l1_joint"
+    type="revolute">
+    <origin
+      xyz="-0.16429 0.0023671 0.69005"
+      rpy="0.0022854 1.5708 0" />
+    <parent
+      link="base_link" />
+    <child
+      link="l1_link" />
+    <axis
+      xyz="0.0 0.0 1.0" />
+    <limit
+      lower="-0.78"
+      upper="2.35"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="l2_link">
+    <inertial>
+      <origin
+        xyz="0.023389 0.028256 -0.0039648"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.10051" />
+      <inertia
+        ixx="0.00012407"
+        ixy="4.0721E-05"
+        ixz="2.1708E-05"
+        iyy="0.00018755"
+        iyz="1.6826E-05"
+        izz="0.00025349" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l2_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l2_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="l2_joint"
+    type="revolute">
+    <origin
+      xyz="0.0036217 0.055382 -0.05375"
+      rpy="-1.5708 0.046219 -0.065303" />
+    <parent
+      link="l1_link" />
+    <child
+      link="l2_link" />
+    <axis
+      xyz="0.0 0.0 1.0" />
+    <limit
+      lower="0"
+      upper="1.57"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="l3_link">
+    <inertial>
+      <origin
+        xyz="0.00174820865996961 0.00204213348954974 -0.0654180095891359"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.104603352726919" />
+      <inertia
+        ixx="0.000327711872185665"
+        ixy="-2.42176812024952E-07"
+        ixz="8.84280233583883E-06"
+        iyy="0.000280914671850505"
+        iyz="8.0437493275157E-06"
+        izz="7.08662180952224E-05" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l3_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l3_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="l3_joint"
+    type="revolute">
+    <origin
+      xyz="0.11259 0.0070025 -0.03655"
+      rpy="-1.5708 0 1.5246" />
+    <parent
+      link="l2_link" />
+    <child
+      link="l3_link" />
+    <axis
+      xyz="-0.046202 0 0.99893" />
+    <limit
+      lower="-1.57"
+      upper="1.57"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="l4_link">
+    <inertial>
+      <origin
+        xyz="-0.0449331320928448 -0.00286975862657071 -0.0506708133771164"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.000568397812757734" />
+      <inertia
+        ixx="5.40059301864929E-08"
+        ixy="1.9715372021196E-08"
+        ixz="-3.66473252005964E-09"
+        iyy="2.02102886411946E-08"
+        iyz="9.67524461870817E-09"
+        izz="5.27373934084721E-08" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l4_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l4_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="l4_joint"
+    type="revolute">
+    <origin
+      xyz="0.03015 0.003 -0.13134"
+      rpy="0 -1.5246 -3.1416" />
+    <parent
+      link="l3_link" />
+    <child
+      link="l4_link" />
+    <axis
+      xyz="0.0 0.0 1.0" />
+    <limit
+      lower="-1.57"
+      upper="0"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="l5_link">
+    <inertial>
+      <origin
+        xyz="-0.00202014575442605 0.000113366212577126 0.0888643822301456"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.117716062484999" />
+      <inertia
+        ixx="0.000181552563154722"
+        ixy="-7.26538392216843E-07"
+        ixz="-5.03830420819354E-06"
+        iyy="0.000151062473749484"
+        iyz="4.71460732720981E-06"
+        izz="5.02005299732726E-05" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l5_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/l5_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="l5_joint"
+    type="revolute">
+    <origin
+      xyz="-0.10328 0.0034883 -0.02415"
+      rpy="-1.5708 1.2796 1.5709" />
+    <parent
+      link="l4_link" />
+    <child
+      link="l5_link" />
+    <axis
+      xyz="0.0 0.0 1.0" />
+    <limit
+      lower="-1.57"
+      upper="1.57"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="r1_link">
+    <inertial>
+      <origin
+        xyz="0.0215496953270726 3.22117145534762E-06 -0.0551253008937938"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.0951990789742731" />
+      <inertia
+        ixx="8.60564999480378E-05"
+        ixy="-5.73907003647267E-10"
+        ixz="-3.08938981662059E-06"
+        iyy="5.60391228390148E-05"
+        iyz="1.06207909111426E-08"
+        izz="0.000110893403917844" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r1_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r1_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="r1_joint"
+    type="revolute">
+    <origin
+      xyz="0.16671 0.0031235 0.69005"
+      rpy="-1.5708 0.011172 1.5731" />
+    <parent
+      link="base_link" />
+    <child
+      link="r1_link" />
+    <axis
+      xyz="0.0 0.0 1.0" />
+    <limit
+      lower="-2.35"
+      upper="0.78"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="r2_link">
+    <inertial>
+      <origin
+        xyz="-0.021866 0.028847 -0.0040164"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.10219" />
+      <inertia
+        ixx="0.00012287"
+        ixy="-3.8479E-05"
+        ixz="-2.3495E-05"
+        iyy="0.00019286"
+        iyz="1.7197E-05"
+        izz="0.000256" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r2_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r2_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="r2_joint"
+    type="revolute">
+    <origin
+      xyz="0.0555 0 -0.05375"
+      rpy="-1.5708 0 -1.582" />
+    <parent
+      link="r1_link" />
+    <child
+      link="r2_link" />
+    <axis
+      xyz="0.011171 0 0.99994" />
+    <limit
+      lower="-1.57"
+      upper="0.001"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="r3_link">
+    <inertial>
+      <origin
+        xyz="0.00285552808329426 -0.00117567102604255 -0.0728987798971217"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.104607389517484" />
+      <inertia
+        ixx="0.000280707351372361"
+        ixy="1.44810719403227E-07"
+        ixz="1.03954247213583E-05"
+        iyy="0.000327975159483583"
+        iyz="-3.04343161752574E-06"
+        izz="7.08059952629047E-05" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r3_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r3_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="r3_joint"
+    type="revolute">
+    <origin
+      xyz="-0.10442 0.010048 -0.037719"
+      rpy="0.029967 1.5708 0" />
+    <parent
+      link="r2_link" />
+    <child
+      link="r3_link" />
+    <axis
+      xyz="-0.011166 0 0.99994" />
+    <limit
+      lower="-1.57"
+      upper="1.57"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="r4_link">
+    <inertial>
+      <origin
+        xyz="0.00338593782947874 0.0448998373323803 -0.0481683600302248"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.000568323667603106" />
+      <inertia
+        ixx="2.07736440566686E-08"
+        ixy="2.01046537443774E-08"
+        ixz="-9.63149981291934E-09"
+        iyy="5.36261770959846E-08"
+        iyz="3.77935550305242E-09"
+        izz="5.27532883501833E-08" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r4_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r4_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="r4_joint"
+    type="revolute">
+    <origin
+      xyz="0.0045569 0.021651 -0.14005"
+      rpy="-1.5708 0 0" />
+    <parent
+      link="r3_link" />
+    <child
+      link="r4_link" />
+    <axis
+      xyz="-0.0003347 0 1" />
+    <limit
+      lower="0"
+      upper="1.57"
+      effort="1000"
+      velocity="10" />
+  </joint>
+  <link
+    name="r5_link">
+    <inertial>
+      <origin
+        xyz="0.00231988578527303 -0.00240166754629394 0.0876927233776073"
+        rpy="0.0 0.0 0.0" />
+      <mass
+        value="0.115976928088481" />
+      <inertia
+        ixx="0.000181473378890677"
+        ixy="-7.23828157977374E-07"
+        ixz="4.99870083295927E-06"
+        iyy="0.00015101368171103"
+        iyz="-4.71436345711813E-06"
+        izz="5.01440861849099E-05" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r5_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0.0 0.0 0.0"
+        rpy="0.0 0.0 0.0" />
+      <geometry>
+        <mesh
+          filename="package://robot_5dof_description/meshes/r5_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="r5_joint"
+    type="revolute">
+    <origin
+      xyz="-0.0023276 0.10331 -0.021651"
+      rpy="1.5707 -1.5052 3.1304" />
+    <parent
+      link="r4_link" />
+    <child
+      link="r5_link" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-1.57"
+      upper="1.57"
+      effort="1000"
+      velocity="10" />
+  </joint>
+
+  <link name="l_tool"/>
+  <joint name="l_tool_joint" type="fixed">
+    <parent link="l5_link"/>
+    <child link="l_tool"/>
+    <origin xyz="0.02 0 0.18" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+  <link name="r_tool"/>
+  <joint name="r_tool_joint" type="fixed">
+    <parent link="r5_link"/>
+    <child link="r_tool"/>
+    <origin xyz="-0.02 0 0.18" rpy="0.0 0.0 0.0"/>
+  </joint>
+
+
+
+  <ros2_control name="MockRobot" type="system">
+    <hardware>
+      <plugin>mock_components/GenericSystem</plugin>
+    </hardware>
+
+    <joint name="l1_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="l2_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="l3_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="l4_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="l5_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+
+    <joint name="r1_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="r2_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="r3_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="r4_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+
+    <joint name="r5_joint">
+      <command_interface name="position"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+  </ros2_control>
+
+</robot>

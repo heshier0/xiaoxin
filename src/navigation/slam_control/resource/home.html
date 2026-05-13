@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>ROS2 vel control</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 20px;
+        }
+        .control-panel {
+            background: #f5f5f5;
+            padding: 20px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+        }
+        .slider-container {
+            margin: 15px 0;
+        }
+        label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+        input[type="range"] {
+            width: 100%;
+        }
+        .value-display {
+            text-align: center;
+            font-size: 18px;
+            margin: 10px 0;
+        }
+        button {
+            padding: 15px 40px;
+            margin: 5px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 18px;  /* 修改：增大字体 */   
+        }
+        #connectBtn {
+            background: #4CAF50;
+            color: white;
+        }
+        #stopBtn {
+            background: #f44336;
+            color: white;
+        }
+    </style>
+</head>
+<body>
+    <!-- <h1>ROS2 vel control</h1> -->
+    
+    <!-- <div class="control-panel"> -->
+        <div class="slider-container">
+            <label>linear (m/s):</label>
+            <input type="range" id="linearSlider" min="-0.2" max="0.2" step="0.01" value="0">
+            <div class="value-display" id="linearValue">0.0</div>
+        </div>
+        
+        <div class="slider-container">
+            <label>angular (rad/s):</label>
+            <input type="range" id="angularSlider" min="-0.2" max="0.2" step="0.01" value="0">
+            <div class="value-display" id="angularValue">0.0</div>
+        </div>
+        
+        <div style="text-align: center;">
+            <button id="connectBtn">connect ROS2</button>
+            <button id="stopBtn">stop</button>
+        </div>
+        
+        <div id="status" style="margin-top: 10px; text-align: center;"></div>
+    <!-- </div> -->
+
+    <script>
+        let ws = null;
+        const statusDiv = document.getElementById('status');
+        const linearSlider = document.getElementById('linearSlider');
+        const angularSlider = document.getElementById('angularSlider');
+        const linearValue = document.getElementById('linearValue');
+        const angularValue = document.getElementById('angularValue');
+        const connectBtn = document.getElementById('connectBtn');
+        const stopBtn = document.getElementById('stopBtn');
+
+        // 更新显示值
+        linearSlider.addEventListener('input', function() {
+            linearValue.textContent = -this.value;
+            sendVelocity();
+        });
+
+        angularSlider.addEventListener('input', function() {
+            angularValue.textContent = -this.value;
+            sendVelocity();
+        });
+
+        // 连接ROS2
+        connectBtn.addEventListener('click', function() {
+            connectWebSocket();
+        });
+
+        // 停止机器人
+        stopBtn.addEventListener('click', function() {
+            linearSlider.value = 0;
+            angularSlider.value = 0;
+            linearValue.textContent = '0.0';
+            angularValue.textContent = '0.0';
+            sendVelocity();
+        });
+
+        function connectWebSocket() {
+            const wsUrl = 'ws://192.168.50.24:9090';
+            ws = new WebSocket(wsUrl);
+            
+            ws.onopen = function() {
+                statusDiv.textContent = 'connected to ROS2 node';
+                statusDiv.style.color = 'green';
+                connectBtn.disabled = true;
+            };
+            
+            ws.onclose = function() {
+                statusDiv.textContent = 'pipe closed';
+                statusDiv.style.color = 'red';
+                connectBtn.disabled = false;
+            };
+            
+            ws.onerror = function(error) {
+                statusDiv.textContent = 'connect error: ' + error;
+                statusDiv.style.color = 'red';
+            };
+            
+            ws.onmessage = function(event) {
+                console.log('recv:', event.data);
+            };
+        }
+
+        function sendVelocity() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                const linear = parseFloat(linearValue.textContent);
+                const angular = parseFloat(angularValue.textContent);
+                
+                const message = {
+                    linear: { x: linear, y: 0.0, z: 0.0 },
+                    angular: { x: 0.0, y: 0.0, z: angular }
+                };
+                
+                ws.send(JSON.stringify(message));
+            }
+        }
+    </script>
+</body>
+</html>
