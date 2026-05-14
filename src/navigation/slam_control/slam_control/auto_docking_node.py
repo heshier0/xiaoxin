@@ -3,8 +3,6 @@
 
 import rclpy
 from rclpy.node import Node
-from rclpy.time import Time
-from rclpy.duration import Duration
 import math
 import json
 import os
@@ -15,7 +13,6 @@ from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from std_srvs.srv import Empty
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from tf2_ros import Buffer, TransformListener, TransformException
 
 from slam_control.site_paths import charge_latch_json_path
 
@@ -38,8 +35,7 @@ class AutoDockingNode(Node):
         super().__init__('auto_docking_node')
         
         # --- Parameters ---
-        # Max backup in odom XY before giving up (m). Tag0 is ~0.30–0.50 m from pile; default must exceed that.
-        self.declare_parameter('dock_distance', 0.62)
+        self.declare_parameter('dock_distance', 0.35)
         self.declare_parameter('leave_speed', 0.1)
         self.declare_parameter('leave_distance', 0.45)
         self.declare_parameter('leave_timeout', 6.0)
@@ -48,15 +44,7 @@ class AutoDockingNode(Node):
         self.declare_parameter('rotate_min_speed', 0.05)
         self.declare_parameter('rotate_max_speed', 0.28)
         self.declare_parameter('dock_speed', 0.05)
-        # At dock_speed 0.05 m/s, 0.62 m needs ~12.4 s; keep margin for controller / slip.
-        self.declare_parameter('dock_timeout', 20.0)
-        self.declare_parameter('use_map_frame_for_rotation', True)
-        self.declare_parameter('global_frame', 'map')
-        self.declare_parameter('base_frame', 'base_link')
-        self.declare_parameter('rotate_stable_cycles', 3)
-        # If true, boot into CHARGING when latch file says connected (robot always powers on docked).
-        # Default false: stale latch caused false CHARGING when /alarm_state only publishes on edges.
-        self.declare_parameter('restore_charging_from_latch_on_boot', False)
+        self.declare_parameter('dock_timeout', 12.0)
         self.dock_distance = self.get_parameter('dock_distance').value
         self.leave_speed = self.get_parameter('leave_speed').value
         self.leave_distance = self.get_parameter('leave_distance').value
@@ -67,21 +55,11 @@ class AutoDockingNode(Node):
         self.rotate_max_speed = self.get_parameter('rotate_max_speed').value
         self.dock_speed = self.get_parameter('dock_speed').value
         self.dock_timeout = self.get_parameter('dock_timeout').value
-        self.use_map_frame_for_rotation = self.get_parameter(
-            'use_map_frame_for_rotation').value
-        self.global_frame = self.get_parameter('global_frame').value
-        self.base_frame = self.get_parameter('base_frame').value
-        self.rotate_stable_cycles = max(
-            1, int(self.get_parameter('rotate_stable_cycles').value))
-        self.restore_charging_from_latch_on_boot = self.get_parameter(
-            'restore_charging_from_latch_on_boot').value
-
+        
         # --- State Variables ---
         self.state = DockingState.IDLE
         self.robot_pose = None
         self.target_yaw = 0.0
-        self._rotate_stable_count = 0
-        self._tf_warn_last = None
         self.is_connected = self._load_charge_latch()
         self.charge_state_value = None
         self.state_start_time = self.get_clock().now()
@@ -96,10 +74,7 @@ class AutoDockingNode(Node):
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.status_pub = self.create_publisher(String, '/docking/status', 10)
         
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
-
-        # Odom used for dock / leave distance integration (short moves).
+        # Use EKF odometry so dock departure distance and heading stay stable.
         self.create_subscription(Odometry, '/odom', self._odom_cb, qos_best_effort)
         self.create_subscription(String, '/alarm_state', self._alarm_cb, qos_best_effort)
         
@@ -110,12 +85,7 @@ class AutoDockingNode(Node):
         # Main Loop (10Hz)
         self.create_timer(0.1, self._control_loop)
         self.get_logger().info(
-            f"Auto Docking Node Refactored & Ready. charge_connected_latch={self.is_connected} "
-            f"restore_charging_from_latch_on_boot={self.restore_charging_from_latch_on_boot}")
-        if self.restore_charging_from_latch_on_boot and self.is_connected:
-            self._transition_to(DockingState.CHARGING)
-            self.get_logger().info(
-                "Restored CHARGING from charge latch at startup (restore_charging_from_latch_on_boot=true).")
+            f"Auto Docking Node Refactored & Ready. charge_connected_latch={self.is_connected}")
 
     # --- Callbacks ---
 
@@ -182,29 +152,12 @@ class AutoDockingNode(Node):
         self.get_logger().info(f"Transitioning: {self.state.value} -> {new_state.value}")
         self.state = new_state
         self.state_start_time = self.get_clock().now()
-        if new_state == DockingState.ROTATING:
-            self._reset_rotation_stability()
-        if new_state == DockingState.APPROACHING:
-            # Latch may be stale true while robot is at tag0 not touching; /alarm_state is edge-only.
-            # Require a new contact edge during this dock session.
-            if self.is_connected:
-                self.is_connected = False
-                self._save_charge_latch()
-                self.get_logger().info(
-                    "Cleared charge latch at dock sequence start (await contact / alarm edge).")
-        if new_state == DockingState.LEAVE_CHARGER:
-            # Avoid stale latch + quiet /alarm_state leaving docking stuck in CHARGING after undock.
-            if self.is_connected:
-                self.is_connected = False
-                self._save_charge_latch()
-                self.get_logger().info(
-                    "Cleared charge latch at leave_charger start (optimistic undock).")
-            if self.robot_pose is not None:
-                self.leave_start_xy = (
-                    self.robot_pose.position.x,
-                    self.robot_pose.position.y
-                )
-                self.leave_stop_time = None
+        if new_state == DockingState.LEAVE_CHARGER and self.robot_pose is not None:
+            self.leave_start_xy = (
+                self.robot_pose.position.x,
+                self.robot_pose.position.y
+            )
+            self.leave_stop_time = None
         elif new_state == DockingState.DOCKING and self.robot_pose is not None:
             self.dock_start_xy = (
                 self.robot_pose.position.x,
@@ -228,63 +181,24 @@ class AutoDockingNode(Node):
     def _normalize_angle(self, angle):
         return math.atan2(math.sin(angle), math.cos(angle))
 
-    def _lookup_map_yaw(self):
-        """Yaw of base_link in map (same convention as robot_navigator.getCurrentPose)."""
-        try:
-            t = self.tf_buffer.lookup_transform(
-                self.global_frame,
-                self.base_frame,
-                Time(),
-                timeout=Duration(seconds=0.1))
-            r = t.transform.rotation
-            return math.atan2(
-                2.0 * (r.w * r.z + r.x * r.y),
-                1.0 - 2.0 * (r.y * r.y + r.z * r.z))
-        except TransformException as e:
-            now = self.get_clock().now()
-            if (
-                self._tf_warn_last is None
-                or (now - self._tf_warn_last).nanoseconds > 5e9
-            ):
-                self.get_logger().warning(
-                    f"map yaw lookup failed ({self.global_frame}<-{self.base_frame}): {e}; "
-                    "falling back to /odom for this cycle")
-                self._tf_warn_last = now
-            return None
-
-    def _yaw_for_rotation_control(self):
-        """Same frame for approach snapshot and rotate closed-loop (no map/odom mixing)."""
-        if self.use_map_frame_for_rotation:
-            return self._lookup_map_yaw()
-        if self.robot_pose is not None:
-            return self._get_yaw(self.robot_pose.orientation)
-        return None
-
-    def _reset_rotation_stability(self):
-        self._rotate_stable_count = 0
-
     # --- State Behaviors ---
 
     def _handle_approaching(self):
-        current_yaw = self._yaw_for_rotation_control()
-        if current_yaw is None:
+        if not self.robot_pose:
             self._stop_robot()
             return
+        current_yaw = self._get_yaw(self.robot_pose.orientation)
         self.target_yaw = self._normalize_angle(current_yaw - math.pi)
-        frame = self.global_frame if self.use_map_frame_for_rotation else "odom(/odom)"
-        self.get_logger().info(
-            f"Dock rotate target_yaw={self.target_yaw:.3f} rad (snapshot frame={frame})")
         self._transition_to(DockingState.ROTATING)
 
     def _handle_rotating(self):
-        current_yaw = self._yaw_for_rotation_control()
-        if current_yaw is None:
+        if not self.robot_pose:
             self._stop_robot()
             return
+        current_yaw = self._get_yaw(self.robot_pose.orientation)
         err = self._normalize_angle(self.target_yaw - current_yaw)
 
         if abs(err) > self.rotate_yaw_tolerance:
-            self._rotate_stable_count = 0
             cmd = Twist()
             angular = 0.6 * err
             angular = max(-self.rotate_max_speed, min(self.rotate_max_speed, angular))
@@ -292,17 +206,10 @@ class AutoDockingNode(Node):
                 angular = math.copysign(self.rotate_min_speed, err)
             cmd.angular.z = angular
             self.cmd_vel_pub.publish(cmd)
-            self.get_logger().info(
-                f"cmd: {cmd.linear.x:.2f} {cmd.angular.z:.2f}, "
-                f"current_yaw: {current_yaw:.2f}, target_yaw: {self.target_yaw:.2f}")
+            self.get_logger().info(f"cmd: {cmd.linear.x:.2f} {cmd.angular.z:.2f}, current_yaw: {current_yaw:.2f}, target_yaw: {self.target_yaw:.2f}")
         else:
-            self._rotate_stable_count += 1
             self._stop_robot()
-            if self._rotate_stable_count >= self.rotate_stable_cycles:
-                self.get_logger().info(
-                    f"Rotation settled after {self.rotate_stable_cycles} stable cycles "
-                    f"(last err={err:.4f} rad)")
-                self._transition_to(DockingState.DOCKING)
+            self._transition_to(DockingState.DOCKING)
 
     def _handle_docking(self):
         elapsed = (self.get_clock().now() - self.state_start_time).nanoseconds / 1e9
@@ -386,9 +293,8 @@ class AutoDockingNode(Node):
             elif self.state == DockingState.LEAVE_CHARGER:
                 self._handle_leaving()
             elif self.state in (DockingState.IDLE, DockingState.FAILED):
-                # CHARGING may only be entered from DOCKING (contact while backing) or startup latch
-                # above — never from IDLE/FAILED + is_connected here.
-                pass
+                if self.is_connected:
+                    self._transition_to(DockingState.CHARGING)
             elif self.state == DockingState.CHARGING:
                 if not self.is_connected:
                     self.get_logger().warn("Charging contact lost; returning to IDLE.")

@@ -324,7 +324,6 @@ protected:
   double doorway_align_min_forward_clearance_{0.43};
   double doorway_exit_commit_hold_sec_{1.4};
   bool generic_realtime_avoidance_only_{true};
-  int realtime_stop_min_cluster_points_{4};
 
 
   // Last time the controller generated a valid command

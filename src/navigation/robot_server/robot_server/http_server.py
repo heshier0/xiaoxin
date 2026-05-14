@@ -1873,16 +1873,10 @@ class NavigationServer:
                 logger.warning("Queue segment %d/%d stuck backup was rejected", idx, total)
 
             spin_ok = False
-            should_spin_after_backup = backup_ok and recovery_count > 1
-            if (not backup_ok or should_spin_after_backup) and self.queue_stuck_spin_dist > 0.0:
+            if not backup_ok and self.queue_stuck_spin_dist > 0.0:
                 spin_delta = self.queue_stuck_spin_dist
                 if recovery_count % 2 == 0:
                     spin_delta = -spin_delta
-                if should_spin_after_backup:
-                    logger.info(
-                        "Queue segment %d/%d backup succeeded but this segment stuck again; "
-                        "adding spin recovery %.3f rad.",
-                        idx, total, spin_delta)
                 if self.navigator.spin(
                     spin_dist=float(spin_delta),
                     time_allowance=int(math.ceil(self.queue_stuck_spin_timeout))

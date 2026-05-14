@@ -97,15 +97,14 @@ controller_server:
     final_goal_yaw_managed_by_post_spin: true
     front_stop_base_distance: 0.33
     # 巡航提高后略加强前向实时限速，避免门口/窄道“冲”
-    front_stop_speed_gain: 0.50
-    realtime_stop_min_cluster_points: 4
+    front_stop_speed_gain: 0.68
     doorway_side_frame_y_margin: 0.04
     laser_offset_x: 0.29374
     laser_offset_y: -0.003
     doorway_align_min_forward_speed: 0.06
     doorway_align_min_forward_clearance: 0.50
     doorway_exit_commit_hold_sec: 1.8
-    generic_realtime_avoidance_only: false
+    generic_realtime_avoidance_only: true
     progress_checker_plugin: "progress_checker"
     goal_checker_plugins: ["general_goal_checker", "position_goal_checker", "precise_goal_checker"]
     controller_plugins: ["FollowPath"]

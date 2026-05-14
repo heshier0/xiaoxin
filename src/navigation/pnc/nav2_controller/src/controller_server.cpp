@@ -156,9 +156,6 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter(
     "generic_realtime_avoidance_only",
     rclcpp::ParameterValue(generic_realtime_avoidance_only_));
-  declare_parameter(
-    "realtime_stop_min_cluster_points",
-    rclcpp::ParameterValue(realtime_stop_min_cluster_points_));
 //############
   // The costmap node is used in the implementation of the controller
   costmap_ros_ = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
@@ -245,7 +242,6 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
   get_parameter("doorway_align_min_forward_clearance", doorway_align_min_forward_clearance_);
   get_parameter("doorway_exit_commit_hold_sec", doorway_exit_commit_hold_sec_);
   get_parameter("generic_realtime_avoidance_only", generic_realtime_avoidance_only_);
-  get_parameter("realtime_stop_min_cluster_points", realtime_stop_min_cluster_points_);
 
   doorway_escape_until_ = now();
   doorway_escape_cooldown_until_ = now();
@@ -928,7 +924,7 @@ void ControllerServer::computeAndPublishVelocity()
   const double FORWARD_PATH_MIN_X = 0.08;
   const double LASER_OFFSET_X = laser_offset_x_;
   const double LASER_OFFSET_Y = laser_offset_y_;
-  const int MIN_STOP_CLUSTER_POINTS = std::max(1, realtime_stop_min_cluster_points_);
+  const int MIN_STOP_CLUSTER_POINTS = 2;  // 斜角过门时激光打到门框可能有间隙，降低门槛
 
   std::lock_guard<std::mutex> lock(scan_mutex_);
   double min_dist = 100.0;
@@ -2347,10 +2343,6 @@ ControllerServer::dynamicParametersCallback(std::vector<rclcpp::Parameter> param
         doorway_exit_commit_hold_sec_ = parameter.as_double();
       } else if (name == "generic_realtime_avoidance_only") {
         generic_realtime_avoidance_only_ = parameter.as_bool();
-      }
-    } else if (type == ParameterType::PARAMETER_INTEGER) {
-      if (name == "realtime_stop_min_cluster_points") {
-        realtime_stop_min_cluster_points_ = std::max(1, static_cast<int>(parameter.as_int()));
       }
     } else if (type == ParameterType::PARAMETER_BOOL && name == "staged_goal_mode") {
       staged_goal_mode_ = parameter.as_bool();
