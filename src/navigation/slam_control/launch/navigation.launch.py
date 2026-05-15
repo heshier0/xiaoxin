@@ -225,6 +225,20 @@ def generate_launch_description():
         output='screen',
     )
 
+    rotation_safety_filter_node = Node(
+        package='slam_control',
+        executable='rotation_safety_filter',
+        name='rotation_safety_filter',
+        prefix=['taskset -c ', cpu_affinity],
+        parameters=[{
+            'raw_cmd_topic': 'cmd_vel_pre_collision',
+            'collision_cmd_topic': 'cmd_vel_collision',
+            'output_cmd_topic': 'cmd_vel',
+            'scan_topic': '/scan',
+        }],
+        output='screen',
+    )
+
     # Create the launch description and populate
     ld = LaunchDescription()
 
@@ -245,6 +259,7 @@ def generate_launch_description():
     ld.add_action(auto_docking_node)
     ld.add_action(simple_odom_node)
     ld.add_action(collision_monitor_node)
+    ld.add_action(rotation_safety_filter_node)
 
     ld.add_action(load_nav2_container)
     ld.add_action(load_composable_nodes)

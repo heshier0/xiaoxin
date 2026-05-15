@@ -19,6 +19,7 @@ from rclpy.node import Node
 from std_srvs.srv import Empty
 from std_msgs.msg import String
 from geometry_msgs.msg import PoseStamped, Twist
+from sensor_msgs.msg import LaserScan
 
 # External module imports
 from rclpy.executors import MultiThreadedExecutor
@@ -81,17 +82,32 @@ QUEUE_SEGMENT_ACTION_IDLE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_AC
 QUEUE_SEGMENT_MAX_ATTEMPTS = int(os.environ.get("ROBOT_QUEUE_SEGMENT_MAX_ATTEMPTS", "2"))
 QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW = float(os.environ.get("ROBOT_QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW", "3.0"))
 QUEUE_SEGMENT_RETRY_DELAY = float(os.environ.get("ROBOT_QUEUE_SEGMENT_RETRY_DELAY", "1.2"))
+# Queue segment finalize: aligned with Nav2 (~0.15m) and cmd_vel yaw settle in logs.
+QUEUE_SEGMENT_ARRIVAL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ARRIVAL_TOLERANCE", "0.18"))
+QUEUE_SEGMENT_FINALIZE_ENABLED = _env_flag("ROBOT_QUEUE_SEGMENT_FINALIZE_ENABLED", "true")
+QUEUE_SEGMENT_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_YAW_TOLERANCE", "0.45"))
+QUEUE_SEGMENT_FINAL_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_TIMEOUT", "40.0"))
+QUEUE_SEGMENT_FINAL_STABLE_HOLD = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_STABLE_HOLD", "0.4"))
+QUEUE_SEGMENT_XY_FAIL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_XY_FAIL_TOLERANCE", "0.80"))
+QUEUE_START_MAX_GOAL_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_MAX_GOAL_DISTANCE", "1.20"))
+QUEUE_START_GOAL_DISTANCE_WARN_ONLY = _env_flag("ROBOT_QUEUE_START_GOAL_DISTANCE_WARN_ONLY", "true")
 QUEUE_STUCK_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_RECOVERY_ENABLED", "true")
-QUEUE_STUCK_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_TIMEOUT", "12.0"))
-QUEUE_STUCK_MIN_MOVE = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_MOVE", "0.015"))
-QUEUE_STUCK_MIN_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_YAW", "0.03"))
+QUEUE_STUCK_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_TIMEOUT", "6.0"))
+QUEUE_STUCK_MIN_MOVE = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_MOVE", "0.025"))
+QUEUE_STUCK_MIN_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_YAW", "0.05"))
 QUEUE_STUCK_GOAL_DISTANCE_SKIP = float(os.environ.get("ROBOT_QUEUE_STUCK_GOAL_DISTANCE_SKIP", "0.35"))
 QUEUE_STUCK_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_STUCK_MAX_RECOVERIES", "2"))
-QUEUE_STUCK_BACKUP_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DIST", "0.12"))
-QUEUE_STUCK_BACKUP_SPEED = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.04"))
-QUEUE_STUCK_BACKUP_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "8.0"))
+QUEUE_STUCK_BACKUP_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DIST", "0.30"))
+QUEUE_STUCK_BACKUP_SPEED = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.05"))
+QUEUE_STUCK_BACKUP_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "10.0"))
 QUEUE_STUCK_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_DIST", "0.18"))
 QUEUE_STUCK_SPIN_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_TIMEOUT", "8.0"))
+QUEUE_STUCK_POST_BACKUP_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_POST_BACKUP_SPIN_DIST", "0.28"))
+QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND = float(os.environ.get("ROBOT_QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND", "0.04"))
+QUEUE_STUCK_SCAN_MAX_AGE = float(os.environ.get("ROBOT_QUEUE_STUCK_SCAN_MAX_AGE", "0.6"))
+QUEUE_STUCK_LASER_OFFSET_X = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_X", "0.29374"))
+QUEUE_STUCK_LASER_OFFSET_Y = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_Y", "-0.003"))
+QUEUE_STUCK_LASER_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_YAW", "3.14159"))
 SINGLE_STRUCTURED_NAV_ENABLED = _env_flag("ROBOT_SINGLE_STRUCTURED_NAV_ENABLED", "false")
 SINGLE_NARROW_CLEARANCE_THRESHOLD = float(os.environ.get("ROBOT_SINGLE_NARROW_CLEARANCE_THRESHOLD", "0.50"))
 SINGLE_NARROW_MIN_SEGMENT_LENGTH = float(os.environ.get("ROBOT_SINGLE_NARROW_MIN_SEGMENT_LENGTH", "0.45"))
@@ -194,6 +210,9 @@ class NavigationServer:
         self._last_cmd_vel_time = 0.0
         self._last_cmd_vel = (0.0, 0.0)
         self._active_action_until = {}
+        self._scan_lock = threading.Lock()
+        self._last_scan = None
+        self._last_scan_time = 0.0
 
         # 静态地图可达性检测器
         self.static_map_checker = StaticMapReachabilityChecker()
@@ -208,6 +227,7 @@ class NavigationServer:
         self.executor.add_node(self.navigator)
         self.cmd_vel_pub = self.navigator.create_publisher(Twist, '/cmd_vel', 10)
         self._setup_motion_state_subscriptions()
+        self._setup_scan_subscription()
         
         # 订阅静态地图话题
         self._setup_static_map_subscription()
@@ -249,6 +269,15 @@ class NavigationServer:
         self.queue_segment_max_attempts = max(1, QUEUE_SEGMENT_MAX_ATTEMPTS)
         self.queue_segment_early_failure_retry_window = QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW
         self.queue_segment_retry_delay = QUEUE_SEGMENT_RETRY_DELAY
+        self.queue_segment_arrival_tolerance = max(0.02, QUEUE_SEGMENT_ARRIVAL_TOLERANCE)
+        self.queue_segment_finalize_enabled = QUEUE_SEGMENT_FINALIZE_ENABLED
+        self.queue_segment_final_yaw_tolerance = max(0.02, QUEUE_SEGMENT_FINAL_YAW_TOLERANCE)
+        self.queue_segment_final_timeout = max(5.0, QUEUE_SEGMENT_FINAL_TIMEOUT)
+        self.queue_segment_final_stable_hold = max(0.0, QUEUE_SEGMENT_FINAL_STABLE_HOLD)
+        self.queue_segment_xy_fail_tolerance = max(
+            self.queue_segment_arrival_tolerance, QUEUE_SEGMENT_XY_FAIL_TOLERANCE)
+        self.queue_start_max_goal_distance = max(0.20, QUEUE_START_MAX_GOAL_DISTANCE)
+        self.queue_start_goal_distance_warn_only = QUEUE_START_GOAL_DISTANCE_WARN_ONLY
         self.queue_stuck_recovery_enabled = QUEUE_STUCK_RECOVERY_ENABLED
         self.queue_stuck_timeout = max(1.0, QUEUE_STUCK_TIMEOUT)
         self.queue_stuck_min_move = max(0.0, QUEUE_STUCK_MIN_MOVE)
@@ -260,6 +289,13 @@ class NavigationServer:
         self.queue_stuck_backup_timeout = max(1.0, QUEUE_STUCK_BACKUP_TIMEOUT)
         self.queue_stuck_spin_dist = max(0.0, QUEUE_STUCK_SPIN_DIST)
         self.queue_stuck_spin_timeout = max(1.0, QUEUE_STUCK_SPIN_TIMEOUT)
+        self.queue_stuck_post_backup_spin_dist = max(0.0, QUEUE_STUCK_POST_BACKUP_SPIN_DIST)
+        self.queue_stuck_side_clearance_deadband = max(0.0, QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND)
+        self.queue_stuck_scan_max_age = max(0.05, QUEUE_STUCK_SCAN_MAX_AGE)
+        self.queue_stuck_laser_offset_x = QUEUE_STUCK_LASER_OFFSET_X
+        self.queue_stuck_laser_offset_y = QUEUE_STUCK_LASER_OFFSET_Y
+        self.queue_stuck_laser_cos_yaw = math.cos(QUEUE_STUCK_LASER_YAW)
+        self.queue_stuck_laser_sin_yaw = math.sin(QUEUE_STUCK_LASER_YAW)
         self.single_structured_nav_enabled = SINGLE_STRUCTURED_NAV_ENABLED
         self.single_narrow_clearance_threshold = SINGLE_NARROW_CLEARANCE_THRESHOLD
         self.single_narrow_min_segment_length = SINGLE_NARROW_MIN_SEGMENT_LENGTH
@@ -651,6 +687,21 @@ class NavigationServer:
                 10
             )
         logger.info("Subscribed to motion/action topics for robot state synthesis")
+
+    def _setup_scan_subscription(self):
+        from rclpy.qos import qos_profile_sensor_data
+        self.navigator.create_subscription(
+            LaserScan,
+            '/scan',
+            self._scan_callback,
+            qos_profile_sensor_data
+        )
+        logger.info("Subscribed to /scan for stuck recovery side-clearance decisions")
+
+    def _scan_callback(self, msg):
+        with self._scan_lock:
+            self._last_scan = msg
+            self._last_scan_time = time.time()
 
     def _cmd_vel_callback(self, msg):
         linear = float(msg.linear.x)
@@ -1390,9 +1441,26 @@ class NavigationServer:
                 )
 
         adjusted = []
-        for waypoint in prepared:
+        for idx, waypoint in enumerate(prepared):
             theta = waypoint['theta']
-            adjusted.append((waypoint['x'], waypoint['y'], self._normalize_angle(theta)))
+            if idx < len(prepared) - 1:
+                next_waypoint = prepared[idx + 1]
+                theta = self._segment_heading(
+                    waypoint['x'], waypoint['y'],
+                    next_waypoint['x'], next_waypoint['y'],
+                    theta
+                )
+                logger.info(
+                    "Queue waypoint %s uses next-segment heading %.2f rad instead of stored yaw %.2f rad",
+                    waypoint.get('tag') or "__unnamed__",
+                    theta,
+                    waypoint['theta'])
+            adjusted.append({
+                'x': waypoint['x'],
+                'y': waypoint['y'],
+                'theta': self._normalize_angle(theta),
+                'tag': waypoint.get('tag'),
+            })
 
         return adjusted
 
@@ -1837,6 +1905,224 @@ class NavigationServer:
 
         return time.time() - baseline_time >= self.queue_stuck_timeout
 
+    def _queue_side_clearances(self):
+        with self._scan_lock:
+            scan = self._last_scan
+            scan_age = time.time() - self._last_scan_time
+
+        if scan is None or scan_age > self.queue_stuck_scan_max_age:
+            return None
+
+        left_min = None
+        right_min = None
+        front_min = None
+        angle = float(scan.angle_min)
+        for r in scan.ranges:
+            if math.isfinite(r) and scan.range_min <= r <= scan.range_max:
+                lx = float(r) * math.cos(angle)
+                ly = float(r) * math.sin(angle)
+                x = (
+                    self.queue_stuck_laser_offset_x
+                    + self.queue_stuck_laser_cos_yaw * lx
+                    - self.queue_stuck_laser_sin_yaw * ly
+                )
+                y = (
+                    self.queue_stuck_laser_offset_y
+                    + self.queue_stuck_laser_sin_yaw * lx
+                    + self.queue_stuck_laser_cos_yaw * ly
+                )
+                if 0.10 <= x <= 1.10:
+                    if 0.05 <= y <= 0.55:
+                        left_min = y if left_min is None else min(left_min, y)
+                    elif -0.55 <= y <= -0.05:
+                        right_clearance = abs(y)
+                        right_min = right_clearance if right_min is None else min(right_min, right_clearance)
+                    elif abs(y) <= 0.18:
+                        front_min = x if front_min is None else min(front_min, x)
+            angle += float(scan.angle_increment)
+
+        if left_min is None and right_min is None:
+            if front_min is not None:
+                return front_min, front_min
+            return None
+        if left_min is None:
+            left_min = right_min
+        if right_min is None:
+            right_min = left_min
+        return left_min, right_min
+
+    def _finalize_queue_segment_pose(self, idx, total, target_x, target_y, target_theta, tag=None):
+        """
+        Nav2 may report success after XY-only convergence. Hold each queue segment
+        until commanded XY and yaw are both within tolerance before advancing.
+        """
+        if not self.queue_segment_finalize_enabled:
+            return self._verify_queue_segment_arrival(
+                idx, total, target_x, target_y, tag=tag)
+
+        tag_label = tag or f"segment_{idx}"
+        deadline = time.time() + self.queue_segment_final_timeout
+        stable_since = None
+
+        while time.time() < deadline:
+            if self._get_state() == RobotState.CANCELLING:
+                self._stop_direct_cmd()
+                return TaskResult.CANCELED
+
+            x_now, y_now, theta_now = self.navigator.getCurrentPose()
+            dist_now = self._distance_xy(
+                float(x_now), float(y_now), float(target_x), float(target_y))
+            yaw_now = abs(self._normalize_angle(float(target_theta) - float(theta_now)))
+
+            if dist_now > self.queue_segment_xy_fail_tolerance:
+                logger.error(
+                    "Queue segment %d/%d finalize aborted: robot %.2fm from %s "
+                    "(tol %.2fm); localization may have drifted",
+                    idx, total, dist_now, tag_label, self.queue_segment_xy_fail_tolerance)
+                self._mark_pose_untrusted(
+                    f"queue_segment_{idx}_finalize_xy: {dist_now:.2f}m from {tag_label}")
+                return TaskResult.FAILED
+
+            in_xy = dist_now <= self.queue_segment_arrival_tolerance
+            in_yaw = yaw_now <= self.queue_segment_final_yaw_tolerance
+
+            if in_xy and in_yaw:
+                if stable_since is None:
+                    stable_since = time.time()
+                elif time.time() - stable_since >= self.queue_segment_final_stable_hold:
+                    logger.info(
+                        "Queue segment %d/%d %s finalized: dist=%.3f m yaw=%.3f rad hold=%.1fs",
+                        idx, total, tag_label, dist_now, yaw_now,
+                        self.queue_segment_final_stable_hold)
+                    self._stop_direct_cmd()
+                    return TaskResult.SUCCEEDED
+                time.sleep(0.12)
+                continue
+
+            stable_since = None
+
+            if not in_xy:
+                approach_yaw = self._approach_bearing(
+                    x_now, y_now, float(target_x), float(target_y), target_theta)
+                logger.info(
+                    "Queue segment %d/%d %s XY tighten: dist=%.3f m -> (%.2f, %.2f)",
+                    idx, total, tag_label, dist_now, float(target_x), float(target_y))
+                if not self.navigator.goToPoseByPoint(
+                        float(target_x), float(target_y), approach_yaw):
+                    logger.warning(
+                        "Queue segment %d/%d %s position-tighten goal rejected by Nav2",
+                        idx, total, tag_label)
+                    return TaskResult.FAILED
+                nav_wait = self._wait_current_task_result(
+                    f"queue_segment_{idx}_xy_finalize",
+                    timeout_sec=self.single_final_nav_wait_timeout,
+                    drift_recovery=True)
+                if nav_wait == TaskResult.CANCELED:
+                    return TaskResult.CANCELED
+                if nav_wait != TaskResult.SUCCEEDED:
+                    logger.warning(
+                        "Queue segment %d/%d %s XY tighten finished with %s",
+                        idx, total, tag_label, nav_wait)
+                time.sleep(0.15)
+                continue
+
+            align_budget = min(
+                18.0,
+                max(4.0, deadline - time.time(), yaw_now / 0.05 + 4.0))
+            self._direct_align_yaw(
+                float(target_theta),
+                self.queue_segment_final_yaw_tolerance,
+                align_budget,
+                self.single_final_align_min_speed,
+                self.single_final_align_max_speed,
+                f"Queue segment {idx}/{total} {tag_label} yaw",
+                gain=self.single_final_direct_yaw_gain)
+            time.sleep(0.12)
+
+        x_end, y_end, t_end = self.navigator.getCurrentPose()
+        dist_end = self._distance_xy(
+            float(x_end), float(y_end), float(target_x), float(target_y))
+        yaw_end = abs(self._normalize_angle(float(target_theta) - float(t_end)))
+        self._stop_direct_cmd()
+        logger.warning(
+            "Queue segment %d/%d %s finalize timed out: dist=%.3f m yaw=%.3f rad "
+            "(tol %.3f m / %.3f rad)",
+            idx, total, tag_label, dist_end, yaw_end,
+            self.queue_segment_arrival_tolerance,
+            self.queue_segment_final_yaw_tolerance)
+        if dist_end <= self.queue_segment_arrival_tolerance:
+            if yaw_end > self.queue_segment_final_yaw_tolerance:
+                logger.warning(
+                    "Queue segment %d/%d %s: XY within %.3fm but yaw %.3frad > %.3frad; "
+                    "continuing queue (no new failure state).",
+                    idx, total, tag_label,
+                    self.queue_segment_arrival_tolerance,
+                    yaw_end, self.queue_segment_final_yaw_tolerance)
+            return TaskResult.SUCCEEDED
+        if dist_end > self.queue_segment_xy_fail_tolerance:
+            self._mark_pose_untrusted(
+                f"queue_segment_{idx}_finalize_timeout: {dist_end:.2f}m from {tag_label}")
+        return TaskResult.FAILED
+
+    def _verify_queue_segment_arrival(self, idx, total, target_x, target_y, tag=None):
+        """Nav2 may succeed while map pose is far from the commanded waypoint."""
+        try:
+            x_now, y_now, _ = self.navigator.getCurrentPose()
+        except Exception as e:
+            logger.error(
+                "Queue segment %d/%d arrival check failed to read pose: %s",
+                idx, total, e)
+            return TaskResult.FAILED
+
+        dist = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
+        if dist <= self.queue_segment_arrival_tolerance:
+            return TaskResult.SUCCEEDED
+
+        tag_label = tag or f"segment_{idx}"
+        logger.error(
+            "Queue segment %d/%d Nav2 reported success but robot is %.2fm from "
+            "commanded waypoint %s (%.2f, %.2f); actual=(%.2f, %.2f), tol=%.2fm",
+            idx, total, dist, tag_label, float(target_x), float(target_y),
+            x_now, y_now, self.queue_segment_arrival_tolerance)
+        self._mark_pose_untrusted(
+            f"queue_segment_{idx}_arrival_mismatch: {dist:.2f}m from {tag_label}")
+        return TaskResult.FAILED
+
+    def _wait_for_queue_recovery_scan(self, after_time, timeout=0.8):
+        deadline = time.time() + max(0.0, timeout)
+        while time.time() < deadline:
+            with self._scan_lock:
+                scan_time = self._last_scan_time
+            if scan_time >= after_time:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _queue_recovery_spin_delta(self, recovery_count):
+        spin_dist = self.queue_stuck_post_backup_spin_dist or self.queue_stuck_spin_dist
+        if spin_dist <= 0.0:
+            return 0.0, "disabled"
+
+        clearances = self._queue_side_clearances()
+        if clearances is None:
+            sign = -1.0 if recovery_count % 2 else 1.0
+            return sign * spin_dist, "scan unavailable; alternating"
+
+        left_min, right_min = clearances
+        if left_min is not None and right_min is not None:
+            if left_min + self.queue_stuck_side_clearance_deadband < right_min:
+                return -spin_dist, f"left closer ({left_min:.2f}m < {right_min:.2f}m)"
+            if right_min + self.queue_stuck_side_clearance_deadband < left_min:
+                return spin_dist, f"right closer ({right_min:.2f}m < {left_min:.2f}m)"
+
+        if left_min is not None and right_min is None:
+            return -spin_dist, f"left side obstacle only ({left_min:.2f}m)"
+        if right_min is not None and left_min is None:
+            return spin_dist, f"right side obstacle only ({right_min:.2f}m)"
+
+        sign = -1.0 if recovery_count % 2 else 1.0
+        return sign * spin_dist, f"side clearances balanced (left={left_min:.2f}m right={right_min:.2f}m); alternating"
+
     def _run_queue_stuck_recovery(self, idx, total, attempt, recovery_count):
         logger.warning(
             "Queue segment %d/%d attempt %d stuck for %.1fs; running recovery %d/%d.",
@@ -1872,11 +2158,23 @@ class NavigationServer:
             else:
                 logger.warning("Queue segment %d/%d stuck backup was rejected", idx, total)
 
+            if backup_ok:
+                scan_ready = self._wait_for_queue_recovery_scan(after_time=time.time(), timeout=0.8)
+                if not scan_ready:
+                    logger.warning(
+                        "Queue segment %d/%d did not receive a fresh scan after backup; recovery spin may alternate.",
+                        idx, total)
+
             spin_ok = False
-            if not backup_ok and self.queue_stuck_spin_dist > 0.0:
-                spin_delta = self.queue_stuck_spin_dist
-                if recovery_count % 2 == 0:
-                    spin_delta = -spin_delta
+            spin_delta, spin_reason = self._queue_recovery_spin_delta(recovery_count)
+            should_spin = (
+                abs(spin_delta) > 0.0 and
+                (backup_ok or self.queue_stuck_spin_dist > 0.0)
+            )
+            if should_spin:
+                logger.info(
+                    "Queue segment %d/%d recovery spin %.2f rad after backup=%s: %s",
+                    idx, total, spin_delta, backup_ok, spin_reason)
                 if self.navigator.spin(
                     spin_dist=float(spin_delta),
                     time_allowance=int(math.ceil(self.queue_stuck_spin_timeout))
@@ -1906,7 +2204,31 @@ class NavigationServer:
     def _run_queue_waypoints_sequentially(self, waypoints, allow_structured=True):
         """Run queue goals one-by-one to avoid closed-loop paths confusing local control."""
         total = len(waypoints)
-        for idx, (x, y, theta) in enumerate(waypoints, start=1):
+        for idx, waypoint in enumerate(waypoints, start=1):
+            x = float(waypoint['x'])
+            y = float(waypoint['y'])
+            theta = float(waypoint['theta'])
+            tag = waypoint.get('tag')
+            if idx == 1:
+                cx, cy, _ = self.navigator.getCurrentPose()
+                start_dist = self._distance_xy(cx, cy, x, y)
+                if start_dist > self.queue_start_max_goal_distance:
+                    msg = (
+                        f"Queue segment 1/{total} start pose is {start_dist:.2f}m from "
+                        f"first goal {tag or 'waypoint_1'} ({x:.2f}, {y:.2f}); "
+                        f"current=({cx:.2f}, {cy:.2f})"
+                    )
+                    if self.queue_start_goal_distance_warn_only:
+                        logger.warning(
+                            "%s. Continuing because start-distance check is warn-only; "
+                            "set initial pose for better accuracy.",
+                            msg)
+                    else:
+                        logger.error(
+                            "%s. Set initial pose before queue navigation.", msg)
+                        self._mark_pose_untrusted(
+                            f"queue_start_far_from_goal: {start_dist:.2f}m to {tag or 'waypoint_1'}")
+                        return TaskResult.FAILED
             if self._get_state() == RobotState.CANCELLING:
                 self.navigator.cancelTask()
                 return TaskResult.CANCELED
@@ -2007,10 +2329,16 @@ class NavigationServer:
             if segment_result != TaskResult.SUCCEEDED:
                 return segment_result
 
-            refine_result = self._maybe_refine_queue_segment_pose(
-                idx, total, (x, y, theta))
-            if refine_result != TaskResult.SUCCEEDED:
-                return refine_result
+            finalize_result = self._finalize_queue_segment_pose(
+                idx, total, x, y, theta, tag=tag)
+            if finalize_result != TaskResult.SUCCEEDED:
+                return finalize_result
+
+            if self.queue_segment_refine_enabled and not self.queue_segment_finalize_enabled:
+                refine_result = self._maybe_refine_queue_segment_pose(
+                    idx, total, (x, y, theta))
+                if refine_result != TaskResult.SUCCEEDED:
+                    return refine_result
 
         return TaskResult.SUCCEEDED
 
@@ -2125,8 +2453,25 @@ class NavigationServer:
         except Exception as e:
             return jsonify({'error': str(e)}), 500
 
+    def _navigation_request_allowed(self):
+        """Allow new nav after ERROR once the previous nav thread has finished."""
+        state = self._get_state()
+        if state in (
+            RobotState.NAVIGATING,
+            RobotState.CANCELLING,
+            RobotState.DOCKING,
+            RobotState.LEAVING_CHARGER,
+        ):
+            return False
+        if state == RobotState.ERROR:
+            nav_thread = getattr(self, "nav_thread", None)
+            if nav_thread is not None and nav_thread.is_alive():
+                return False
+            return True
+        return state in (RobotState.IDLE, RobotState.CHARGING)
+
     def _handle_navigate_to_pose(self):
-        if self._get_state() not in [RobotState.IDLE, RobotState.CHARGING]:
+        if not self._navigation_request_allowed():
             return jsonify({'error': 'Robot is busy'}), 409
         if not self._enforce_pose_health_or_lock("navigate_to_pose precheck"):
             return jsonify({'error': 'Robot localization is not ready'}), 409
@@ -2140,7 +2485,7 @@ class NavigationServer:
         return jsonify({'status': 'success'})
     
     def _handle_follow_waypoints(self):
-        if self._get_state() not in [RobotState.IDLE, RobotState.CHARGING]:
+        if not self._navigation_request_allowed():
             return jsonify({'error': 'Robot is busy'}), 409
         if not self._enforce_pose_health_or_lock("follow_waypoints precheck"):
             return jsonify({'error': 'Robot localization is not ready'}), 409
@@ -2170,7 +2515,7 @@ class NavigationServer:
         return jsonify({'status': 'success'})
 
     def _handle_go_home(self):
-        if self._get_state() not in [RobotState.IDLE, RobotState.CHARGING]:
+        if not self._navigation_request_allowed():
             return jsonify({'error': 'Robot is busy'}), 409
         if not self._enforce_pose_health_or_lock("go_home precheck"):
             return jsonify({'error': 'Robot localization is not ready'}), 409
@@ -2353,7 +2698,11 @@ class NavigationServer:
                     logger.info("Queue navigation skipped because all waypoints are already within %.2f m of the current pose.",
                                 self.queue_start_skip_distance)
                     return
-                final_queue_goal = prepared_waypoints[-1]
+                final_queue_goal = (
+                    prepared_waypoints[-1]['x'],
+                    prepared_waypoints[-1]['y'],
+                    prepared_waypoints[-1]['theta'],
+                )
                 nav_result = self._run_queue_waypoints_sequentially(prepared_waypoints)
 
             logger.info(f"Navigation finished: {nav_result}")

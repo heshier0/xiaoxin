@@ -98,7 +98,7 @@ controller_server:
     front_stop_base_distance: 0.33
     # 巡航提高后略加强前向实时限速，避免门口/窄道“冲”
     front_stop_speed_gain: 0.68
-    doorway_side_frame_y_margin: 0.04
+    doorway_side_frame_y_margin: 0.08
     laser_offset_x: 0.29374
     laser_offset_y: -0.003
     doorway_align_min_forward_speed: 0.06
@@ -146,9 +146,9 @@ controller_server:
 
       # 室内巡航约 2×；靠代价层+接近缩放+碰撞监视减速，未改全局规划
       desired_linear_vel: 0.22
-      lookahead_dist: 0.60
-      min_lookahead_dist: 0.38
-      max_lookahead_dist: 0.82
+      lookahead_dist: 0.50
+      min_lookahead_dist: 0.32
+      max_lookahead_dist: 0.75
       lookahead_time: 1.65
       transform_tolerance: 0.5
       use_velocity_scaled_lookahead_dist: false
@@ -218,10 +218,9 @@ global_costmap:
       global_frame: map
       robot_base_frame: base_link
       use_sim_time: False 
-      # Planning footprint is slightly smaller than the physical footprint because
-      # static-map door-frame pixels are thick.  Keep it close enough to real size
-      # to bias SmacPlanner2D toward the center of 0.70-0.80 m door openings.
-      footprint: "[[0.35, 0.25], [0.35, -0.25], [-0.22, -0.25], [-0.22, 0.25]]"
+      # Keep global planning close to the physical footprint so door paths stay
+      # centered instead of shaving the left/right frame.
+      footprint: "[[0.35, 0.28], [0.35, -0.28], [-0.22, -0.28], [-0.22, 0.28]]"
       footprint_padding: 0.0
       resolution: 0.05
       track_unknown_space: true
@@ -322,7 +321,7 @@ collision_monitor:
     base_frame_id: "base_link"
     odom_frame_id: "odom"
     cmd_vel_in_topic: "cmd_vel_pre_collision"
-    cmd_vel_out_topic: "cmd_vel"
+    cmd_vel_out_topic: "cmd_vel_collision"
     transform_tolerance: 1.5
     source_timeout: 0.8
     base_shift_correction: True
