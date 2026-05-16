@@ -939,6 +939,8 @@ class MapEditor(QMainWindow):
                 "IDLE": ("空闲", "color: #5cb85c;"),
                 "WAITING_NAV2": ("正在激活导航服务...", "color: #f0ad4e;"),
                 "NAVIGATING": ("正在导航中...", "color: #5bc0de;"),
+                "DOCKING": ("正在对接充电桩...", "color: #f0ad4e;"),
+                "LEAVE_CHARGER": ("正在离开充电桩...", "color: #f0ad4e;"),
                 "CANCELLING": ("正在取消...", "color: #d9534f;"),
                 "ERROR": ("机器人异常", "color: #d9534f;"),
                 "CHARGING": ("正在充电...", "color: #9b59b6;"),

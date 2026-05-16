@@ -145,11 +145,22 @@ POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "1
 POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "2.0"))
 HOME_DOCK_POSITION_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_POSITION_TOLERANCE", "0.18"))
 HOME_DOCK_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_YAW_TOLERANCE", "0.10"))
+HOME_DOCK_LATERAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LATERAL_TOLERANCE", "0.04"))
+HOME_DOCK_LONGITUDINAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LONGITUDINAL_TOLERANCE", "0.18"))
 HOME_DOCK_REFINE_ATTEMPTS = int(os.environ.get("ROBOT_HOME_DOCK_REFINE_ATTEMPTS", "3"))
 HOME_DOCK_REFINE_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_REFINE_TIMEOUT", "30.0"))
 HOME_DOCK_DIRECT_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_TIMEOUT", "12.0"))
 HOME_DOCK_DIRECT_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MIN_SPEED", "0.035"))
 HOME_DOCK_DIRECT_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MAX_SPEED", "0.18"))
+HOME_DOCK_APPROACH_ENABLED = _env_flag("ROBOT_HOME_DOCK_APPROACH_ENABLED", "true")
+HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "0.55"))
+HOME_DOCK_APPROACH_RETRIES = int(os.environ.get("ROBOT_HOME_DOCK_APPROACH_RETRIES", "2"))
+HOME_DOCK_APPROACH_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_TIMEOUT", "90.0"))
+HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "60.0"))
+HOME_DOCK_BACK_IN_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_YAW_TOLERANCE", "0.05"))
+HOME_DOCK_BACK_IN_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_TIMEOUT", "30.0"))
+HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED", "0.025"))
+HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED", "0.12"))
 
 class DockingClient:
     """负责与 auto_docking_node 通信的 ROS2 客户端"""
@@ -161,6 +172,7 @@ class DockingClient:
         # 订阅对接节点的状态
         self.node.create_subscription(String, '/docking/status', self._status_cb, 10)
         self.start_client = self.node.create_client(Empty, '/start_docking')
+        self.start_aligned_client = self.node.create_client(Empty, '/start_docking_aligned')
         self.leave_client = self.node.create_client(Empty, '/leave_charger')
 
     def _status_cb(self, msg: String):
@@ -177,6 +189,13 @@ class DockingClient:
         req = Empty.Request()
         fut = self.start_client.call_async(req)
         return True # 异步触发成功
+
+    def start_docking_aligned(self, timeout=10.0):
+        if not self.start_aligned_client.wait_for_service(timeout_sec=2.0):
+            return False
+        req = Empty.Request()
+        self.start_aligned_client.call_async(req)
+        return True
 
     def leave_charger(self, timeout=10.0):
         if not self.leave_client.wait_for_service(timeout_sec=2.0):
@@ -320,11 +339,22 @@ class NavigationServer:
         self.pose_health_max_speed_mps = POSE_HEALTH_MAX_SPEED_MPS
         self.home_dock_position_tolerance = HOME_DOCK_POSITION_TOLERANCE
         self.home_dock_yaw_tolerance = HOME_DOCK_YAW_TOLERANCE
+        self.home_dock_lateral_tolerance = HOME_DOCK_LATERAL_TOLERANCE
+        self.home_dock_longitudinal_tolerance = HOME_DOCK_LONGITUDINAL_TOLERANCE
         self.home_dock_refine_attempts = max(0, HOME_DOCK_REFINE_ATTEMPTS)
         self.home_dock_refine_timeout = HOME_DOCK_REFINE_TIMEOUT
         self.home_dock_direct_align_timeout = HOME_DOCK_DIRECT_ALIGN_TIMEOUT
         self.home_dock_direct_align_min_speed = HOME_DOCK_DIRECT_ALIGN_MIN_SPEED
         self.home_dock_direct_align_max_speed = HOME_DOCK_DIRECT_ALIGN_MAX_SPEED
+        self.home_dock_approach_enabled = HOME_DOCK_APPROACH_ENABLED
+        self.home_dock_approach_distance = HOME_DOCK_APPROACH_DISTANCE
+        self.home_dock_approach_retries = max(0, HOME_DOCK_APPROACH_RETRIES)
+        self.home_dock_approach_timeout = HOME_DOCK_APPROACH_TIMEOUT
+        self.home_dock_final_timeout = HOME_DOCK_FINAL_TIMEOUT
+        self.home_dock_back_in_yaw_tolerance = HOME_DOCK_BACK_IN_YAW_TOLERANCE
+        self.home_dock_back_in_align_timeout = HOME_DOCK_BACK_IN_ALIGN_TIMEOUT
+        self.home_dock_back_in_align_min_speed = HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED
+        self.home_dock_back_in_align_max_speed = HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED
         self._last_pose_health_sample = None
         self._last_reported_pose = None
         self._last_reported_pose_lock = threading.Lock()
@@ -881,6 +911,11 @@ class NavigationServer:
         }
 
     def _set_state(self, state: RobotState):
+        if state == RobotState.ERROR:
+            motion = self._get_motion_snapshot()
+            if not motion["motion_action_active"] and not motion["cmd_vel_active"]:
+                logger.info("Robot is stopped; normalizing ERROR state to IDLE")
+                state = RobotState.IDLE
         with self._state_lock:
             logger.info(f"Robot State {self._current_state.value} -> {state.value}")
             self._current_state = state
@@ -892,9 +927,14 @@ class NavigationServer:
     def _get_state(self) -> RobotState:
         motion = self._get_motion_snapshot()
         with self._state_lock:
-            # Display state is synthesized from real motion first, then task state.
+            # Docking/undocking are task-specific motion states and should not be
+            # hidden behind the generic cmd_vel/action "NAVIGATING" display.
             if self._current_state == RobotState.CANCELLING:
                 return RobotState.CANCELLING
+            if self._current_state == RobotState.LEAVING_CHARGER:
+                return RobotState.LEAVING_CHARGER
+            if self._current_state == RobotState.DOCKING:
+                return RobotState.DOCKING
 
             if self.docking_client:
                 ds = self.docking_client.get_status()
@@ -1704,6 +1744,107 @@ class NavigationServer:
             self.home_dock_direct_align_max_speed,
             "Go-home docking pose")
 
+    def _direct_align_home_back_in_yaw(self, tag0_theta):
+        back_in_theta = self._normalize_angle(float(tag0_theta) + math.pi)
+        return self._direct_align_yaw(
+            back_in_theta,
+            self.home_dock_back_in_yaw_tolerance,
+            self.home_dock_back_in_align_timeout,
+            self.home_dock_back_in_align_min_speed,
+            self.home_dock_back_in_align_max_speed,
+            "Go-home back-in docking yaw")
+
+    def _home_dock_pose_error(self, current_x, current_y, current_theta, target_x, target_y, target_theta):
+        dx = float(current_x) - float(target_x)
+        dy = float(current_y) - float(target_y)
+        cos_t = math.cos(float(target_theta))
+        sin_t = math.sin(float(target_theta))
+        longitudinal_error = dx * cos_t + dy * sin_t
+        lateral_error = -dx * sin_t + dy * cos_t
+        yaw_error = abs(self._normalize_angle(float(target_theta) - float(current_theta)))
+        dist_error = math.hypot(dx, dy)
+        return dist_error, longitudinal_error, lateral_error, yaw_error
+
+    def _home_dock_approach_pose(self, pose):
+        target_x = float(pose['x'])
+        target_y = float(pose['y'])
+        target_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+        distance = max(0.05, float(self.home_dock_approach_distance))
+        approach_x = target_x - math.cos(target_theta) * distance
+        approach_y = target_y - math.sin(target_theta) * distance
+
+        if not self._map_bounds_contains(approach_x, approach_y):
+            logger.warning(
+                "Home docking virtual approach pose is outside map bounds: "
+                "approach=(%.2f, %.2f, %.2f), distance=%.2f",
+                approach_x, approach_y, target_theta, distance)
+        return approach_x, approach_y, target_theta
+
+    def _prepare_home_docking_pose(self, pose):
+        target_x = float(pose['x'])
+        target_y = float(pose['y'])
+        target_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+        approach_x, approach_y, approach_theta = self._home_dock_approach_pose(pose)
+        attempts = self.home_dock_approach_retries + 1 if self.home_dock_approach_enabled else 1
+
+        for attempt in range(1, attempts + 1):
+            if self._get_state() == RobotState.CANCELLING:
+                self.navigator.cancelTask()
+                return TaskResult.CANCELED
+
+            if self.home_dock_approach_enabled:
+                logger.info(
+                    "Go-home docking approach %d/%d: virtual approach=(%.2f, %.2f, %.2f), "
+                    "target=(%.2f, %.2f, %.2f)",
+                    attempt, attempts,
+                    approach_x, approach_y, approach_theta,
+                    target_x, target_y, target_theta)
+                if not self.navigator.goToPoseByPoint(approach_x, approach_y, approach_theta):
+                    logger.error("Go-home virtual approach goal was rejected by Nav2.")
+                    return TaskResult.FAILED
+                approach_result = self._wait_current_task_result(
+                    f"go_home_virtual_approach_{attempt}",
+                    timeout_sec=self.home_dock_approach_timeout)
+                if approach_result == TaskResult.CANCELED:
+                    return TaskResult.CANCELED
+                if approach_result != TaskResult.SUCCEEDED:
+                    logger.warning(
+                        "Go-home virtual approach %d/%d did not succeed: %s",
+                        attempt, attempts, approach_result)
+                    if attempt >= attempts:
+                        return TaskResult.FAILED
+                    continue
+
+            logger.info(
+                "Go-home docking final approach %d/%d: target=(%.2f, %.2f, %.2f)",
+                attempt, attempts, target_x, target_y, target_theta)
+            if not self.navigator.goToPoseByPoint(target_x, target_y, target_theta):
+                logger.error("Go-home docking final goal was rejected by Nav2.")
+                return TaskResult.FAILED
+            final_result = self._wait_current_task_result(
+                f"go_home_docking_final_{attempt}",
+                timeout_sec=self.home_dock_final_timeout)
+            if final_result == TaskResult.CANCELED:
+                return TaskResult.CANCELED
+            if final_result != TaskResult.SUCCEEDED:
+                logger.warning(
+                    "Go-home docking final approach %d/%d did not succeed: %s",
+                    attempt, attempts, final_result)
+                if attempt >= attempts:
+                    return TaskResult.FAILED
+                continue
+
+            if self._ensure_home_docking_pose(pose):
+                return TaskResult.SUCCEEDED
+
+            if attempt < attempts:
+                logger.warning(
+                    "Go-home docking pose still outside tolerance after final approach %d/%d; "
+                    "returning to virtual approach and retrying.",
+                    attempt, attempts)
+
+        return TaskResult.FAILED
+
     def _ensure_home_docking_pose(self, pose):
         target_x = float(pose['x'])
         target_y = float(pose['y'])
@@ -1711,55 +1852,78 @@ class NavigationServer:
 
         for attempt in range(self.home_dock_refine_attempts + 1):
             current_x, current_y, current_theta = self.navigator.getCurrentPose()
-            dist_error = self._distance_xy(current_x, current_y, target_x, target_y)
-            yaw_error = abs(self._normalize_angle(target_theta - current_theta))
+            dist_error, longitudinal_error, lateral_error, yaw_error = self._home_dock_pose_error(
+                current_x, current_y, current_theta,
+                target_x, target_y, target_theta)
+            position_ok = (
+                abs(lateral_error) <= self.home_dock_lateral_tolerance and
+                abs(longitudinal_error) <= self.home_dock_longitudinal_tolerance
+            )
+            yaw_refine_allowed = (
+                abs(lateral_error) <= self.home_dock_lateral_tolerance and
+                dist_error <= self.home_dock_position_tolerance
+            )
             if (
-                dist_error <= self.home_dock_position_tolerance and
+                position_ok and
                 yaw_error <= self.home_dock_yaw_tolerance
             ):
                 logger.info(
-                    "Go-home docking pose verified: dist=%.3f m yaw=%.3f rad",
-                    dist_error, yaw_error)
+                    "Go-home docking pose verified: dist=%.3f m longitudinal=%.3f m "
+                    "lateral=%.3f m yaw=%.3f rad",
+                    dist_error, longitudinal_error, lateral_error, yaw_error)
                 return True
 
             if attempt >= self.home_dock_refine_attempts:
-                if dist_error <= self.home_dock_position_tolerance:
+                if yaw_refine_allowed:
                     logger.warning(
                         "Go-home docking pose Nav2 heading refinement did not reach tolerance; "
-                        "falling back to direct yaw alignment: dist=%.3f m yaw=%.3f rad",
+                        "falling back to direct yaw alignment: dist=%.3f m longitudinal=%.3f m "
+                        "lateral=%.3f m yaw=%.3f rad",
                         dist_error,
+                        longitudinal_error,
+                        lateral_error,
                         yaw_error)
                     if self._direct_align_home_yaw(target_theta):
                         current_x, current_y, current_theta = self.navigator.getCurrentPose()
-                        dist_error = self._distance_xy(current_x, current_y, target_x, target_y)
-                        yaw_error = abs(self._normalize_angle(target_theta - current_theta))
+                        dist_error, longitudinal_error, lateral_error, yaw_error = self._home_dock_pose_error(
+                            current_x, current_y, current_theta,
+                            target_x, target_y, target_theta)
+                        position_ok = (
+                            abs(lateral_error) <= self.home_dock_lateral_tolerance and
+                            abs(longitudinal_error) <= self.home_dock_longitudinal_tolerance
+                        )
                         if (
-                            dist_error <= self.home_dock_position_tolerance and
+                            position_ok and
                             yaw_error <= self.home_dock_yaw_tolerance
                         ):
                             logger.info(
                                 "Go-home docking pose verified after direct yaw alignment: "
-                                "dist=%.3f m yaw=%.3f rad",
-                                dist_error,
+                                "dist=%.3f m longitudinal=%.3f m lateral=%.3f m yaw=%.3f rad",
+                                dist_error, longitudinal_error, lateral_error,
                                 yaw_error)
                             return True
                 logger.error(
                     "Go-home docking pose is not aligned after refinement: "
-                    "dist=%.3f m yaw=%.3f rad (tol %.3f m / %.3f rad). "
+                    "dist=%.3f m longitudinal=%.3f m lateral=%.3f m yaw=%.3f rad "
+                    "(tol longitudinal %.3f m / lateral %.3f m / yaw %.3f rad). "
                     "Docking will not start.",
-                    dist_error, yaw_error,
-                    self.home_dock_position_tolerance,
+                    dist_error, longitudinal_error, lateral_error, yaw_error,
+                    self.home_dock_longitudinal_tolerance,
+                    self.home_dock_lateral_tolerance,
                     self.home_dock_yaw_tolerance)
                 return False
 
             logger.warning(
-                "Go-home docking pose refinement %d/%d: dist=%.3f m yaw=%.3f rad",
+                "Go-home docking pose refinement %d/%d: dist=%.3f m longitudinal=%.3f m "
+                "lateral=%.3f m yaw=%.3f rad",
                 attempt + 1,
                 self.home_dock_refine_attempts,
                 dist_error,
+                longitudinal_error,
+                lateral_error,
                 yaw_error)
 
-            if dist_error > self.home_dock_position_tolerance:
+            if not position_ok:
                 if not self.navigator.goToPoseByPoint(target_x, target_y, target_theta):
                     logger.error("Go-home refinement goal was rejected by Nav2.")
                     return False
@@ -2463,11 +2627,6 @@ class NavigationServer:
             RobotState.LEAVING_CHARGER,
         ):
             return False
-        if state == RobotState.ERROR:
-            nav_thread = getattr(self, "nav_thread", None)
-            if nav_thread is not None and nav_thread.is_alive():
-                return False
-            return True
         return state in (RobotState.IDLE, RobotState.CHARGING)
 
     def _handle_navigate_to_pose(self):
@@ -2749,8 +2908,8 @@ class NavigationServer:
                     False,
                     "navigation failed; keep auto-localization mode"
                 )
-                logger.error("Navigation failed; current pose display remains enabled.")
-                self._set_state(RobotState.ERROR)
+                logger.error("Navigation failed; returning to IDLE because robot is stopped.")
+                self._set_state(RobotState.IDLE)
                 return
             if (
                 mode != 'SINGLE' and
@@ -2762,11 +2921,10 @@ class NavigationServer:
                 self._maybe_refine_queue_final_pose(final_queue_goal)
         except Exception as e:
             logger.exception(f"Nav task error: {e}")
-            self._set_state(RobotState.ERROR)
+            self._set_state(RobotState.IDLE)
         finally:
             self._stop_bag_record()
-            if self._get_state() != RobotState.ERROR:
-                self._set_state(RobotState.IDLE)
+            self._set_state(RobotState.IDLE)
 
     def run_go_home_task(self, pose: dict):
         try:
@@ -2775,29 +2933,25 @@ class NavigationServer:
                 self._set_state(RobotState.IDLE)
                 return
 
-            if not self.navigator.goToPoseByPoint(pose['x'], pose['y'], pose['theta']):
-                logger.error("Go-home navigation goal was rejected by Nav2.")
-                self._set_state(RobotState.ERROR)
-                return
-
-            nav_result = self._wait_current_task_result("go_home_runtime")
+            nav_result = self._prepare_home_docking_pose(pose)
             if nav_result == TaskResult.CANCELED:
                 return
 
             if nav_result == TaskResult.SUCCEEDED and not self.docking_client:
                 logger.error("Docking client is unavailable after go-home navigation.")
-                self._set_state(RobotState.ERROR)
+                self._set_state(RobotState.IDLE)
                 return
 
             if nav_result == TaskResult.SUCCEEDED and self.docking_client:
-                if not self._ensure_home_docking_pose(pose):
-                    self._set_state(RobotState.ERROR)
-                    return
-
                 self._set_state(RobotState.DOCKING)
-                if not self.docking_client.start_docking():
-                    logger.error("Failed to call /start_docking service.")
-                    self._set_state(RobotState.ERROR)
+                tag0_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+                if not self._direct_align_home_back_in_yaw(tag0_theta):
+                    logger.error("Failed to align robot to tag0 back-in yaw before docking.")
+                    self._set_state(RobotState.IDLE)
+                    return
+                if not self.docking_client.start_docking_aligned():
+                    logger.error("Failed to call /start_docking_aligned service.")
+                    self._set_state(RobotState.IDLE)
                     return
                 t0 = time.time()
                 while time.time() - t0 < 60.0:
@@ -2807,17 +2961,17 @@ class NavigationServer:
                         return
                     elif ds == "FAILED":
                         logger.error("Docking failed after go-home pose alignment.")
-                        self._set_state(RobotState.ERROR)
+                        self._set_state(RobotState.IDLE)
                         return
                     time.sleep(1.0)
                 logger.error("Docking did not reach CHARGING within timeout.")
-                self._set_state(RobotState.ERROR)
+                self._set_state(RobotState.IDLE)
             elif nav_result != TaskResult.SUCCEEDED:
                 logger.error("Go-home navigation failed: %s", nav_result)
-                self._set_state(RobotState.ERROR)
+                self._set_state(RobotState.IDLE)
         except Exception as e:
             logger.exception(f"GoHome task error: {e}")
-            self._set_state(RobotState.ERROR)
+            self._set_state(RobotState.IDLE)
         finally:
             self._stop_bag_record()
     

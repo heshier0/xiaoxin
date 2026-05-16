@@ -2,7 +2,7 @@
 ekf_filter_node:
   ros__parameters:
     # ARM 板卡上 50Hz 易触发 “Failed to meet update rate”；30Hz 对导航足够
-    frequency: 30.0
+    frequency: 20.0
     sensor_timeout: 0.3
     two_d_mode: true
     publish_tf: true

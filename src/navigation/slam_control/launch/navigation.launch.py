@@ -61,8 +61,8 @@ def generate_launch_description():
     remappings = [('/tf', 'tf'),
                   ('/tf_static', 'tf_static')]
 
-    bt_nav_to_pose = os.path.join(bringup_dir, 'behavior_trees', '1.xml')
-    bt_nav_through = os.path.join(bringup_dir, 'behavior_trees', '2.xml')
+    bt_nav_to_pose = os.path.join(bringup_dir, 'behavior_trees', 'single.xml')
+    bt_nav_through = os.path.join(bringup_dir, 'behavior_trees', 'multiple.xml')
 
     # Create our own temporary YAML files that include substitutions
     param_substitutions = {

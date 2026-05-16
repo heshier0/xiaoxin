@@ -35,12 +35,13 @@ class AutoDockingNode(Node):
         super().__init__('auto_docking_node')
         
         # --- Parameters ---
-        self.declare_parameter('dock_distance', 0.35)
+        self.declare_parameter('dock_distance', 0.50)
         self.declare_parameter('leave_speed', 0.1)
         self.declare_parameter('leave_distance', 0.45)
         self.declare_parameter('leave_timeout', 6.0)
         self.declare_parameter('leave_settle_time', 0.5)
         self.declare_parameter('rotate_yaw_tolerance', 0.035)
+        self.declare_parameter('rotate_settle_time', 0.3)
         self.declare_parameter('rotate_min_speed', 0.05)
         self.declare_parameter('rotate_max_speed', 0.28)
         self.declare_parameter('dock_speed', 0.05)
@@ -51,6 +52,7 @@ class AutoDockingNode(Node):
         self.leave_timeout = self.get_parameter('leave_timeout').value
         self.leave_settle_time = self.get_parameter('leave_settle_time').value
         self.rotate_yaw_tolerance = self.get_parameter('rotate_yaw_tolerance').value
+        self.rotate_settle_time = self.get_parameter('rotate_settle_time').value
         self.rotate_min_speed = self.get_parameter('rotate_min_speed').value
         self.rotate_max_speed = self.get_parameter('rotate_max_speed').value
         self.dock_speed = self.get_parameter('dock_speed').value
@@ -66,6 +68,7 @@ class AutoDockingNode(Node):
         self.leave_start_xy = None
         self.leave_stop_time = None
         self.dock_start_xy = None
+        self.rotate_aligned_since = None
         
         # --- ROS Setup ---
         qos_best_effort = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -80,6 +83,7 @@ class AutoDockingNode(Node):
         
         # Services
         self.create_service(Empty, '/start_docking', self._start_srv_cb)
+        self.create_service(Empty, '/start_docking_aligned', self._start_aligned_srv_cb)
         self.create_service(Empty, '/leave_charger', self._leave_srv_cb)
         
         # Main Loop (10Hz)
@@ -141,6 +145,14 @@ class AutoDockingNode(Node):
             self.get_logger().warn(f"Ignoring start_docking while state={self.state.value}")
         return response
 
+    def _start_aligned_srv_cb(self, request, response):
+        if self.state in (DockingState.IDLE, DockingState.FAILED):
+            self.get_logger().info("Starting docking from externally aligned back-in yaw.")
+            self._transition_to(DockingState.DOCKING)
+        else:
+            self.get_logger().warn(f"Ignoring start_docking_aligned while state={self.state.value}")
+        return response
+
     def _leave_srv_cb(self, request, response):
         if self.state == DockingState.CHARGING or self.is_connected:
             self._transition_to(DockingState.LEAVE_CHARGER)
@@ -152,6 +164,10 @@ class AutoDockingNode(Node):
         self.get_logger().info(f"Transitioning: {self.state.value} -> {new_state.value}")
         self.state = new_state
         self.state_start_time = self.get_clock().now()
+        if new_state == DockingState.ROTATING:
+            self.rotate_aligned_since = None
+        elif new_state != DockingState.ROTATING:
+            self.rotate_aligned_since = None
         if new_state == DockingState.LEAVE_CHARGER and self.robot_pose is not None:
             self.leave_start_xy = (
                 self.robot_pose.position.x,
@@ -199,6 +215,7 @@ class AutoDockingNode(Node):
         err = self._normalize_angle(self.target_yaw - current_yaw)
 
         if abs(err) > self.rotate_yaw_tolerance:
+            self.rotate_aligned_since = None
             cmd = Twist()
             angular = 0.6 * err
             angular = max(-self.rotate_max_speed, min(self.rotate_max_speed, angular))
@@ -209,7 +226,15 @@ class AutoDockingNode(Node):
             self.get_logger().info(f"cmd: {cmd.linear.x:.2f} {cmd.angular.z:.2f}, current_yaw: {current_yaw:.2f}, target_yaw: {self.target_yaw:.2f}")
         else:
             self._stop_robot()
-            self._transition_to(DockingState.DOCKING)
+            now = self.get_clock().now()
+            if self.rotate_aligned_since is None:
+                self.rotate_aligned_since = now
+                self.get_logger().info(
+                    f"Rotate aligned; settling for {self.rotate_settle_time:.2f}s before docking")
+                return
+            settle_elapsed = (now - self.rotate_aligned_since).nanoseconds / 1e9
+            if settle_elapsed >= self.rotate_settle_time:
+                self._transition_to(DockingState.DOCKING)
 
     def _handle_docking(self):
         elapsed = (self.get_clock().now() - self.state_start_time).nanoseconds / 1e9

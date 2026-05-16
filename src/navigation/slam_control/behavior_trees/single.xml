@@ -1,0 +1,60 @@
+
+<!--
+  This Behavior Tree replans the global path periodically at 1 Hz and it also has
+  recovery actions specific to planning / control as well as general system issues.
+  This will be continuous if a kinematically valid planner is selected.
+-->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="3" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="1.0">
+          <RecoveryNode number_of_retries="2" name="ComputePathToPose">
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+	    <Sequence name="PlannerRecovery">
+              <ClearEntireCostmap name="ClearGlobalCostmap-Planner" service_name="global_costmap/clear_entirely_global_costmap"/>
+	      <Wait wait_duration="0.2" />
+	    </Sequence>
+          </RecoveryNode>
+        </RateController>
+
+        <RecoveryNode number_of_retries="3" name="FollowPath">
+          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="general_goal_checker"/>
+
+	  <Sequence name="ControllerRecovery">
+            <ClearEntireCostmap name="ClearLocalCostmap-Controller" service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Controller" service_name="global_costmap/clear_entirely_global_costmap"/>
+	    <BackUp backup_dist="0.10" backup_speed="0.05" />
+            <Wait wait_duration="0.3"/>
+          </Sequence>
+        </RecoveryNode>
+      </PipelineSequence>
+      
+      <ReactiveFallback name="RecoveryFallback">
+        <GoalUpdated/>
+	
+        <RoundRobin name="RecoveryActions">
+
+          <Sequence name="ClearBothCostmaps">
+            <ClearEntireCostmap name="ClearLocalCostmap-Recovery" service_name="local_costmap/clear_entirely_local_costmap"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Recovery" service_name="global_costmap/clear_entirely_global_costmap"/>
+	    <Wait wait_duration="0.2" />
+          </Sequence>
+
+          <BackUp backup_dist="0.12" backup_speed="0.04"/>
+
+	  <Sequence name="SmallSpinAndClear">
+            <Spin spin_dist="0.20"/>
+            <ClearEntireCostmap name="ClearLocalCostmap-AfterSpin" service_name="local_costmap/clear_entirely_local_costmap"/>
+          </Sequence>
+
+	  <Sequence name="DriveForwardSmallAndClear">
+            <DriveOnHeading dist_to_travel="0.08" speed="0.035" />
+	    <ClearEntireCostmap name="ClearLocalCostmap-AfterDrive" service_name="local_costmap/clear_entirely_local_costmap" />
+	  </Sequence>
+	  <Wait wait_duration="0.8" />
+        </RoundRobin>
+      </ReactiveFallback>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

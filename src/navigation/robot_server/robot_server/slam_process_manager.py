@@ -52,7 +52,8 @@ Localization_Command = [
     'slam_control',
     'localization.launch.py',
     f'map_filename:={default_cartographer_map_prefix()}',
-    'sim:=false'
+    'sim:=false',
+    f'configuration_basename:={os.environ.get("ROBOT_STARTUP_LOCALIZATION_CONFIG", "m10p_2d_localization_global.lua")}'
 ]
 
 Update_COMMAND = [

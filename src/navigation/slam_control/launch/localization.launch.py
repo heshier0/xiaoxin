@@ -30,6 +30,8 @@ def generate_launch_description():
     foot_state_topic = LaunchConfiguration('foot_state_topic', default='/foot_state')
     launch_wheel_odometry_ekf = LaunchConfiguration(
         'launch_wheel_odometry_ekf', default='true')
+    configuration_basename = LaunchConfiguration(
+        'configuration_basename', default='m10p_2d_localization.lua')
 
     slam_share = get_package_share_directory('slam_control')
     wheel_ekf_launch = os.path.join(slam_share, 'launch', 'wheel_odometry_ekf.launch.py')
@@ -46,7 +48,7 @@ def generate_launch_description():
 
     cartographer_localization_arguments = [
         '-configuration_directory', os.path.join(slam_share, 'config'),
-        '-configuration_basename', 'm10p_2d_localization.lua',
+        '-configuration_basename', configuration_basename,
         '-saved_pose_filename='
     ]
     pbstream_filename = [LaunchConfiguration('map_filename'), '.pbstream']
@@ -129,6 +131,10 @@ def generate_launch_description():
             'launch_wheel_odometry_ekf',
             default_value='true',
             description='Set false when wheel_odometry_ekf is already running (e.g. start_robot_service / xiaoxin.service).'),
+        DeclareLaunchArgument(
+            'configuration_basename',
+            default_value='m10p_2d_localization.lua',
+            description='Cartographer localization lua config basename. Use m10p_2d_localization_global.lua for boot global localization.'),
         wheel_ekf,
         cartographer_node,
         map_server,
