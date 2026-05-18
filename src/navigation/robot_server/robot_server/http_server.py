@@ -139,6 +139,13 @@ AUTO_LOCALIZE_ON_BOOT = _env_flag("ROBOT_AUTO_LOCALIZE_ON_BOOT", "true")
 BOOT_LOCALIZATION_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_BOOT_LOCALIZATION_READY_TIMEOUT_SEC", "90.0"))
 BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC", "30.0"))
 BOOT_INITIAL_POSE_SETTLE_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SETTLE_SEC", "3.0"))
+STARTUP_LOCALIZATION_CONFIG = os.environ.get(
+    "ROBOT_STARTUP_LOCALIZATION_CONFIG", "m10p_2d_localization_global.lua")
+NAVIGATION_LOCALIZATION_CONFIG = os.environ.get(
+    "ROBOT_NAVIGATION_LOCALIZATION_CONFIG", "m10p_2d_localization.lua")
+AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION = _env_flag("ROBOT_AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION", "true")
+LOCALIZATION_SWITCH_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_READY_TIMEOUT_SEC", "45.0"))
+LOCALIZATION_SWITCH_SETTLE_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_SETTLE_SEC", "2.0"))
 POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "0.50"))
 POSE_HEALTH_MAP_MARGIN_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAP_MARGIN_M", "0.20"))
 POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "1.20"))
@@ -365,6 +372,14 @@ class NavigationServer:
         self._pose_persistence_started = False
         self._localization_generation = 0
         self._localization_generation_lock = threading.Lock()
+        self._localization_mode_lock = threading.Lock()
+        self._localization_mode = "startup_global"
+        self._localization_config = STARTUP_LOCALIZATION_CONFIG
+        self._localization_switching = threading.Event()
+        self._navigation_localization_ready = threading.Event()
+        if (not AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION
+                or STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG):
+            self._navigation_localization_ready.set()
         # Do not block navigation at boot with historical manual relocalization lock.
         # The robot uses automatic localization after power-on and should be navigable
         # without requiring /set_initial_pose.
@@ -402,6 +417,8 @@ class NavigationServer:
             logger.info(
                 "Boot auto-localization off (set ROBOT_AUTO_LOCALIZE_ON_BOOT=true or enable last/charging restore)"
             )
+            self._navigation_localization_ready.set()
+            self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
             self._pose_restore_done.set()
 
         if not POSE_PERSISTENCE_ENABLED:
@@ -447,6 +464,105 @@ class NavigationServer:
         self._pose_restore_done.set()
         self._pose_save_enabled.set()
         logger.info("Pose persistence enabled: %s", reason)
+
+    def _set_localization_mode(self, mode, config):
+        with self._localization_mode_lock:
+            self._localization_mode = mode
+            self._localization_config = config
+
+    def _get_localization_status(self):
+        with self._localization_mode_lock:
+            return {
+                'mode': self._localization_mode,
+                'config': self._localization_config,
+                'switching': self._localization_switching.is_set(),
+                'navigation_ready': self._navigation_localization_ready.is_set(),
+            }
+
+    def _wait_initialpose_subscriber(self, timeout_sec):
+        deadline = time.time() + max(1.0, float(timeout_sec))
+        while time.time() < deadline:
+            try:
+                if self.navigator.count_subscribers('initialpose') > 0:
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.25)
+        return False
+
+    def _switch_to_navigation_localization_if_needed(self, reason, generation=None):
+        status = self._get_localization_status()
+        if (
+            status.get('config') == NAVIGATION_LOCALIZATION_CONFIG and
+            status.get('navigation_ready') and
+            not status.get('switching')
+        ):
+            self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+            self._mark_pose_trusted(reason)
+            return True
+
+        if (not AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION
+                or STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG):
+            self._navigation_localization_ready.set()
+            self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+            self._mark_pose_trusted(reason)
+            return True
+
+        if generation is not None and generation != self._current_localization_generation():
+            logger.info("Skipping stale localization config switch")
+            return False
+        if not self.navigation_manager:
+            logger.warning("Navigation manager unavailable; cannot switch localization config")
+            self._mark_pose_untrusted("navigation localization switch skipped: no manager")
+            return False
+
+        try:
+            x, y, theta = self.navigator.getCurrentPose()
+            if not all(math.isfinite(v) for v in (x, y, theta)):
+                logger.warning("Cannot switch localization config because current pose is invalid")
+                self._mark_pose_untrusted("navigation localization switch skipped: invalid pose")
+                return False
+
+            self._navigation_localization_ready.clear()
+            self._localization_switching.set()
+            self._set_localization_mode("switching_to_navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+            logger.info(
+                "Switching Cartographer from %s to %s after %s, seed pose x=%.3f y=%.3f yaw=%.3f",
+                STARTUP_LOCALIZATION_CONFIG, NAVIGATION_LOCALIZATION_CONFIG, reason, x, y, theta)
+
+            if not self.navigation_manager.switch_localization_config(NAVIGATION_LOCALIZATION_CONFIG):
+                self._mark_pose_untrusted("navigation localization switch failed")
+                return False
+
+            time.sleep(max(0.0, LOCALIZATION_SWITCH_SETTLE_SEC))
+            if generation is not None and generation != self._current_localization_generation():
+                logger.info("Skipping stale localization seed after config switch")
+                return False
+
+            if not self._wait_initialpose_subscriber(BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC):
+                logger.warning("Cartographer initialpose subscriber not available after config switch")
+                self._mark_pose_untrusted("navigation localization switch did not expose initialpose")
+                return False
+
+            self.navigator.setInitialPoseByPoint(x, y, theta)
+            self._last_pose_health_sample = None
+            if not self._wait_pose_health_after_relocalization(
+                    "navigation localization switch",
+                    timeout_sec=LOCALIZATION_SWITCH_READY_TIMEOUT_SEC):
+                self._mark_pose_untrusted("navigation localization switch did not produce healthy TF")
+                return False
+
+            self._navigation_localization_ready.set()
+            self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+            self._mark_pose_trusted(f"navigation localization active after {reason}")
+            logger.info("Navigation localization config is active: %s", NAVIGATION_LOCALIZATION_CONFIG)
+            return True
+        except Exception as e:
+            logger.error("Failed to switch localization config: %s", e)
+            self._mark_pose_untrusted(f"navigation localization switch exception: {e}")
+            return False
+        finally:
+            self._localization_switching.clear()
 
     def _cache_reported_pose(self, x, y, theta):
         if not all(math.isfinite(v) for v in (x, y, theta)):
@@ -569,7 +685,7 @@ class NavigationServer:
                 self._save_pose_to_file(pose['x'], pose['y'], pose['theta'], source=pose.get('source', 'auto_restore'))
                 self._last_pose_health_sample = None
                 if self._wait_pose_health_after_relocalization("startup pose restore", timeout_sec=20.0):
-                    self._mark_pose_trusted("startup pose restored")
+                    self._switch_to_navigation_localization_if_needed("startup pose restored", generation)
                 else:
                     self._mark_pose_untrusted("startup pose restore did not produce healthy TF")
                 return
@@ -583,7 +699,8 @@ class NavigationServer:
                     return
                 ok, reason = self._check_pose_health()
                 if ok:
-                    self._mark_pose_trusted("startup Cartographer localization healthy")
+                    self._switch_to_navigation_localization_if_needed(
+                        "startup Cartographer localization healthy", generation)
                     return
                 last_reason = reason
                 time.sleep(1.0)
@@ -1046,6 +1163,12 @@ class NavigationServer:
             return False, f"Pose health check exception: {e}"
 
     def _enforce_pose_health_or_lock(self, context):
+        if self._localization_switching.is_set() or not self._navigation_localization_ready.is_set():
+            status = self._get_localization_status()
+            logger.warning(
+                "Navigation request blocked until localization config is ready: %s mode=%s config=%s",
+                context, status.get('mode'), status.get('config'))
+            return False
         ok, reason = self._check_pose_health()
         if ok:
             return True
@@ -2547,7 +2670,7 @@ class NavigationServer:
             theta = self._normalize_angle(float(pose['theta']))
             self.navigator.setInitialPoseByPoint(x, y, theta)
             self._save_pose_to_file(x, y, theta, source="manual_initial_pose")
-            self._mark_pose_trusted("manual initial pose received")
+            self._switch_to_navigation_localization_if_needed("manual initial pose received")
             self._set_manual_relocalization_required(False, "manual initial pose received")
             if self._get_state() == RobotState.ERROR:
                 self._set_state(RobotState.IDLE)
@@ -2579,6 +2702,7 @@ class NavigationServer:
             'internal_state': self._get_internal_state_value(),
             'docking_status': docking_status,
             'motion': motion,
+            'localization': self._get_localization_status(),
         }), 200
 
     def _handle_get_current_pose(self):
@@ -3009,6 +3133,8 @@ class NavigationServer:
         name = data.get('map_name')
         generation = self._bump_localization_generation()
         self._mark_pose_untrusted(f"map changed to {name}")
+        self._navigation_localization_ready.clear()
+        self._set_localization_mode("startup_global", STARTUP_LOCALIZATION_CONFIG)
         if self.navigation_manager.change_map(os.path.join(MAP_BASE_DIR, name)):
             threading.Thread(
                 target=self._restore_initial_pose_when_ready,

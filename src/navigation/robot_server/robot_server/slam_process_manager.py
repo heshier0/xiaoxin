@@ -86,6 +86,13 @@ class SlamProcessManager:
         self.carto.start_loc(file_name)
         return 1
 
+    def switch_localization_config(self, configuration_basename):
+        if not self.current_map_file:
+            logger.error("Cannot switch localization config: current_map_file is empty")
+            return False
+        self.carto.start_loc(self.current_map_file, configuration_basename=configuration_basename)
+        return True
+
 
 
     def start_mapping_launch(self):
@@ -182,8 +189,8 @@ class SimpleCartographerStarter:
     def __del__(self):
         self.stop()
     
-    def start_loc(self, map_file) :
-        self._start('loc', map_file)
+    def start_loc(self, map_file, configuration_basename=None) :
+        self._start('loc', map_file, configuration_basename=configuration_basename)
 
     def start_mapping(self) :
         self._start('mapping')
@@ -201,14 +208,14 @@ class SimpleCartographerStarter:
         if patterns:
             time.sleep(1.0)
 
-    def _start(self, mode, map_file=None):
+    def _start(self, mode, map_file=None, configuration_basename=None):
         if self.process != None:
             logger.info("结束之前cartographer进程")
             self.stop()
 
         self._cleanup_stale_processes(mode)
 
-        cmd = self._build_command(mode, map_file)
+        cmd = self._build_command(mode, map_file, configuration_basename=configuration_basename)
         logger.info(f"启动: {' '.join(cmd)}")
         
         # 确保日志目录存在
@@ -229,7 +236,7 @@ class SimpleCartographerStarter:
         )
         return self.process
     
-    def _build_command(self, mode, map_file):
+    def _build_command(self, mode, map_file, configuration_basename=None):
         # 使用副本以避免修改全局列表
         if mode == 'update' and map_file is not None:
             cmd = list(Update_COMMAND)
@@ -239,6 +246,13 @@ class SimpleCartographerStarter:
         if mode == 'loc' and map_file is not None:
             cmd = list(Localization_Command)
             cmd[4] = f'map_filename:={map_file}'
+            if configuration_basename:
+                for idx, value in enumerate(cmd):
+                    if str(value).startswith('configuration_basename:='):
+                        cmd[idx] = f'configuration_basename:={configuration_basename}'
+                        break
+                else:
+                    cmd.append(f'configuration_basename:={configuration_basename}')
             # start_robot_service / xiaoxin.service 已启动 wheel_odometry_ekf，避免第二套 EKF+/wheel_odom
             cmd.append('launch_wheel_odometry_ekf:=false')
         
