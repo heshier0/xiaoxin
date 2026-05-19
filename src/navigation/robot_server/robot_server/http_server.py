@@ -79,9 +79,9 @@ QUEUE_SEGMENT_REFINE_YAW_ERROR = float(os.environ.get("ROBOT_QUEUE_SEGMENT_REFIN
 QUEUE_SEGMENT_REFINE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_REFINE_TIMEOUT", "18.0"))
 QUEUE_SEGMENT_SETTLE_SEC = float(os.environ.get("ROBOT_QUEUE_SEGMENT_SETTLE_SEC", "1.2"))
 QUEUE_SEGMENT_ACTION_IDLE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ACTION_IDLE_TIMEOUT", "3.0"))
-QUEUE_SEGMENT_MAX_ATTEMPTS = int(os.environ.get("ROBOT_QUEUE_SEGMENT_MAX_ATTEMPTS", "2"))
+QUEUE_SEGMENT_MAX_ATTEMPTS = int(os.environ.get("ROBOT_QUEUE_SEGMENT_MAX_ATTEMPTS", "3"))
 QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW = float(os.environ.get("ROBOT_QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW", "3.0"))
-QUEUE_SEGMENT_RETRY_DELAY = float(os.environ.get("ROBOT_QUEUE_SEGMENT_RETRY_DELAY", "1.2"))
+QUEUE_SEGMENT_RETRY_DELAY = float(os.environ.get("ROBOT_QUEUE_SEGMENT_RETRY_DELAY", "1.5"))
 # Queue segment finalize: aligned with Nav2 (~0.15m) and cmd_vel yaw settle in logs.
 QUEUE_SEGMENT_ARRIVAL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ARRIVAL_TOLERANCE", "0.18"))
 QUEUE_SEGMENT_FINALIZE_ENABLED = _env_flag("ROBOT_QUEUE_SEGMENT_FINALIZE_ENABLED", "true")
@@ -92,22 +92,29 @@ QUEUE_SEGMENT_XY_FAIL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_XY_F
 QUEUE_START_MAX_GOAL_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_MAX_GOAL_DISTANCE", "1.20"))
 QUEUE_START_GOAL_DISTANCE_WARN_ONLY = _env_flag("ROBOT_QUEUE_START_GOAL_DISTANCE_WARN_ONLY", "true")
 QUEUE_STUCK_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_RECOVERY_ENABLED", "true")
-QUEUE_STUCK_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_TIMEOUT", "6.0"))
+QUEUE_STUCK_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_TIMEOUT", "8.0"))
 QUEUE_STUCK_MIN_MOVE = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_MOVE", "0.025"))
 QUEUE_STUCK_MIN_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_YAW", "0.05"))
 QUEUE_STUCK_GOAL_DISTANCE_SKIP = float(os.environ.get("ROBOT_QUEUE_STUCK_GOAL_DISTANCE_SKIP", "0.35"))
-QUEUE_STUCK_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_STUCK_MAX_RECOVERIES", "2"))
+QUEUE_STUCK_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_STUCK_MAX_RECOVERIES", "4"))
 QUEUE_STUCK_BACKUP_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DIST", "0.30"))
 QUEUE_STUCK_BACKUP_SPEED = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.05"))
-QUEUE_STUCK_BACKUP_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "10.0"))
+QUEUE_STUCK_BACKUP_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "16.0"))
 QUEUE_STUCK_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_DIST", "0.18"))
-QUEUE_STUCK_SPIN_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_TIMEOUT", "8.0"))
+QUEUE_STUCK_SPIN_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_TIMEOUT", "12.0"))
 QUEUE_STUCK_POST_BACKUP_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_POST_BACKUP_SPIN_DIST", "0.28"))
 QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND = float(os.environ.get("ROBOT_QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND", "0.04"))
 QUEUE_STUCK_SCAN_MAX_AGE = float(os.environ.get("ROBOT_QUEUE_STUCK_SCAN_MAX_AGE", "0.6"))
 QUEUE_STUCK_LASER_OFFSET_X = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_X", "0.29374"))
 QUEUE_STUCK_LASER_OFFSET_Y = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_Y", "-0.003"))
 QUEUE_STUCK_LASER_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_YAW", "3.14159"))
+QUEUE_CONTINUE_ON_SEGMENT_FAILURE = _env_flag("ROBOT_QUEUE_CONTINUE_ON_SEGMENT_FAILURE", "true")
+QUEUE_MAX_CONSECUTIVE_FAILURES = int(os.environ.get("ROBOT_QUEUE_MAX_CONSECUTIVE_FAILURES", "2"))
+QUEUE_DOORWAY_DIAG_ENABLED = _env_flag("ROBOT_QUEUE_DOORWAY_DIAG_ENABLED", "true")
+QUEUE_DIAG_HALF_WIDTH = float(os.environ.get("ROBOT_QUEUE_DIAG_HALF_WIDTH", "0.297805"))
+QUEUE_NAV2_FAILURE_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_NAV2_FAILURE_RECOVERY_ENABLED", "true")
+QUEUE_NAV2_FAILURE_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_NAV2_FAILURE_MAX_RECOVERIES", "2"))
+QUEUE_NAV2_FAILURE_MIN_ELAPSED = float(os.environ.get("ROBOT_QUEUE_NAV2_FAILURE_MIN_ELAPSED", "8.0"))
 SINGLE_STRUCTURED_NAV_ENABLED = _env_flag("ROBOT_SINGLE_STRUCTURED_NAV_ENABLED", "false")
 SINGLE_NARROW_CLEARANCE_THRESHOLD = float(os.environ.get("ROBOT_SINGLE_NARROW_CLEARANCE_THRESHOLD", "0.50"))
 SINGLE_NARROW_MIN_SEGMENT_LENGTH = float(os.environ.get("ROBOT_SINGLE_NARROW_MIN_SEGMENT_LENGTH", "0.45"))
@@ -322,6 +329,15 @@ class NavigationServer:
         self.queue_stuck_laser_offset_y = QUEUE_STUCK_LASER_OFFSET_Y
         self.queue_stuck_laser_cos_yaw = math.cos(QUEUE_STUCK_LASER_YAW)
         self.queue_stuck_laser_sin_yaw = math.sin(QUEUE_STUCK_LASER_YAW)
+        self.queue_continue_on_segment_failure = QUEUE_CONTINUE_ON_SEGMENT_FAILURE
+        self.queue_max_consecutive_failures = max(1, QUEUE_MAX_CONSECUTIVE_FAILURES)
+        self.queue_doorway_diag_enabled = QUEUE_DOORWAY_DIAG_ENABLED
+        self.queue_diag_half_width = max(0.0, QUEUE_DIAG_HALF_WIDTH)
+        self.queue_nav2_failure_recovery_enabled = QUEUE_NAV2_FAILURE_RECOVERY_ENABLED
+        self.queue_nav2_failure_max_recoveries = max(0, QUEUE_NAV2_FAILURE_MAX_RECOVERIES)
+        self.queue_nav2_failure_min_elapsed = max(0.0, QUEUE_NAV2_FAILURE_MIN_ELAPSED)
+        self._last_queue_summary = None
+        self._last_queue_summary_lock = threading.Lock()
         self.single_structured_nav_enabled = SINGLE_STRUCTURED_NAV_ENABLED
         self.single_narrow_clearance_threshold = SINGLE_NARROW_CLEARANCE_THRESHOLD
         self.single_narrow_min_segment_length = SINGLE_NARROW_MIN_SEGMENT_LENGTH
@@ -2192,7 +2208,7 @@ class NavigationServer:
 
         return time.time() - baseline_time >= self.queue_stuck_timeout
 
-    def _queue_side_clearances(self):
+    def _queue_clearance_snapshot(self):
         with self._scan_lock:
             scan = self._last_scan
             scan_age = time.time() - self._last_scan_time
@@ -2203,9 +2219,12 @@ class NavigationServer:
         left_min = None
         right_min = None
         front_min = None
+        valid_points = 0
+        doorway_points = 0
         angle = float(scan.angle_min)
         for r in scan.ranges:
             if math.isfinite(r) and scan.range_min <= r <= scan.range_max:
+                valid_points += 1
                 lx = float(r) * math.cos(angle)
                 ly = float(r) * math.sin(angle)
                 x = (
@@ -2220,23 +2239,107 @@ class NavigationServer:
                 )
                 if 0.10 <= x <= 1.10:
                     if 0.05 <= y <= 0.55:
+                        doorway_points += 1
                         left_min = y if left_min is None else min(left_min, y)
                     elif -0.55 <= y <= -0.05:
+                        doorway_points += 1
                         right_clearance = abs(y)
                         right_min = right_clearance if right_min is None else min(right_min, right_clearance)
                     elif abs(y) <= 0.18:
+                        doorway_points += 1
                         front_min = x if front_min is None else min(front_min, x)
             angle += float(scan.angle_increment)
 
-        if left_min is None and right_min is None:
+        left_for_decision = left_min
+        right_for_decision = right_min
+        if left_for_decision is None and right_for_decision is None:
             if front_min is not None:
-                return front_min, front_min
+                left_for_decision = front_min
+                right_for_decision = front_min
+        elif left_for_decision is None:
+            left_for_decision = right_for_decision
+        elif right_for_decision is None:
+            right_for_decision = left_for_decision
+
+        return {
+            'left': left_min,
+            'right': right_min,
+            'front': front_min,
+            'left_for_decision': left_for_decision,
+            'right_for_decision': right_for_decision,
+            'scan_age': scan_age,
+            'valid_points': valid_points,
+            'doorway_points': doorway_points,
+        }
+
+    def _queue_side_clearances(self):
+        snapshot = self._queue_clearance_snapshot()
+        if snapshot is None:
             return None
-        if left_min is None:
-            left_min = right_min
-        if right_min is None:
-            right_min = left_min
+        left_min = snapshot['left_for_decision']
+        right_min = snapshot['right_for_decision']
+        if left_min is None or right_min is None:
+            return None
         return left_min, right_min
+
+    def _log_queue_doorway_diagnostic(
+            self, idx, total, attempt, recovery_count, x, y, theta, target_x, target_y, target_theta,
+            moved, yaw_moved, baseline_age, tag=None):
+        if not self.queue_doorway_diag_enabled:
+            return
+
+        snapshot = self._queue_clearance_snapshot()
+        dist_to_goal = self._distance_xy(float(x), float(y), float(target_x), float(target_y))
+        target_yaw_error = abs(self._normalize_angle(float(target_theta) - float(theta)))
+        left = right = front = scan_age = None
+        valid_points = doorway_points = 0
+        left_margin = right_margin = None
+        if snapshot is not None:
+            left = snapshot['left']
+            right = snapshot['right']
+            front = snapshot['front']
+            scan_age = snapshot['scan_age']
+            valid_points = snapshot['valid_points']
+            doorway_points = snapshot['doorway_points']
+            if left is not None:
+                left_margin = left - self.queue_diag_half_width
+            if right is not None:
+                right_margin = right - self.queue_diag_half_width
+
+        logger.warning(
+            "QUEUE_DOORWAY_DIAG segment=%d/%d tag=%s attempt=%d recovery_next=%d/%d "
+            "pose=(%.2f,%.2f,%.2f) target=(%.2f,%.2f,%.2f) dist=%.3f yaw_err=%.3f "
+            "stuck_window=%.1fs moved=%.3f yaw_moved=%.3f "
+            "scan_age=%s valid_pts=%d doorway_pts=%d left=%s right=%s front=%s "
+            "left_margin=%s right_margin=%s half_width=%.3f",
+            idx, total, tag or f"waypoint_{idx}", attempt, recovery_count,
+            self.queue_stuck_max_recoveries,
+            float(x), float(y), float(theta), float(target_x), float(target_y), float(target_theta),
+            dist_to_goal, target_yaw_error, baseline_age, moved, yaw_moved,
+            "none" if scan_age is None else f"{scan_age:.3f}",
+            valid_points, doorway_points,
+            "none" if left is None else f"{left:.3f}",
+            "none" if right is None else f"{right:.3f}",
+            "none" if front is None else f"{front:.3f}",
+            "none" if left_margin is None else f"{left_margin:.3f}",
+            "none" if right_margin is None else f"{right_margin:.3f}",
+            self.queue_diag_half_width)
+
+    def _log_queue_nav2_failure_diagnostic(
+            self, idx, total, attempt, recovery_count, x, y, theta, target_x, target_y, target_theta,
+            elapsed, result, tag=None):
+        self._log_queue_doorway_diagnostic(
+            idx, total, attempt, recovery_count,
+            x, y, theta, target_x, target_y, target_theta,
+            moved=0.0,
+            yaw_moved=0.0,
+            baseline_age=elapsed,
+            tag=tag)
+        logger.warning(
+            "QUEUE_NAV2_FAILURE_RECOVERY segment=%d/%d tag=%s attempt=%d "
+            "result=%s elapsed=%.1fs recovery_next=%d/%d",
+            idx, total, tag or f"waypoint_{idx}", attempt, result, elapsed,
+            recovery_count, self.queue_nav2_failure_max_recoveries)
 
     def _finalize_queue_segment_pose(self, idx, total, target_x, target_y, target_theta, tag=None):
         """
@@ -2410,6 +2513,58 @@ class NavigationServer:
         sign = -1.0 if recovery_count % 2 else 1.0
         return sign * spin_dist, f"side clearances balanced (left={left_min:.2f}m right={right_min:.2f}m); alternating"
 
+    def _queue_waypoint_label(self, idx, waypoint):
+        return waypoint.get('tag') or f"waypoint_{idx}"
+
+    def _is_queue_critical_waypoint(self, idx, total, waypoint):
+        tag = str(waypoint.get('tag') or '').lower()
+        return tag in {'tag0', 'tag_0', 'home', 'charge', 'charging_station'}
+
+    def _set_last_queue_summary(self, summary):
+        with self._last_queue_summary_lock:
+            self._last_queue_summary = dict(summary) if summary else None
+
+    def _get_last_queue_summary(self):
+        with self._last_queue_summary_lock:
+            return dict(self._last_queue_summary) if self._last_queue_summary else None
+
+    def _queue_skip_or_fail_segment(
+            self, idx, total, waypoint, result, summary, consecutive_failures, reason):
+        label = self._queue_waypoint_label(idx, waypoint)
+        failure = {
+            'index': idx,
+            'total': total,
+            'tag': waypoint.get('tag'),
+            'label': label,
+            'result': str(result),
+            'reason': reason,
+        }
+        summary['failed'].append(failure)
+
+        if not self.queue_continue_on_segment_failure:
+            logger.error(
+                "Queue segment %d/%d %s failed and continue-on-failure is disabled: %s",
+                idx, total, label, result)
+            return False
+
+        if self._is_queue_critical_waypoint(idx, total, waypoint):
+            logger.error(
+                "Queue segment %d/%d %s failed and is critical; stopping queue: %s",
+                idx, total, label, result)
+            return False
+
+        if consecutive_failures > self.queue_max_consecutive_failures:
+            logger.error(
+                "Queue segment %d/%d %s failed; consecutive failure limit reached (%d/%d).",
+                idx, total, label, consecutive_failures, self.queue_max_consecutive_failures)
+            return False
+
+        summary['skipped'].append(failure)
+        logger.error(
+            "Queue segment %d/%d %s failed with %s; skipping this patrol waypoint and continuing.",
+            idx, total, label, result)
+        return True
+
     def _run_queue_stuck_recovery(self, idx, total, attempt, recovery_count):
         logger.warning(
             "Queue segment %d/%d attempt %d stuck for %.1fs; running recovery %d/%d.",
@@ -2425,23 +2580,27 @@ class NavigationServer:
             while not self.navigator.isTaskComplete() and time.time() < cancel_deadline:
                 time.sleep(0.1)
 
-            self.navigator.clearLocalCostmap()
+            self.navigator.clearAllCostmaps()
             time.sleep(0.2)
 
             backup_ok = False
+            backup_timeout = self.queue_stuck_backup_timeout
+            if self.queue_stuck_backup_dist > 0.0 and self.queue_stuck_backup_speed > 0.0:
+                expected_backup_time = self.queue_stuck_backup_dist / self.queue_stuck_backup_speed
+                backup_timeout = min(self.queue_stuck_backup_timeout, expected_backup_time + 2.0)
             if self.queue_stuck_backup_dist > 0.0 and self.navigator.backup(
                 backup_dist=self.queue_stuck_backup_dist,
                 backup_speed=self.queue_stuck_backup_speed,
-                time_allowance=int(math.ceil(self.queue_stuck_backup_timeout))
+                time_allowance=int(math.ceil(backup_timeout))
             ):
                 backup_result = self._wait_current_task_result(
                     f"queue_segment_{idx}_stuck_backup",
-                    timeout_sec=self.queue_stuck_backup_timeout,
+                    timeout_sec=backup_timeout,
                     drift_recovery=False)
                 backup_ok = backup_result == TaskResult.SUCCEEDED
                 logger.info(
-                    "Queue segment %d/%d stuck backup result: %s",
-                    idx, total, backup_result)
+                    "Queue segment %d/%d stuck backup result: %s (timeout=%.1fs)",
+                    idx, total, backup_result, backup_timeout)
             else:
                 logger.warning("Queue segment %d/%d stuck backup was rejected", idx, total)
 
@@ -2477,7 +2636,7 @@ class NavigationServer:
                 else:
                     logger.warning("Queue segment %d/%d stuck spin was rejected", idx, total)
 
-            self.navigator.clearLocalCostmap()
+            self.navigator.clearAllCostmaps()
             time.sleep(max(0.0, self.queue_segment_retry_delay))
             return backup_ok or spin_ok
         except Exception as e:
@@ -2491,6 +2650,15 @@ class NavigationServer:
     def _run_queue_waypoints_sequentially(self, waypoints, allow_structured=True):
         """Run queue goals one-by-one to avoid closed-loop paths confusing local control."""
         total = len(waypoints)
+        summary = {
+            'total': total,
+            'completed': [],
+            'failed': [],
+            'skipped': [],
+            'status': 'running',
+        }
+        self._set_last_queue_summary(summary)
+        consecutive_failures = 0
         for idx, waypoint in enumerate(waypoints, start=1):
             x = float(waypoint['x'])
             y = float(waypoint['y'])
@@ -2522,6 +2690,7 @@ class NavigationServer:
 
             segment_result = TaskResult.FAILED
             stuck_recoveries_used = 0
+            nav2_failure_recoveries_used = 0
             recovery_retry_budget = 0
             attempt = 1
             while attempt <= self.queue_segment_max_attempts + recovery_retry_budget:
@@ -2536,6 +2705,7 @@ class NavigationServer:
                 segment_started_at = time.time()
                 accepted = self.navigator.goToPoseByPoint(x, y, theta)
                 stuck_recovery_ran = False
+                task_failed_by_stuck = False
 
                 if not accepted:
                     logger.warning("Queue segment %d/%d was rejected by Nav2", idx, total)
@@ -2562,12 +2732,19 @@ class NavigationServer:
                         elif self._is_queue_segment_stuck(
                             stuck_baseline_pose, stuck_baseline_time, cx, cy, ctheta, x, y
                         ):
+                            self._log_queue_doorway_diagnostic(
+                                idx, total, attempt, stuck_recoveries_used + 1,
+                                cx, cy, ctheta, x, y, theta,
+                                moved, yaw_moved, time.time() - stuck_baseline_time,
+                                tag=tag)
                             if stuck_recoveries_used >= self.queue_stuck_max_recoveries:
                                 logger.error(
                                     "Queue segment %d/%d remains stuck and recovery budget is exhausted.",
                                     idx, total)
                                 self.navigator.cancelTask()
-                                return TaskResult.FAILED
+                                segment_result = TaskResult.FAILED
+                                task_failed_by_stuck = True
+                                break
                             stuck_recoveries_used += 1
                             recovery_ok = self._run_queue_stuck_recovery(
                                 idx, total, attempt, stuck_recoveries_used)
@@ -2575,14 +2752,16 @@ class NavigationServer:
                                 logger.error(
                                     "Queue segment %d/%d stuck recovery did not succeed.",
                                     idx, total)
-                                return TaskResult.FAILED
+                                segment_result = TaskResult.FAILED
+                                task_failed_by_stuck = True
+                                break
                             recovery_retry_budget += 1
                             segment_result = TaskResult.FAILED
                             stuck_recovery_ran = True
                             break
                         time.sleep(0.5)
 
-                    if not stuck_recovery_ran:
+                    if not stuck_recovery_ran and not task_failed_by_stuck:
                         segment_result = self.navigator.getResult()
                         logger.info(
                             "Queue segment %d/%d attempt %d/%d finished: %s",
@@ -2598,13 +2777,40 @@ class NavigationServer:
                     return TaskResult.CANCELED
 
                 elapsed = time.time() - segment_started_at
+                path_available = self._queue_target_has_path(x, y, theta)
+                can_recover_nav2_failure = (
+                    self.queue_nav2_failure_recovery_enabled and
+                    nav2_failure_recoveries_used < self.queue_nav2_failure_max_recoveries and
+                    elapsed >= self.queue_nav2_failure_min_elapsed and
+                    path_available
+                )
+                if can_recover_nav2_failure:
+                    nav2_failure_recoveries_used += 1
+                    try:
+                        cx, cy, ctheta = self.navigator.getCurrentPose()
+                    except Exception:
+                        cx, cy, ctheta = x, y, theta
+                    self._log_queue_nav2_failure_diagnostic(
+                        idx, total, attempt, nav2_failure_recoveries_used,
+                        cx, cy, ctheta, x, y, theta, elapsed, segment_result, tag=tag)
+                    recovery_ok = self._run_queue_stuck_recovery(
+                        idx, total, attempt, nav2_failure_recoveries_used)
+                    if recovery_ok:
+                        recovery_retry_budget += 1
+                        attempt += 1
+                        continue
+                    logger.warning(
+                        "Queue segment %d/%d Nav2-failure recovery did not complete; "
+                        "falling back to normal segment failure handling.",
+                        idx, total)
+
                 can_retry = (
                     attempt < self.queue_segment_max_attempts and
                     elapsed <= self.queue_segment_early_failure_retry_window and
-                    self._queue_target_has_path(x, y, theta)
+                    path_available
                 )
                 if not can_retry:
-                    return segment_result
+                    break
 
                 logger.warning(
                     "Queue segment %d/%d failed %.2fs after dispatch but path is available; "
@@ -2614,19 +2820,59 @@ class NavigationServer:
                 attempt += 1
 
             if segment_result != TaskResult.SUCCEEDED:
+                consecutive_failures += 1
+                if self._queue_skip_or_fail_segment(
+                        idx, total, waypoint, segment_result, summary,
+                        consecutive_failures, "segment navigation failed"):
+                    self._set_last_queue_summary(summary)
+                    continue
+                summary['status'] = 'failed'
+                self._set_last_queue_summary(summary)
                 return segment_result
 
             finalize_result = self._finalize_queue_segment_pose(
                 idx, total, x, y, theta, tag=tag)
             if finalize_result != TaskResult.SUCCEEDED:
+                consecutive_failures += 1
+                if self._queue_skip_or_fail_segment(
+                        idx, total, waypoint, finalize_result, summary,
+                        consecutive_failures, "segment finalization failed"):
+                    self._set_last_queue_summary(summary)
+                    continue
+                summary['status'] = 'failed'
+                self._set_last_queue_summary(summary)
                 return finalize_result
 
             if self.queue_segment_refine_enabled and not self.queue_segment_finalize_enabled:
                 refine_result = self._maybe_refine_queue_segment_pose(
                     idx, total, (x, y, theta))
                 if refine_result != TaskResult.SUCCEEDED:
+                    consecutive_failures += 1
+                    if self._queue_skip_or_fail_segment(
+                            idx, total, waypoint, refine_result, summary,
+                            consecutive_failures, "segment heading refinement failed"):
+                        self._set_last_queue_summary(summary)
+                        continue
+                    summary['status'] = 'failed'
+                    self._set_last_queue_summary(summary)
                     return refine_result
 
+            consecutive_failures = 0
+            summary['completed'].append({
+                'index': idx,
+                'total': total,
+                'tag': tag,
+                'label': self._queue_waypoint_label(idx, waypoint),
+            })
+            self._set_last_queue_summary(summary)
+
+        summary['status'] = 'partial_succeeded' if summary['skipped'] else 'succeeded'
+        self._set_last_queue_summary(summary)
+        if summary['skipped']:
+            skipped_labels = ", ".join(item['label'] for item in summary['skipped'])
+            logger.warning(
+                "Queue navigation completed with skipped patrol waypoint(s): %s",
+                skipped_labels)
         return TaskResult.SUCCEEDED
 
     def _log_request(self):
@@ -2703,6 +2949,7 @@ class NavigationServer:
             'docking_status': docking_status,
             'motion': motion,
             'localization': self._get_localization_status(),
+            'last_queue_summary': self._get_last_queue_summary(),
         }), 200
 
     def _handle_get_current_pose(self):

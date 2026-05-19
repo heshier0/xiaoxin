@@ -146,9 +146,9 @@ controller_server:
 
       # 室内巡航约 2×；靠代价层+接近缩放+碰撞监视减速，未改全局规划
       desired_linear_vel: 0.22
-      lookahead_dist: 0.50
-      min_lookahead_dist: 0.32
-      max_lookahead_dist: 0.75
+      lookahead_dist: 0.42
+      min_lookahead_dist: 0.26
+      max_lookahead_dist: 0.62
       lookahead_time: 1.65
       transform_tolerance: 0.5
       use_velocity_scaled_lookahead_dist: false
@@ -156,14 +156,14 @@ controller_server:
       min_approach_linear_velocity: 0.035
       # 略提前减速，补偿更高巡航速度
       approach_velocity_scaling_dist: 0.72
-      max_allowed_time_to_collision_up_to_carrot: 0.8
-      # RPP's projected-footprint collision check is too conservative in tight
-      # door/corridor passages and can abort before our realtime scan safety
-      # layer gets a chance to classify the obstacle.
+      # Keep RPP collision prediction close to the near-field door opening.
+      # The previous 0.50m projected collision horizon repeatedly stopped in
+      # wider physical doors after small pose/costmap variations.
+      max_allowed_time_to_collision_up_to_carrot: 0.55
       use_collision_detection: true 
       use_regulated_linear_velocity_scaling: true
       use_cost_regulated_linear_velocity_scaling: true
-      cost_scaling_dist: 0.50
+      cost_scaling_dist: 0.38
       cost_scaling_gain: 0.85
       inflation_cost_scaling_factor: 4.5
       regulated_linear_scaling_min_radius: 0.90
