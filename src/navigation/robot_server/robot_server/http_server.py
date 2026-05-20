@@ -115,6 +115,16 @@ QUEUE_DIAG_HALF_WIDTH = float(os.environ.get("ROBOT_QUEUE_DIAG_HALF_WIDTH", "0.2
 QUEUE_NAV2_FAILURE_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_NAV2_FAILURE_RECOVERY_ENABLED", "true")
 QUEUE_NAV2_FAILURE_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_NAV2_FAILURE_MAX_RECOVERIES", "2"))
 QUEUE_NAV2_FAILURE_MIN_ELAPSED = float(os.environ.get("ROBOT_QUEUE_NAV2_FAILURE_MIN_ELAPSED", "8.0"))
+QUEUE_DOORWAY_CENTERING_ENABLED = _env_flag("ROBOT_QUEUE_DOORWAY_CENTERING_ENABLED", "true")
+QUEUE_DOORWAY_CENTERING_MAX_ATTEMPTS = int(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MAX_ATTEMPTS", "2"))
+QUEUE_DOORWAY_CENTERING_DURATION = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_DURATION", "3.2"))
+QUEUE_DOORWAY_CENTERING_SPEED = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_SPEED", "0.09"))
+QUEUE_DOORWAY_CENTERING_MIN_FRONT = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MIN_FRONT", "0.42"))
+QUEUE_DOORWAY_CENTERING_MIN_SIDE = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MIN_SIDE", "0.24"))
+QUEUE_DOORWAY_CENTERING_SIDE_GAIN = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_SIDE_GAIN", "0.75"))
+QUEUE_DOORWAY_CENTERING_YAW_GAIN = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_YAW_GAIN", "0.30"))
+QUEUE_DOORWAY_CENTERING_MAX_WZ = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MAX_WZ", "0.18"))
+QUEUE_DOORWAY_CENTERING_MIN_MOVE = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MIN_MOVE", "0.12"))
 SINGLE_STRUCTURED_NAV_ENABLED = _env_flag("ROBOT_SINGLE_STRUCTURED_NAV_ENABLED", "false")
 SINGLE_NARROW_CLEARANCE_THRESHOLD = float(os.environ.get("ROBOT_SINGLE_NARROW_CLEARANCE_THRESHOLD", "0.50"))
 SINGLE_NARROW_MIN_SEGMENT_LENGTH = float(os.environ.get("ROBOT_SINGLE_NARROW_MIN_SEGMENT_LENGTH", "0.45"))
@@ -336,6 +346,16 @@ class NavigationServer:
         self.queue_nav2_failure_recovery_enabled = QUEUE_NAV2_FAILURE_RECOVERY_ENABLED
         self.queue_nav2_failure_max_recoveries = max(0, QUEUE_NAV2_FAILURE_MAX_RECOVERIES)
         self.queue_nav2_failure_min_elapsed = max(0.0, QUEUE_NAV2_FAILURE_MIN_ELAPSED)
+        self.queue_doorway_centering_enabled = QUEUE_DOORWAY_CENTERING_ENABLED
+        self.queue_doorway_centering_max_attempts = max(0, QUEUE_DOORWAY_CENTERING_MAX_ATTEMPTS)
+        self.queue_doorway_centering_duration = max(0.5, QUEUE_DOORWAY_CENTERING_DURATION)
+        self.queue_doorway_centering_speed = max(0.02, QUEUE_DOORWAY_CENTERING_SPEED)
+        self.queue_doorway_centering_min_front = max(0.10, QUEUE_DOORWAY_CENTERING_MIN_FRONT)
+        self.queue_doorway_centering_min_side = max(0.05, QUEUE_DOORWAY_CENTERING_MIN_SIDE)
+        self.queue_doorway_centering_side_gain = max(0.0, QUEUE_DOORWAY_CENTERING_SIDE_GAIN)
+        self.queue_doorway_centering_yaw_gain = max(0.0, QUEUE_DOORWAY_CENTERING_YAW_GAIN)
+        self.queue_doorway_centering_max_wz = max(0.02, QUEUE_DOORWAY_CENTERING_MAX_WZ)
+        self.queue_doorway_centering_min_move = max(0.0, QUEUE_DOORWAY_CENTERING_MIN_MOVE)
         self._last_queue_summary = None
         self._last_queue_summary_lock = threading.Lock()
         self.single_structured_nav_enabled = SINGLE_STRUCTURED_NAV_ENABLED
@@ -2513,6 +2533,111 @@ class NavigationServer:
         sign = -1.0 if recovery_count % 2 else 1.0
         return sign * spin_dist, f"side clearances balanced (left={left_min:.2f}m right={right_min:.2f}m); alternating"
 
+    def _queue_snapshot_is_doorway_open(self, snapshot):
+        if snapshot is None:
+            return False, "scan unavailable"
+        left = snapshot.get('left')
+        right = snapshot.get('right')
+        front = snapshot.get('front')
+        if left is None or right is None:
+            return False, "missing two-sided doorway returns"
+        if left < self.queue_doorway_centering_min_side:
+            return False, f"left side too close ({left:.2f}m)"
+        if right < self.queue_doorway_centering_min_side:
+            return False, f"right side too close ({right:.2f}m)"
+        if front is not None and front < self.queue_doorway_centering_min_front:
+            return False, f"front blocked ({front:.2f}m)"
+        return True, f"left={left:.2f}m right={right:.2f}m front={'none' if front is None else f'{front:.2f}m'}"
+
+    def _run_queue_doorway_centering_assist(
+            self, idx, total, attempt, assist_count, target_x, target_y, target_theta, tag=None):
+        if not self.queue_doorway_centering_enabled:
+            return False
+
+        snapshot = self._queue_clearance_snapshot()
+        open_enough, reason = self._queue_snapshot_is_doorway_open(snapshot)
+        if not open_enough:
+            logger.info(
+                "Queue segment %d/%d doorway centering skipped: %s",
+                idx, total, reason)
+            return False
+
+        tag_label = tag or f"waypoint_{idx}"
+        logger.warning(
+            "Queue segment %d/%d %s attempt %d doorway centering assist %d/%d starts: %s",
+            idx, total, tag_label, attempt, assist_count,
+            self.queue_doorway_centering_max_attempts, reason)
+
+        try:
+            self.navigator.cancelTask()
+            cancel_deadline = time.time() + 2.0
+            while not self.navigator.isTaskComplete() and time.time() < cancel_deadline:
+                time.sleep(0.05)
+        except Exception as e:
+            logger.warning(
+                "Queue segment %d/%d doorway centering cancel warning: %s",
+                idx, total, e)
+
+        try:
+            start_x, start_y, _ = self.navigator.getCurrentPose()
+        except Exception:
+            start_x, start_y = target_x, target_y
+
+        deadline = time.time() + self.queue_doorway_centering_duration
+        published = 0
+        while time.time() < deadline:
+            if self._get_state() == RobotState.CANCELLING:
+                self._stop_direct_cmd()
+                return False
+
+            snapshot = self._queue_clearance_snapshot()
+            open_enough, reason = self._queue_snapshot_is_doorway_open(snapshot)
+            if not open_enough:
+                logger.info(
+                    "Queue segment %d/%d doorway centering stops early: %s",
+                    idx, total, reason)
+                break
+
+            left = float(snapshot['left'])
+            right = float(snapshot['right'])
+            try:
+                cx, cy, ctheta = self.navigator.getCurrentPose()
+            except Exception:
+                cx, cy, ctheta = start_x, start_y, target_theta
+
+            approach_yaw = self._approach_bearing(
+                float(cx), float(cy), float(target_x), float(target_y), float(target_theta))
+            yaw_error = self._normalize_angle(approach_yaw - float(ctheta))
+            side_error = left - right
+            angular = (
+                self.queue_doorway_centering_side_gain * side_error +
+                self.queue_doorway_centering_yaw_gain * yaw_error
+            )
+            angular = max(
+                -self.queue_doorway_centering_max_wz,
+                min(self.queue_doorway_centering_max_wz, angular))
+
+            self._publish_direct_cmd(
+                self.queue_doorway_centering_speed,
+                angular)
+            published += 1
+            time.sleep(0.10)
+
+        self._stop_direct_cmd()
+        try:
+            end_x, end_y, _ = self.navigator.getCurrentPose()
+            moved = self._distance_xy(float(start_x), float(start_y), float(end_x), float(end_y))
+        except Exception:
+            moved = 0.0
+
+        ok = moved >= self.queue_doorway_centering_min_move or published >= 5
+        logger.warning(
+            "Queue segment %d/%d %s doorway centering assist finished: ok=%s moved=%.3fm "
+            "duration=%.1fs published=%d",
+            idx, total, tag_label, ok, moved,
+            self.queue_doorway_centering_duration, published)
+        return ok
+
     def _queue_waypoint_label(self, idx, waypoint):
         return waypoint.get('tag') or f"waypoint_{idx}"
 
@@ -2691,6 +2816,7 @@ class NavigationServer:
             segment_result = TaskResult.FAILED
             stuck_recoveries_used = 0
             nav2_failure_recoveries_used = 0
+            doorway_centering_used = 0
             recovery_retry_budget = 0
             attempt = 1
             while attempt <= self.queue_segment_max_attempts + recovery_retry_budget:
@@ -2745,6 +2871,16 @@ class NavigationServer:
                                 segment_result = TaskResult.FAILED
                                 task_failed_by_stuck = True
                                 break
+                            if doorway_centering_used < self.queue_doorway_centering_max_attempts:
+                                centering_ok = self._run_queue_doorway_centering_assist(
+                                    idx, total, attempt, doorway_centering_used + 1,
+                                    x, y, theta, tag=tag)
+                                if centering_ok:
+                                    doorway_centering_used += 1
+                                    recovery_retry_budget += 1
+                                    segment_result = TaskResult.FAILED
+                                    stuck_recovery_ran = True
+                                    break
                             stuck_recoveries_used += 1
                             recovery_ok = self._run_queue_stuck_recovery(
                                 idx, total, attempt, stuck_recoveries_used)
@@ -2793,6 +2929,15 @@ class NavigationServer:
                     self._log_queue_nav2_failure_diagnostic(
                         idx, total, attempt, nav2_failure_recoveries_used,
                         cx, cy, ctheta, x, y, theta, elapsed, segment_result, tag=tag)
+                    if doorway_centering_used < self.queue_doorway_centering_max_attempts:
+                        centering_ok = self._run_queue_doorway_centering_assist(
+                            idx, total, attempt, doorway_centering_used + 1,
+                            x, y, theta, tag=tag)
+                        if centering_ok:
+                            doorway_centering_used += 1
+                            recovery_retry_budget += 1
+                            attempt += 1
+                            continue
                     recovery_ok = self._run_queue_stuck_recovery(
                         idx, total, attempt, nav2_failure_recoveries_used)
                     if recovery_ok:
