@@ -8,6 +8,8 @@ import subprocess
 import signal
 import shutil
 import json
+import glob
+import re
 from enum import Enum
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -29,7 +31,7 @@ from robot_server.robot_navigator import BasicNavigator, TaskResult
 from robot_server.slam_process_manager import SlamProcessManager
 from robot_server.static_map_checker import StaticMapReachabilityChecker
 
-from slam_control.site_paths import bag_dir, map_dir, state_dir
+from slam_control.site_paths import bag_dir, map_dir, state_dir, log_dir
 
 
 # --- 状态枚举定义 ---
@@ -47,6 +49,7 @@ class RobotState(Enum):
 _MAP = map_dir()
 MAP_BASE_DIR = _MAP if _MAP.endswith(os.sep) else _MAP + os.sep
 BAG_BASE_DIR = bag_dir()
+LOG_BASE_DIR = log_dir()
 MAX_BAG_KEEP = 10  # 最多保留的录制文件数量
 _STATE = state_dir()
 POSE_SAVE_FILE = os.path.join(_STATE, "last_known_pose.json")
@@ -148,14 +151,34 @@ SINGLE_FINAL_DIRECT_YAW_GAIN = float(os.environ.get("ROBOT_SINGLE_FINAL_DIRECT_Y
 SINGLE_FINAL_NAV_WAIT_TIMEOUT = float(os.environ.get("ROBOT_SINGLE_FINAL_NAV_WAIT_TIMEOUT", "120.0"))
 POST_GOAL_REFINE_ENABLED = _env_flag("ROBOT_POST_GOAL_REFINE_ENABLED", "true")
 STARTUP_DOCKING_STATUS_TIMEOUT = float(os.environ.get("ROBOT_STARTUP_DOCKING_STATUS_TIMEOUT", "12.0"))
+STARTUP_DOCK_RECOVERY_CHECK_INTERVAL_SEC = float(
+    os.environ.get("ROBOT_STARTUP_DOCK_RECOVERY_CHECK_INTERVAL_SEC", "2.0"))
 POSE_PERSISTENCE_ENABLED = _env_flag("ROBOT_POSE_PERSISTENCE_ENABLED", "false")
 AUTO_RESTORE_LAST_POSE = _env_flag("ROBOT_AUTO_RESTORE_LAST_POSE", "false")
 AUTO_RESTORE_HOME_POSE_WHEN_CHARGING = _env_flag("ROBOT_AUTO_RESTORE_HOME_POSE_WHEN_CHARGING", "false")
-# After Cartographer TF is up, publish initialpose from last_known (if valid) or map tag_0 home
-AUTO_LOCALIZE_ON_BOOT = _env_flag("ROBOT_AUTO_LOCALIZE_ON_BOOT", "true")
+AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING = _env_flag("ROBOT_AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING", "true")
+STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "true")
+STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "0.0"))
+STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "0.0"))
+# Non-dock startup cannot be made reliable from 2D lidar alone in repeated corridors.
+# Only restore automatically when a deterministic startup pose source is available.
+AUTO_LOCALIZE_ON_BOOT = _env_flag("ROBOT_AUTO_LOCALIZE_ON_BOOT", "false")
 BOOT_LOCALIZATION_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_BOOT_LOCALIZATION_READY_TIMEOUT_SEC", "90.0"))
 BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC", "30.0"))
 BOOT_INITIAL_POSE_SETTLE_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SETTLE_SEC", "3.0"))
+BOOT_GLOBAL_STABLE_SEC = float(os.environ.get("ROBOT_BOOT_GLOBAL_STABLE_SEC", "5.0"))
+BOOT_GLOBAL_SAMPLE_INTERVAL_SEC = float(os.environ.get("ROBOT_BOOT_GLOBAL_SAMPLE_INTERVAL_SEC", "1.0"))
+BOOT_GLOBAL_MAX_POSITION_DRIFT_M = float(os.environ.get("ROBOT_BOOT_GLOBAL_MAX_POSITION_DRIFT_M", "0.12"))
+BOOT_GLOBAL_MAX_YAW_DRIFT_RAD = float(os.environ.get("ROBOT_BOOT_GLOBAL_MAX_YAW_DRIFT_RAD", "0.08"))
+BOOT_GLOBAL_MIN_DISTANCE_FROM_ORIGIN_M = float(os.environ.get("ROBOT_BOOT_GLOBAL_MIN_DISTANCE_FROM_ORIGIN_M", "0.30"))
+STARTUP_ACTIVE_RELOCALIZATION_ENABLED = _env_flag("ROBOT_STARTUP_ACTIVE_RELOCALIZATION_ENABLED", "true")
+STARTUP_ACTIVE_RELOCALIZATION_DELAY_SEC = float(os.environ.get("ROBOT_STARTUP_ACTIVE_RELOCALIZATION_DELAY_SEC", "20.0"))
+STARTUP_ACTIVE_RELOCALIZATION_ANGULAR_SPEED = float(os.environ.get("ROBOT_STARTUP_ACTIVE_RELOCALIZATION_ANGULAR_SPEED", "0.22"))
+STARTUP_ACTIVE_RELOCALIZATION_DURATION_SEC = float(os.environ.get("ROBOT_STARTUP_ACTIVE_RELOCALIZATION_DURATION_SEC", "32.0"))
+STARTUP_ACTIVE_RELOCALIZATION_SETTLE_SEC = float(os.environ.get("ROBOT_STARTUP_ACTIVE_RELOCALIZATION_SETTLE_SEC", "12.0"))
+STARTUP_GLOBAL_CONFIDENCE_REQUIRED = _env_flag("ROBOT_STARTUP_GLOBAL_CONFIDENCE_REQUIRED", "false")
+STARTUP_GLOBAL_MIN_CONSTRAINT_SCORE = float(os.environ.get("ROBOT_STARTUP_GLOBAL_MIN_CONSTRAINT_SCORE", "85.0"))
+STARTUP_GLOBAL_MIN_CONSTRAINT_COUNT = int(os.environ.get("ROBOT_STARTUP_GLOBAL_MIN_CONSTRAINT_COUNT", "2"))
 STARTUP_LOCALIZATION_CONFIG = os.environ.get(
     "ROBOT_STARTUP_LOCALIZATION_CONFIG", "m10p_2d_localization_global.lua")
 NAVIGATION_LOCALIZATION_CONFIG = os.environ.get(
@@ -380,6 +403,20 @@ class NavigationServer:
         self.pose_health_map_margin_m = POSE_HEALTH_MAP_MARGIN_M
         self.pose_health_max_jump_m = POSE_HEALTH_MAX_JUMP_M
         self.pose_health_max_speed_mps = POSE_HEALTH_MAX_SPEED_MPS
+        self.boot_global_stable_sec = max(0.0, BOOT_GLOBAL_STABLE_SEC)
+        self.boot_global_sample_interval_sec = max(0.2, BOOT_GLOBAL_SAMPLE_INTERVAL_SEC)
+        self.boot_global_max_position_drift_m = max(0.0, BOOT_GLOBAL_MAX_POSITION_DRIFT_M)
+        self.boot_global_max_yaw_drift_rad = max(0.0, BOOT_GLOBAL_MAX_YAW_DRIFT_RAD)
+        self.boot_global_min_distance_from_origin_m = max(0.0, BOOT_GLOBAL_MIN_DISTANCE_FROM_ORIGIN_M)
+        self.startup_active_relocalization_enabled = STARTUP_ACTIVE_RELOCALIZATION_ENABLED
+        self.startup_active_relocalization_delay_sec = max(0.0, STARTUP_ACTIVE_RELOCALIZATION_DELAY_SEC)
+        self.startup_active_relocalization_angular_speed = STARTUP_ACTIVE_RELOCALIZATION_ANGULAR_SPEED
+        self.startup_active_relocalization_duration_sec = max(0.0, STARTUP_ACTIVE_RELOCALIZATION_DURATION_SEC)
+        self.startup_active_relocalization_settle_sec = max(1.0, STARTUP_ACTIVE_RELOCALIZATION_SETTLE_SEC)
+        self.startup_global_confidence_required = STARTUP_GLOBAL_CONFIDENCE_REQUIRED
+        self.startup_global_min_constraint_score = max(0.0, STARTUP_GLOBAL_MIN_CONSTRAINT_SCORE)
+        self.startup_global_min_constraint_count = max(0, STARTUP_GLOBAL_MIN_CONSTRAINT_COUNT)
+        self._startup_global_log_snapshot = None
         self.home_dock_position_tolerance = HOME_DOCK_POSITION_TOLERANCE
         self.home_dock_yaw_tolerance = HOME_DOCK_YAW_TOLERANCE
         self.home_dock_lateral_tolerance = HOME_DOCK_LATERAL_TOLERANCE
@@ -403,6 +440,8 @@ class NavigationServer:
         self._last_reported_pose_lock = threading.Lock()
         self._pose_restore_done = threading.Event()
         self._pose_save_enabled = threading.Event()
+        self._dock_startup_recovery_running = threading.Event()
+        self._dock_startup_recovery_started = False
         # Navigation health uses this; /current_pose always reports TF pose when available.
         self._pose_trusted = threading.Event()
         self._pose_persistence_started = False
@@ -440,6 +479,7 @@ class NavigationServer:
         need_boot_restore = (
             AUTO_LOCALIZE_ON_BOOT
             or AUTO_RESTORE_HOME_POSE_WHEN_CHARGING
+            or AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING
             or AUTO_RESTORE_LAST_POSE
         )
         if need_boot_restore:
@@ -459,9 +499,15 @@ class NavigationServer:
 
         if not POSE_PERSISTENCE_ENABLED:
             logger.info("Pose persistence disabled; periodic last_known save skipped")
-            return
+        else:
+            threading.Thread(target=self._pose_save_loop, name="PoseSaver", daemon=True).start()
 
-        threading.Thread(target=self._pose_save_loop, name="PoseSaver", daemon=True).start()
+        if AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING and not self._dock_startup_recovery_started:
+            self._dock_startup_recovery_started = True
+            threading.Thread(
+                target=self._dock_startup_recovery_loop,
+                name="DockStartupRecovery",
+                daemon=True).start()
 
     def _pose_save_loop(self):
         self._pose_restore_done.wait()
@@ -476,6 +522,54 @@ class NavigationServer:
                 self._save_pose_to_file(x, y, theta, source="auto")
             except Exception as e:
                 logger.debug("Pose save skipped: %s", e)
+
+    def _dock_startup_recovery_loop(self):
+        interval = max(0.5, STARTUP_DOCK_RECOVERY_CHECK_INTERVAL_SEC)
+        while True:
+            time.sleep(interval)
+            try:
+                self._maybe_trigger_dock_startup_recovery("background dock status recovery")
+            except Exception as e:
+                logger.warning("Dock startup recovery monitor failed: %s", e)
+
+    def _maybe_trigger_dock_startup_recovery(self, reason):
+        if not AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING:
+            return False
+        if not self.docking_client:
+            return False
+        if self.docking_client.get_status() != "CHARGING":
+            return False
+
+        status = self._get_localization_status()
+        if (
+            status.get('navigation_ready')
+            and status.get('config') == NAVIGATION_LOCALIZATION_CONFIG
+            and not status.get('switching')
+        ):
+            return False
+        if self._dock_startup_recovery_running.is_set():
+            return True
+
+        generation = self._bump_localization_generation()
+        self._dock_startup_recovery_running.set()
+        logger.warning(
+            "Dock startup localization recovery triggered: %s mode=%s config=%s ready=%s",
+            reason,
+            status.get('mode'),
+            status.get('config'),
+            status.get('navigation_ready'))
+
+        def _worker():
+            try:
+                self._restore_initial_pose_when_ready(generation)
+            finally:
+                self._dock_startup_recovery_running.clear()
+
+        threading.Thread(
+            target=_worker,
+            name="DockStartupRecoveryApply",
+            daemon=True).start()
+        return True
 
     def _current_localization_generation(self):
         with self._localization_generation_lock:
@@ -526,7 +620,7 @@ class NavigationServer:
             time.sleep(0.25)
         return False
 
-    def _switch_to_navigation_localization_if_needed(self, reason, generation=None):
+    def _switch_to_navigation_localization_if_needed(self, reason, generation=None, seed_pose=None):
         status = self._get_localization_status()
         if (
             status.get('config') == NAVIGATION_LOCALIZATION_CONFIG and
@@ -553,7 +647,13 @@ class NavigationServer:
             return False
 
         try:
-            x, y, theta = self.navigator.getCurrentPose()
+            if seed_pose is not None:
+                x, y, theta = seed_pose
+            else:
+                x, y, theta = self.navigator.getCurrentPose()
+            x = float(x)
+            y = float(y)
+            theta = self._normalize_angle(float(theta))
             if not all(math.isfinite(v) for v in (x, y, theta)):
                 logger.warning("Cannot switch localization config because current pose is invalid")
                 self._mark_pose_untrusted("navigation localization switch skipped: invalid pose")
@@ -597,6 +697,66 @@ class NavigationServer:
             logger.error("Failed to switch localization config: %s", e)
             self._mark_pose_untrusted(f"navigation localization switch exception: {e}")
             return False
+        finally:
+            self._localization_switching.clear()
+
+    def _apply_manual_initial_pose(self, x, y, theta, generation):
+        try:
+            if generation is not None and generation != self._current_localization_generation():
+                logger.info("Skipping stale manual initial pose request")
+                return
+
+            self._pose_restore_done.set()
+            self._last_pose_health_sample = None
+            status = self._get_localization_status()
+            has_initialpose_subscriber = self._wait_initialpose_subscriber(timeout_sec=1.0)
+            needs_localization_start = (
+                status.get('config') != NAVIGATION_LOCALIZATION_CONFIG
+                or not has_initialpose_subscriber
+            )
+
+            if needs_localization_start:
+                if not self.navigation_manager:
+                    logger.warning("Manual initial pose cannot start localization: no navigation manager")
+                    self._mark_pose_untrusted("manual initial pose skipped: no navigation manager")
+                    return
+                self._navigation_localization_ready.clear()
+                self._localization_switching.set()
+                self._set_localization_mode("switching_to_navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+                logger.info(
+                    "Manual initial pose starts navigation localization: x=%.3f y=%.3f yaw=%.3f",
+                    x, y, theta)
+                if not self.navigation_manager.switch_localization_config(NAVIGATION_LOCALIZATION_CONFIG):
+                    self._mark_pose_untrusted("manual initial pose localization start failed")
+                    return
+                time.sleep(max(0.0, LOCALIZATION_SWITCH_SETTLE_SEC))
+
+            if generation is not None and generation != self._current_localization_generation():
+                logger.info("Skipping stale manual initial pose after localization start")
+                return
+
+            if not self._wait_initialpose_subscriber(BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC):
+                logger.warning("Manual initial pose failed: Cartographer initialpose subscriber not available")
+                self._mark_pose_untrusted("manual initial pose did not find initialpose subscriber")
+                return
+
+            self.navigator.setInitialPoseByPoint(x, y, theta)
+            if not self._wait_pose_health_after_relocalization(
+                    "manual initial pose",
+                    timeout_sec=LOCALIZATION_SWITCH_READY_TIMEOUT_SEC):
+                self._mark_pose_untrusted("manual initial pose did not produce healthy TF")
+                return
+
+            self._navigation_localization_ready.set()
+            self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+            self._mark_pose_trusted("manual initial pose received")
+            self._set_manual_relocalization_required(False, "manual initial pose received")
+            logger.info(
+                "Manual initial pose applied: x=%.3f, y=%.3f, theta=%.3f",
+                x, y, theta)
+        except Exception as e:
+            logger.error("Manual initial pose worker failed: %s", e)
+            self._mark_pose_untrusted(f"manual initial pose exception: {e}")
         finally:
             self._localization_switching.clear()
 
@@ -696,6 +856,8 @@ class NavigationServer:
 
     def _restore_initial_pose_when_ready(self, generation=None):
         try:
+            self._startup_localization_started_at = time.time()
+            self._startup_global_log_snapshot = self._cartographer_log_snapshot()
             pose = self._resolve_startup_pose()
             if pose:
                 deadline = time.time() + max(1.0, BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC)
@@ -721,48 +883,242 @@ class NavigationServer:
                 self._save_pose_to_file(pose['x'], pose['y'], pose['theta'], source=pose.get('source', 'auto_restore'))
                 self._last_pose_health_sample = None
                 if self._wait_pose_health_after_relocalization("startup pose restore", timeout_sec=20.0):
-                    self._switch_to_navigation_localization_if_needed("startup pose restored", generation)
+                    self._switch_to_navigation_localization_if_needed(
+                        "startup pose restored", generation,
+                        (pose['x'], pose['y'], pose['theta']))
                 else:
                     self._mark_pose_untrusted("startup pose restore did not produce healthy TF")
                 return
 
-            # No explicit startup pose source: trust Cartographer only after TF is healthy.
-            deadline = time.time() + max(1.0, BOOT_LOCALIZATION_READY_TIMEOUT_SEC)
-            last_reason = "unknown"
-            while time.time() < deadline:
-                if generation is not None and generation != self._current_localization_generation():
-                    logger.info("Skipping stale pose restore request")
-                    return
-                ok, reason = self._check_pose_health()
-                if ok:
-                    self._switch_to_navigation_localization_if_needed(
-                        "startup Cartographer localization healthy", generation)
-                    return
-                last_reason = reason
-                time.sleep(1.0)
-            logger.warning("Cartographer localization not healthy within %.1fs: %s",
-                           BOOT_LOCALIZATION_READY_TIMEOUT_SEC, last_reason)
-            self._mark_pose_untrusted("startup localization unavailable")
+            logger.warning(
+                "Startup localization has no deterministic pose source; "
+                "non-dock automatic global localization is disabled. "
+                "Please set initial pose from map_edit before navigation.")
+            self._mark_pose_untrusted("startup localization requires manual initial pose")
         except Exception as e:
             logger.error(f"Failed to restore initial pose: {e}")
         finally:
             self._pose_restore_done.set()
 
+    def _wait_startup_global_localization_ready(self, generation=None, timeout_sec=None):
+        wait_timeout = BOOT_LOCALIZATION_READY_TIMEOUT_SEC if timeout_sec is None else float(timeout_sec)
+        deadline = time.time() + max(1.0, wait_timeout)
+        stable_start = None
+        anchor_pose = None
+        last_reason = "unknown"
+        last_log_time = 0.0
+
+        logger.info(
+            "Startup global localization waits for stable pose: stable=%.1fs max_drift=%.2fm max_yaw=%.2frad min_origin=%.2fm",
+            self.boot_global_stable_sec,
+            self.boot_global_max_position_drift_m,
+            self.boot_global_max_yaw_drift_rad,
+            self.boot_global_min_distance_from_origin_m)
+
+        while time.time() < deadline:
+            if generation is not None and generation != self._current_localization_generation():
+                logger.info("Skipping stale startup global localization wait")
+                return False, "stale startup localization generation"
+
+            ok, reason = self._check_pose_health()
+            if not ok:
+                stable_start = None
+                anchor_pose = None
+                last_reason = reason
+                time.sleep(self.boot_global_sample_interval_sec)
+                continue
+
+            try:
+                x, y, theta = self.navigator.getCurrentPose()
+            except Exception as e:
+                stable_start = None
+                anchor_pose = None
+                last_reason = f"current pose unavailable: {e}"
+                time.sleep(self.boot_global_sample_interval_sec)
+                continue
+
+            if not all(math.isfinite(v) for v in (x, y, theta)):
+                stable_start = None
+                anchor_pose = None
+                last_reason = "startup pose has non-finite coordinates"
+                time.sleep(self.boot_global_sample_interval_sec)
+                continue
+
+            origin_distance = math.hypot(x, y)
+            if (self.boot_global_min_distance_from_origin_m > 0.0
+                    and origin_distance < self.boot_global_min_distance_from_origin_m):
+                stable_start = None
+                anchor_pose = None
+                last_reason = (
+                    f"startup global pose still near odom origin "
+                    f"(x={x:.3f}, y={y:.3f}, yaw={theta:.3f})")
+                now = time.time()
+                if now - last_log_time > 5.0:
+                    logger.info("%s", last_reason)
+                    last_log_time = now
+                time.sleep(self.boot_global_sample_interval_sec)
+                continue
+
+            now = time.time()
+            if anchor_pose is None:
+                anchor_pose = (x, y, theta)
+                stable_start = now
+                logger.info(
+                    "Startup global localization candidate: x=%.3f y=%.3f yaw=%.3f",
+                    x, y, theta)
+                time.sleep(self.boot_global_sample_interval_sec)
+                continue
+
+            ax, ay, atheta = anchor_pose
+            position_drift = self._distance_xy(x, y, ax, ay)
+            yaw_drift = abs(self._normalize_angle(theta - atheta))
+            if (position_drift > self.boot_global_max_position_drift_m
+                    or yaw_drift > self.boot_global_max_yaw_drift_rad):
+                logger.info(
+                    "Startup global localization candidate reset: drift=%.3fm yaw=%.3frad pose x=%.3f y=%.3f yaw=%.3f",
+                    position_drift, yaw_drift, x, y, theta)
+                anchor_pose = (x, y, theta)
+                stable_start = now
+                last_reason = (
+                    f"startup global pose not stable yet "
+                    f"(drift={position_drift:.3f}m yaw={yaw_drift:.3f}rad)")
+                time.sleep(self.boot_global_sample_interval_sec)
+                continue
+
+            stable_elapsed = now - stable_start
+            last_reason = (
+                f"startup global pose stabilizing "
+                f"({stable_elapsed:.1f}/{self.boot_global_stable_sec:.1f}s)")
+            if stable_elapsed >= self.boot_global_stable_sec:
+                logger.info(
+                    "Startup global localization stable: x=%.3f y=%.3f yaw=%.3f drift=%.3fm yaw_drift=%.3frad",
+                    x, y, theta, position_drift, yaw_drift)
+                return True, "startup Cartographer global localization stable"
+
+            time.sleep(self.boot_global_sample_interval_sec)
+
+        return False, last_reason
+
+    def _run_startup_active_relocalization(self, generation=None, previous_reason="unknown"):
+        if not self.startup_active_relocalization_enabled:
+            return False
+        if self.docking_client and self.docking_client.get_status() == "CHARGING":
+            logger.info("Startup active relocalization skipped while docking status is CHARGING")
+            return False
+        if self._get_state() not in (RobotState.IDLE, RobotState.CHARGING):
+            logger.info("Startup active relocalization skipped because robot state is %s", self._get_state().value)
+            return False
+        if (self.startup_active_relocalization_delay_sec > 0.0
+                and time.time() - getattr(self, "_startup_localization_started_at", time.time())
+                < self.startup_active_relocalization_delay_sec):
+            logger.info("Startup active relocalization skipped before delay window: %s", previous_reason)
+            return False
+
+        angular = float(self.startup_active_relocalization_angular_speed)
+        duration = float(self.startup_active_relocalization_duration_sec)
+        if abs(angular) < 0.03 or duration <= 0.0:
+            logger.info("Startup active relocalization disabled by angular speed/duration")
+            return False
+
+        logger.info(
+            "Startup active relocalization starts: angular=%.3f rad/s duration=%.1fs reason=%s",
+            angular, duration, previous_reason)
+        self._startup_global_log_snapshot = self._cartographer_log_snapshot()
+        started = time.time()
+        try:
+            while time.time() - started < duration:
+                if generation is not None and generation != self._current_localization_generation():
+                    logger.info("Startup active relocalization stopped by stale generation")
+                    return False
+                self._publish_direct_cmd(0.0, angular)
+                time.sleep(0.1)
+        finally:
+            self._stop_direct_cmd()
+
+        ok, reason = self._wait_startup_global_localization_ready(
+            generation, timeout_sec=self.startup_active_relocalization_settle_sec)
+        if ok:
+            logger.info("Startup active relocalization succeeded")
+            return True
+        logger.warning("Startup active relocalization did not produce stable global pose: %s", reason)
+        return False
+
+    def _latest_cartographer_log(self):
+        try:
+            files = glob.glob(os.path.join(LOG_BASE_DIR, "log_cartographer_*.log"))
+            if not files:
+                return None
+            return max(files, key=os.path.getmtime)
+        except Exception as e:
+            logger.debug("Failed to find latest Cartographer log: %s", e)
+            return None
+
+    def _cartographer_log_snapshot(self):
+        path = self._latest_cartographer_log()
+        if not path:
+            return None
+        try:
+            return {'path': path, 'size': os.path.getsize(path)}
+        except OSError:
+            return {'path': path, 'size': 0}
+
+    def _read_cartographer_log_since_snapshot(self, snapshot):
+        path = self._latest_cartographer_log()
+        if not path:
+            return ""
+        offset = 0
+        if snapshot and snapshot.get('path') == path:
+            offset = max(0, int(snapshot.get('size', 0)))
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                f.seek(offset)
+                return f.read()
+        except Exception as e:
+            logger.debug("Failed to read Cartographer log %s: %s", path, e)
+            return ""
+
+    def _startup_global_confidence_ok(self):
+        if not self.startup_global_confidence_required:
+            return True
+        text = self._read_cartographer_log_since_snapshot(self._startup_global_log_snapshot)
+        scores = [
+            float(match.group(1))
+            for match in re.finditer(r"matches \(global constraint\).*?score ([0-9.]+)%", text)
+        ]
+        count = len(scores)
+        best = max(scores) if scores else 0.0
+        ok = (
+            count >= self.startup_global_min_constraint_count
+            and best >= self.startup_global_min_constraint_score
+        )
+        if ok:
+            logger.info(
+                "Startup global localization confidence accepted: count=%d best=%.1f%% min_count=%d min_score=%.1f%%",
+                count, best, self.startup_global_min_constraint_count,
+                self.startup_global_min_constraint_score)
+            return True
+        logger.warning(
+            "Startup global localization confidence rejected: count=%d best=%.1f%% min_count=%d min_score=%.1f%%",
+            count, best, self.startup_global_min_constraint_count,
+            self.startup_global_min_constraint_score)
+        return False
+
     def _resolve_startup_pose(self):
         import json
 
-        if AUTO_RESTORE_HOME_POSE_WHEN_CHARGING and self.docking_client:
+        if (AUTO_RESTORE_HOME_POSE_WHEN_CHARGING or AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING) and self.docking_client:
             docking_deadline = time.time() + STARTUP_DOCKING_STATUS_TIMEOUT
             last_status = None
             while time.time() < docking_deadline:
                 last_status = self.docking_client.get_status()
                 if last_status == "CHARGING":
-                    pose = self._load_home_pose_from_current_map()
+                    home_pose = self._load_home_pose_from_current_map()
+                    pose = self._dock_startup_pose_from_home_pose(home_pose)
                     if pose:
                         logger.info(
-                            "Startup localization uses current map home pose tag_0 because docking status is CHARGING: "
-                            "x=%.3f, y=%.3f, theta=%.3f",
-                            pose['x'], pose['y'], pose['theta'])
+                            "Startup localization uses dock pose because docking status is CHARGING: "
+                            "x=%.3f, y=%.3f, theta=%.3f, source=%s",
+                            pose['x'], pose['y'], pose['theta'], pose.get('source', 'unknown'))
                         return pose
                     logger.warning("Docking status is CHARGING but current map home pose tag_0 was not found")
                     break
@@ -797,6 +1153,34 @@ class NavigationServer:
                 "Startup localization waits for Cartographer live TF; not publishing tag_0 as an initial pose")
 
         return None
+
+    def _dock_startup_pose_from_home_pose(self, home_pose):
+        if not home_pose:
+            return None
+        x = float(home_pose['x'])
+        y = float(home_pose['y'])
+        theta = self._normalize_angle(float(home_pose.get('theta', 0.0)))
+        source = home_pose.get('source', 'home_pose')
+
+        if AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING:
+            dock_theta = self._normalize_angle(theta + (math.pi if STARTUP_DOCK_REVERSE_YAW else 0.0))
+            forward = float(STARTUP_DOCK_FORWARD_OFFSET)
+            lateral = float(STARTUP_DOCK_LATERAL_OFFSET)
+            dock_x = x + math.cos(dock_theta) * forward - math.sin(dock_theta) * lateral
+            dock_y = y + math.sin(dock_theta) * forward + math.cos(dock_theta) * lateral
+            return {
+                'x': dock_x,
+                'y': dock_y,
+                'theta': dock_theta,
+                'source': f'dock_pose_from_{source}',
+            }
+
+        return {
+            'x': x,
+            'y': y,
+            'theta': theta,
+            'source': source,
+        }
 
     def _load_home_pose_from_current_map(self):
         if not self.navigation_manager:
@@ -1200,6 +1584,7 @@ class NavigationServer:
 
     def _enforce_pose_health_or_lock(self, context):
         if self._localization_switching.is_set() or not self._navigation_localization_ready.is_set():
+            self._maybe_trigger_dock_startup_recovery(context)
             status = self._get_localization_status()
             logger.warning(
                 "Navigation request blocked until localization config is ready: %s mode=%s config=%s",
@@ -3059,14 +3444,19 @@ class NavigationServer:
             x = float(pose['x'])
             y = float(pose['y'])
             theta = self._normalize_angle(float(pose['theta']))
-            self.navigator.setInitialPoseByPoint(x, y, theta)
             self._save_pose_to_file(x, y, theta, source="manual_initial_pose")
-            self._switch_to_navigation_localization_if_needed("manual initial pose received")
-            self._set_manual_relocalization_required(False, "manual initial pose received")
+            generation = self._bump_localization_generation()
+            threading.Thread(
+                target=self._apply_manual_initial_pose,
+                args=(x, y, theta, generation),
+                name="ManualRelocalization",
+                daemon=True).start()
             if self._get_state() == RobotState.ERROR:
                 self._set_state(RobotState.IDLE)
-            logger.info(f"Initial pose set to: x={x}, y={y}, theta={theta}")
-            return jsonify({'status': 'success'}), 200
+            logger.info(
+                "Manual initial pose accepted: x=%.3f, y=%.3f, theta=%.3f",
+                x, y, theta)
+            return jsonify({'status': 'success', 'switch_pending': True}), 200
         except Exception as e:
             cached_pose = self._get_cached_reported_pose()
             if cached_pose:

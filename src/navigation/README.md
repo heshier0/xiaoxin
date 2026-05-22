@@ -40,7 +40,7 @@ ros2 lifecycle set /map_server activate
 export RCUTILS_CONSOLE_OUTPUT_FORMAT="[{severity}][{time}][{name}][{function_name}:{line_number}] {message}"
 
 ros2 bag record /scan
-ros2 bag record /scan  /tf_static /camera/camera_lower/imu
+ros2 bag record /scan /tf_static /imu/data_raw
 
 ros2 launch slam_control navigation.launch.py
 
@@ -64,21 +64,11 @@ export RCUTILS_CONSOLE_OUTPUT_FORMAT="[{severity} {date_time_with_ms}] [{name}]:
 # 录制数据包
 ros2 bag record /scan /odom -d 600 -o ros_log/bags
 
-# 上相机坐标系
-ros2 run tf2_ros static_transform_publisher 0.121 0 1.015 0 0.349 0 base_link camera_link
-# 下相机坐标系
-ros2 run tf2_ros static_transform_publisher 0.342 0 0.076 0 0.349 0 base_link camera_lower_link
-# 激光坐标系
+# 激光坐标系（与 laser.launch.py 一致，仅调试时手动发布）
 ros2 run tf2_ros static_transform_publisher 0.294 0 0 0 0 3.14159 base_link laser_link
 
-# 获取相机序列号
-rs-enumerate-devices | grep "Serial Number" 
-# 192.168.50.29 序列号 243322074183 上相机  243422072589 下相机
-ros2 launch realsense2_camera rs_launch.py \
-camera_namespace:=cam1 \
-camera_name:=d435i_1 \
-serial_no:=_243322074183 # 上一步骤获取的相机序列号 243322074183 上相机
-ros2 launch realsense2_camera rs_launch.py camera_namespace:='camera_upper' camera_name:='camera_upper' serial_no:='_243322074183' depth_module.depth_profile:='640x480x6' rgb_camera.color_profile:='640x480x6' align_depth.enable:=true enable_gyro:=false enable_accel:=false
+# 深度相机见 src/drivers/realsense_bringup
+# ros2 launch realsense_bringup d435i.launch.py
 
 # 二维码充电识别
 ros2 launch charging_docking docking_all.launch.py
@@ -89,7 +79,7 @@ ros2 topic pub --rate 20 /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0.0, y: 
 # 直接启动定位
 ros2 launch slam_control localization.launch.py map_filename:=$ROBOT_XIAOXIN_WS/maps/myfloor3
 
-ros2 bag play <your_bag_file> --topics /scan /tf_static /camera/camera_lower/imu --clock
+ros2 bag play <your_bag_file> --topics /scan /tf_static /imu/data_raw --clock
 ros2 run rviz2 rviz2 --ros-args -p use_sim_time:=true
 
 # 向日葵

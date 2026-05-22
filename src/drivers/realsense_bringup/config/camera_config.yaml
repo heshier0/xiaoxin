@@ -1,0 +1,41 @@
+# 出厂标定：整机装好后在两台相机都插入的情况下执行
+#   rs-enumerate-devices
+# 将 Physical Port / USB port 填到下方 usb_port_id（格式示例 2-1.3，以实机为准）
+
+cameras:
+  upper:
+    usb_port_id: "8-1.2"
+    camera_name: camera_upper
+    camera_namespace: camera_upper
+    tf:
+      parent: base_link
+      child: camera_upper_link
+      xyz: [0.121, 0.0, 1.015]
+      rpy: [0.0, 0.349, 0.0]
+    realsense:
+      depth_module.depth_profile: "640x480x10"
+      rgb_camera.color_profile: "640x480x10"
+      align_depth.enable: true
+      enable_gyro: false
+      enable_accel: false
+      pointcloud.enable: false
+
+  lower:
+    usb_port_id: "8-1.4"
+    camera_name: camera_lower
+    camera_namespace: camera_lower
+    tf:
+      parent: base_link
+      child: camera_lower_link
+      xyz: [0.342, 0.0, 0.076]
+      rpy: [0.0, 0.349, 0.0]
+    realsense:
+      depth_module.depth_profile: "640x480x10"
+      rgb_camera.color_profile: "640x480x10"
+      align_depth.enable: true
+      enable_gyro: true
+      enable_accel: true
+      unite_imu_method: "2"
+      enable_sync: true
+      global_time_enabled: true
+      pointcloud.enable: false
