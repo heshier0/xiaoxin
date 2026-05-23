@@ -295,6 +295,9 @@ protected:
   double control_duration_;
   double max_allowed_time_to_collision_up_to_carrot_;
   bool use_collision_detection_;
+  bool doorway_transit_active_{false};
+  double doorway_transit_max_linear_vel_{0.10};
+  double doorway_transit_max_angular_vel_{0.10};
   bool use_regulated_linear_velocity_scaling_;
   bool use_cost_regulated_linear_velocity_scaling_;
   double cost_scaling_dist_;

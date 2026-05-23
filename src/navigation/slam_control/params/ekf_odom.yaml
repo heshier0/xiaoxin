@@ -14,10 +14,10 @@ ekf_filter_node:
     base_link_frame: base_link
     world_frame: odom
 
-    # Wheel integration (no TF): pose x,y,yaw + twist vx, vyaw
+    # Use wheel twist only; integrated wheel pose/yaw drift during long runs.
     odom0: /wheel_odom
-    odom0_config: [true, true, false,
-                   false, false, true,
+    odom0_config: [false, false, false,
+                   false, false, false,
                    true, false, false,
                    false, false, true,
                    false, false, false]
@@ -25,7 +25,7 @@ ekf_filter_node:
     odom0_differential: false
     odom0_relative: false
 
-    # Gyro z aids short-term rotation; yaw comes mainly from wheel pose (see odom0).
+    # Gyro z provides short-term rotational observation without absolute yaw.
     imu0: /imu/data_raw
     imu0_config: [false, false, false,
                   false, false, false,

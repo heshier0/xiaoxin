@@ -92,6 +92,15 @@ void RegulatedPurePursuitController::configure(
     node, plugin_name_ + ".use_collision_detection",
     rclcpp::ParameterValue(true));
   declare_parameter_if_not_declared(
+    node, plugin_name_ + ".doorway_transit_active",
+    rclcpp::ParameterValue(false));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".doorway_transit_max_linear_vel",
+    rclcpp::ParameterValue(0.10));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".doorway_transit_max_angular_vel",
+    rclcpp::ParameterValue(0.10));
+  declare_parameter_if_not_declared(
     node, plugin_name_ + ".use_regulated_linear_velocity_scaling", rclcpp::ParameterValue(true));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".use_cost_regulated_linear_velocity_scaling",
@@ -151,6 +160,13 @@ void RegulatedPurePursuitController::configure(
   node->get_parameter(
     plugin_name_ + ".use_collision_detection",
     use_collision_detection_);
+  node->get_parameter(plugin_name_ + ".doorway_transit_active", doorway_transit_active_);
+  node->get_parameter(
+    plugin_name_ + ".doorway_transit_max_linear_vel",
+    doorway_transit_max_linear_vel_);
+  node->get_parameter(
+    plugin_name_ + ".doorway_transit_max_angular_vel",
+    doorway_transit_max_angular_vel_);
   node->get_parameter(
     plugin_name_ + ".use_regulated_linear_velocity_scaling",
     use_regulated_linear_velocity_scaling_);
@@ -377,10 +393,25 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
     angular_vel = linear_vel * curvature; 
   }
 
-  // Collision checking on this velocity heading
+  if (doorway_transit_active_ && linear_vel > 0.0) {
+    linear_vel = std::min(linear_vel, doorway_transit_max_linear_vel_);
+    angular_vel = std::clamp(
+      angular_vel, -doorway_transit_max_angular_vel_, doorway_transit_max_angular_vel_);
+  }
+
+  // A scan-validated doorway transit retains downstream front emergency stops, while
+  // preventing the inflated door jambs from aborting an otherwise controlled crossing.
   if (use_collision_detection_ && isCollisionImminent(pose, linear_vel, angular_vel, carrot_dist)) {
-    RCLCPP_WARN(logger_, "RegulatedPurePursuitController detected collision ahead! %.2f m away", carrot_dist);
-    throw nav2_core::PlannerException("RegulatedPurePursuitController detected collision ahead!");
+    const bool current_pose_in_collision = inCollision(
+      pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation));
+    if (doorway_transit_active_ && linear_vel > 0.0 && !current_pose_in_collision) {
+      RCLCPP_WARN_THROTTLE(
+        logger_, *clock_, 1000,
+        "Doorway transit retained despite projected side-frame collision %.2f m ahead", carrot_dist);
+    } else {
+      RCLCPP_WARN(logger_, "RegulatedPurePursuitController detected collision ahead! %.2f m away", carrot_dist);
+      throw nav2_core::PlannerException("RegulatedPurePursuitController detected collision ahead!");
+    }
   }
 
   auto debug_msg = std_msgs::msg::Float64MultiArray();
@@ -927,6 +958,10 @@ RegulatedPurePursuitController::dynamicParametersCallback(
         min_approach_linear_velocity_ = parameter.as_double();
       } else if (name == plugin_name_ + ".max_allowed_time_to_collision_up_to_carrot") {
         max_allowed_time_to_collision_up_to_carrot_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".doorway_transit_max_linear_vel") {
+        doorway_transit_max_linear_vel_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".doorway_transit_max_angular_vel") {
+        doorway_transit_max_angular_vel_ = parameter.as_double();
       } else if (name == plugin_name_ + ".cost_scaling_dist") {
         cost_scaling_dist_ = parameter.as_double();
       } else if (name == plugin_name_ + ".cost_scaling_gain") {
@@ -968,6 +1003,8 @@ RegulatedPurePursuitController::dynamicParametersCallback(
           continue;
         }
         allow_reversing_ = parameter.as_bool();
+      } else if (name == plugin_name_ + ".doorway_transit_active") {
+        doorway_transit_active_ = parameter.as_bool();
       }
     }
   }

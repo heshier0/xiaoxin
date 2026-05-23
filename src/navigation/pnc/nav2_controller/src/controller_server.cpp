@@ -154,6 +154,21 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
     "doorway_exit_commit_hold_sec",
     rclcpp::ParameterValue(doorway_exit_commit_hold_sec_));
   declare_parameter(
+    "doorway_transit_min_opening",
+    rclcpp::ParameterValue(doorway_transit_min_opening_));
+  declare_parameter(
+    "doorway_transit_min_front_clearance",
+    rclcpp::ParameterValue(doorway_transit_min_front_clearance_));
+  declare_parameter(
+    "doorway_transit_speed",
+    rclcpp::ParameterValue(doorway_transit_speed_));
+  declare_parameter(
+    "doorway_transit_max_angular_speed",
+    rclcpp::ParameterValue(doorway_transit_max_angular_speed_));
+  declare_parameter(
+    "doorway_transit_hold_sec",
+    rclcpp::ParameterValue(doorway_transit_hold_sec_));
+  declare_parameter(
     "generic_realtime_avoidance_only",
     rclcpp::ParameterValue(generic_realtime_avoidance_only_));
 //############
@@ -241,11 +256,17 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
   get_parameter("doorway_align_min_forward_speed", doorway_align_min_forward_speed_);
   get_parameter("doorway_align_min_forward_clearance", doorway_align_min_forward_clearance_);
   get_parameter("doorway_exit_commit_hold_sec", doorway_exit_commit_hold_sec_);
+  get_parameter("doorway_transit_min_opening", doorway_transit_min_opening_);
+  get_parameter("doorway_transit_min_front_clearance", doorway_transit_min_front_clearance_);
+  get_parameter("doorway_transit_speed", doorway_transit_speed_);
+  get_parameter("doorway_transit_max_angular_speed", doorway_transit_max_angular_speed_);
+  get_parameter("doorway_transit_hold_sec", doorway_transit_hold_sec_);
   get_parameter("generic_realtime_avoidance_only", generic_realtime_avoidance_only_);
 
   doorway_escape_until_ = now();
   doorway_escape_cooldown_until_ = now();
   doorway_centerline_until_ = now();
+  doorway_transit_until_ = now();
   scene_mode_until_ = now();
   scene_progress_deadline_ = now();
   scene_mode_ = SCENE_OPEN;
@@ -651,6 +672,9 @@ void ControllerServer::setPlannerPath(const nav_msgs::msg::Path & path)
   scene_progress_pose_valid_ = false;
   doorway_centerline_mode_active_ = false;
   doorway_centerline_heading_ = 0.0;
+  doorway_transit_active_ = false;
+  doorway_transit_heading_ = 0.0;
+  setDoorwayTransitCollisionAllowance(false);
   doorway_escape_phase_ = 0;
   doorway_escape_direction_ = 0;
 
@@ -721,6 +745,27 @@ void ControllerServer::setCurrentGoalCheckerTolerances(double xy_tolerance, doub
       "Goal checker update goal checker tolerance to (xy=%.3f, yaw=%.3f): %s",
       xy_tolerance, yaw_tolerance, result.reason.c_str());
   }
+}
+
+void ControllerServer::setDoorwayTransitCollisionAllowance(bool active)
+{
+  if (doorway_collision_allowance_active_ == active || current_controller_.empty()) {
+    return;
+  }
+
+  const auto result = set_parameters_atomically(
+    {rclcpp::Parameter(current_controller_ + ".doorway_transit_active", active)});
+  if (!result.successful) {
+    RCLCPP_WARN(
+      get_logger(), "Failed to update doorway transit collision allowance to %d: %s",
+      active ? 1 : 0, result.reason.c_str());
+    return;
+  }
+
+  doorway_collision_allowance_active_ = active;
+  RCLCPP_INFO(
+    get_logger(), "Doorway transit collision allowance %s",
+    active ? "enabled" : "disabled");
 }
 
 void ControllerServer::computeAndPublishVelocity()
@@ -1229,6 +1274,9 @@ void ControllerServer::computeAndPublishVelocity()
       scene_progress_pose_valid_ = false;
       doorway_centerline_mode_active_ = false;
       doorway_centerline_heading_ = 0.0;
+      doorway_transit_active_ = false;
+      doorway_transit_heading_ = 0.0;
+      setDoorwayTransitCollisionAllowance(false);
       doorway_escape_phase_ = 0;
       doorway_escape_direction_ = 0;
       if (!progress_ok) {
@@ -1301,10 +1349,11 @@ void ControllerServer::computeAndPublishVelocity()
       std::abs(close_obstacle_y_base) >
       std::max(0.10, ROBOT_BODY_HALF_WIDTH - doorway_side_frame_y_margin_);
     
-    const bool near_obstacle_can_be_door_context = 
+    const bool near_obstacle_can_be_door_context =
       close_obstacle_in_path &&
-      near_obstacle_is_side_frame && 
-      (doorway_candidate_raw || corridor_candidate || doorway_centerline_mode_active_);
+      near_obstacle_is_side_frame &&
+      (doorway_candidate_raw || corridor_candidate || doorway_centerline_mode_active_ ||
+      doorway_transit_active_);
 
     static int frontal_stop_streak = 0;
     static rclcpp::Time frontal_yield_until = current_time;
@@ -1459,7 +1508,8 @@ void ControllerServer::computeAndPublishVelocity()
     const bool doorway_context_active =
       doorway_candidate_raw ||
       doorway_traverse_locked ||
-      (doorway_centerline_mode_active_ && front_path_clearance > 0.38);
+      (doorway_centerline_mode_active_ && front_path_clearance > 0.38) ||
+      doorway_transit_active_;
 
     double doorway_guidance_heading = doorway_centerline_mode_active_ ?
       doorway_centerline_heading_ : doorway_center_heading;
@@ -1648,6 +1698,32 @@ void ControllerServer::computeAndPublishVelocity()
 
     const int recovery_direction = choose_recovery_direction();
 
+    // Once a real, passable doorway has been observed, keep one centerline controller in
+    // charge until the body has crossed it. This prevents align/traverse toggling while
+    // the two jamb returns fluctuate from scan to scan.
+    const bool doorway_transit_entry =
+      doorway_candidate_raw &&
+      doorway_opening >= doorway_transit_min_opening_ &&
+      doorway_center_x > 0.30 &&
+      doorway_center_x < 1.05 &&
+      front_path_clearance > doorway_transit_min_front_clearance_;
+    if (doorway_transit_entry) {
+      doorway_transit_active_ = true;
+      doorway_transit_heading_ = doorway_center_heading;
+      doorway_transit_until_ =
+        current_time + rclcpp::Duration::from_seconds(doorway_transit_hold_sec_);
+      setDoorwayTransitCollisionAllowance(true);
+    } else if (doorway_transit_active_ && current_time >= doorway_transit_until_) {
+      doorway_transit_active_ = false;
+      doorway_transit_heading_ = 0.0;
+      setDoorwayTransitCollisionAllowance(false);
+    }
+
+    const bool doorway_transit_locked =
+      doorway_transit_active_ &&
+      current_time < doorway_transit_until_ &&
+      front_path_clearance > 0.34;
+
     // Hard doorway safety gate:
     // If only one side is visible and that side is already too close, do not
     // continue normal doorway tracking. Force escape behavior first.
@@ -1697,6 +1773,33 @@ void ControllerServer::computeAndPublishVelocity()
         std::isfinite(min_right_clearance) ? min_right_clearance : -1.0,
         front_path_clearance,
         doorway_escape_direction_);
+      publishVelocity(cmd_vel_2d);
+      return;
+    }
+
+    if (doorway_transit_locked) {
+      arm_scene(SCENE_DOOR_TRAVERSE, doorway_transit_hold_sec_, doorway_transit_hold_sec_ + 2.0);
+      const double live_heading = both_sides_visible ?
+        doorway_center_heading : doorway_transit_heading_;
+      doorway_transit_heading_ = normalizeAngle(
+        0.85 * doorway_transit_heading_ + 0.15 * live_heading);
+      const double live_lateral = both_sides_visible ?
+        doorway_center_y : single_side_assist_error;
+      cmd_vel_2d.twist.linear.x = doorway_transit_speed_;
+      cmd_vel_2d.twist.angular.z = std::clamp(
+        0.80 * doorway_transit_heading_ + 0.90 * live_lateral,
+        -doorway_transit_max_angular_speed_,
+        doorway_transit_max_angular_speed_);
+      apply_doorway_side_guard(cmd_vel_2d, "transit_locked");
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *this->get_clock(), 1000,
+        "Scene doorway_transit_locked: center=(%.2f, %.2f) opening=%.2f front=%.2f vx=%.2f wz=%.2f",
+        std::isfinite(doorway_center_x) ? doorway_center_x : -1.0,
+        std::isfinite(doorway_center_y) ? doorway_center_y : 0.0,
+        std::isfinite(doorway_opening) ? doorway_opening : -1.0,
+        front_path_clearance,
+        cmd_vel_2d.twist.linear.x,
+        cmd_vel_2d.twist.angular.z);
       publishVelocity(cmd_vel_2d);
       return;
     }
@@ -2341,6 +2444,16 @@ ControllerServer::dynamicParametersCallback(std::vector<rclcpp::Parameter> param
         doorway_align_min_forward_clearance_ = parameter.as_double();
       } else if (name == "doorway_exit_commit_hold_sec") {
         doorway_exit_commit_hold_sec_ = parameter.as_double();
+      } else if (name == "doorway_transit_min_opening") {
+        doorway_transit_min_opening_ = parameter.as_double();
+      } else if (name == "doorway_transit_min_front_clearance") {
+        doorway_transit_min_front_clearance_ = parameter.as_double();
+      } else if (name == "doorway_transit_speed") {
+        doorway_transit_speed_ = parameter.as_double();
+      } else if (name == "doorway_transit_max_angular_speed") {
+        doorway_transit_max_angular_speed_ = parameter.as_double();
+      } else if (name == "doorway_transit_hold_sec") {
+        doorway_transit_hold_sec_ = parameter.as_double();
       } else if (name == "generic_realtime_avoidance_only") {
         generic_realtime_avoidance_only_ = parameter.as_bool();
       }

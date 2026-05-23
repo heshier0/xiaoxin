@@ -80,7 +80,9 @@ controller_server:
     min_theta_velocity_threshold: 0.001
     failure_tolerance: 2.0
     odom_topic: /odom
-    staged_goal_mode: true
+    # Doorway transit owns approach/exit continuity; do not insert a stop-and-reorient
+    # staging target that can land inside a doorway.
+    staged_goal_mode: false
     staged_goal_distance: 0.55
     staged_goal_min_path_length: 1.0
     # Stage 1: reach staging point by XY only (ignore heading) to avoid spin at approach
@@ -104,7 +106,15 @@ controller_server:
     doorway_align_min_forward_speed: 0.06
     doorway_align_min_forward_clearance: 0.50
     doorway_exit_commit_hold_sec: 1.8
-    generic_realtime_avoidance_only: true
+    doorway_transit_min_opening: 0.72
+    doorway_transit_min_front_clearance: 0.43
+    doorway_transit_speed: 0.09
+    doorway_transit_max_angular_speed: 0.07
+    doorway_transit_hold_sec: 2.8
+    # Enable scene-aware doorway/corridor control.  With this true the custom
+    # controller stops immediately on near path obstacles, so a single visible
+    # door frame can trap the robot at tag_9 instead of yielding away from it.
+    generic_realtime_avoidance_only: false
     progress_checker_plugin: "progress_checker"
     goal_checker_plugins: ["general_goal_checker", "position_goal_checker", "precise_goal_checker"]
     controller_plugins: ["FollowPath"]
@@ -161,6 +171,11 @@ controller_server:
       # wider physical doors after small pose/costmap variations.
       max_allowed_time_to_collision_up_to_carrot: 0.55
       use_collision_detection: true 
+      # Controller server toggles this only after the two door jambs have provided
+      # a passable centerline; emergency front stops downstream remain enabled.
+      doorway_transit_active: false
+      doorway_transit_max_linear_vel: 0.10
+      doorway_transit_max_angular_vel: 0.10
       use_regulated_linear_velocity_scaling: true
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 0.38

@@ -210,6 +210,12 @@ protected:
   void setCurrentGoalCheckerTolerances(double xy_tolerance, double yaw_tolerance);
 
   /**
+   * @brief Tell the path controller when the scan-validated doorway transit owns motion.
+   * @param active True while crossing an observed passable doorway centerline.
+   */
+  void setDoorwayTransitCollisionAllowance(bool active);
+
+  /**
    * @brief get the thresholded velocity
    * @param velocity The current velocity from odometry
    * @param threshold The minimum velocity to return non-zero
@@ -323,6 +329,11 @@ protected:
   double doorway_align_min_forward_speed_{0.05};
   double doorway_align_min_forward_clearance_{0.43};
   double doorway_exit_commit_hold_sec_{1.4};
+  double doorway_transit_min_opening_{0.72};
+  double doorway_transit_min_front_clearance_{0.43};
+  double doorway_transit_speed_{0.09};
+  double doorway_transit_max_angular_speed_{0.07};
+  double doorway_transit_hold_sec_{2.5};
   bool generic_realtime_avoidance_only_{true};
 
 
@@ -337,6 +348,10 @@ protected:
   bool doorway_centerline_mode_active_{false};
   double doorway_centerline_heading_{0.0};
   rclcpp::Time doorway_centerline_until_;
+  bool doorway_transit_active_{false};
+  double doorway_transit_heading_{0.0};
+  rclcpp::Time doorway_transit_until_;
+  bool doorway_collision_allowance_active_{false};
   int scene_mode_{0};
   rclcpp::Time scene_mode_until_;
   rclcpp::Time scene_progress_deadline_;

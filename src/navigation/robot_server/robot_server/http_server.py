@@ -180,7 +180,7 @@ STARTUP_GLOBAL_CONFIDENCE_REQUIRED = _env_flag("ROBOT_STARTUP_GLOBAL_CONFIDENCE_
 STARTUP_GLOBAL_MIN_CONSTRAINT_SCORE = float(os.environ.get("ROBOT_STARTUP_GLOBAL_MIN_CONSTRAINT_SCORE", "85.0"))
 STARTUP_GLOBAL_MIN_CONSTRAINT_COUNT = int(os.environ.get("ROBOT_STARTUP_GLOBAL_MIN_CONSTRAINT_COUNT", "2"))
 STARTUP_LOCALIZATION_CONFIG = os.environ.get(
-    "ROBOT_STARTUP_LOCALIZATION_CONFIG", "m10p_2d_localization_global.lua")
+    "ROBOT_STARTUP_LOCALIZATION_CONFIG", "m10p_2d_localization.lua")
 NAVIGATION_LOCALIZATION_CONFIG = os.environ.get(
     "ROBOT_NAVIGATION_LOCALIZATION_CONFIG", "m10p_2d_localization.lua")
 AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION = _env_flag("ROBOT_AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION", "true")
@@ -188,8 +188,10 @@ LOCALIZATION_SWITCH_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_LOCALIZATION
 LOCALIZATION_SWITCH_SETTLE_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_SETTLE_SEC", "2.0"))
 POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "0.50"))
 POSE_HEALTH_MAP_MARGIN_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAP_MARGIN_M", "0.20"))
-POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "1.20"))
-POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "2.0"))
+POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "1.80"))
+POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "3.0"))
+POSE_HEALTH_MAX_CONSECUTIVE_JUMPS = int(
+    os.environ.get("ROBOT_POSE_HEALTH_MAX_CONSECUTIVE_JUMPS", "3"))
 HOME_DOCK_POSITION_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_POSITION_TOLERANCE", "0.18"))
 HOME_DOCK_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_YAW_TOLERANCE", "0.10"))
 HOME_DOCK_LATERAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LATERAL_TOLERANCE", "0.04"))
@@ -403,6 +405,7 @@ class NavigationServer:
         self.pose_health_map_margin_m = POSE_HEALTH_MAP_MARGIN_M
         self.pose_health_max_jump_m = POSE_HEALTH_MAX_JUMP_M
         self.pose_health_max_speed_mps = POSE_HEALTH_MAX_SPEED_MPS
+        self.pose_health_max_consecutive_jumps = max(1, POSE_HEALTH_MAX_CONSECUTIVE_JUMPS)
         self.boot_global_stable_sec = max(0.0, BOOT_GLOBAL_STABLE_SEC)
         self.boot_global_sample_interval_sec = max(0.2, BOOT_GLOBAL_SAMPLE_INTERVAL_SEC)
         self.boot_global_max_position_drift_m = max(0.0, BOOT_GLOBAL_MAX_POSITION_DRIFT_M)
@@ -436,6 +439,7 @@ class NavigationServer:
         self.home_dock_back_in_align_min_speed = HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED
         self.home_dock_back_in_align_max_speed = HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED
         self._last_pose_health_sample = None
+        self._pose_health_jump_count = 0
         self._last_reported_pose = None
         self._last_reported_pose_lock = threading.Lock()
         self._pose_restore_done = threading.Event()
@@ -448,12 +452,27 @@ class NavigationServer:
         self._localization_generation = 0
         self._localization_generation_lock = threading.Lock()
         self._localization_mode_lock = threading.Lock()
-        self._localization_mode = "startup_global"
+        self._localization_mode = (
+            "navigation_local_initializing"
+            if STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG
+            else "startup_global"
+        )
         self._localization_config = STARTUP_LOCALIZATION_CONFIG
         self._localization_switching = threading.Event()
         self._navigation_localization_ready = threading.Event()
-        if (not AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION
-                or STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG):
+        startup_pose_restore_enabled = (
+            AUTO_LOCALIZE_ON_BOOT
+            or AUTO_RESTORE_HOME_POSE_WHEN_CHARGING
+            or AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING
+            or AUTO_RESTORE_LAST_POSE
+        )
+        if (
+            not AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION
+            or (
+                STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG
+                and not startup_pose_restore_enabled
+            )
+        ):
             self._navigation_localization_ready.set()
         # Do not block navigation at boot with historical manual relocalization lock.
         # The robot uses automatic localization after power-on and should be navigable
@@ -624,11 +643,14 @@ class NavigationServer:
         status = self._get_localization_status()
         if (
             status.get('config') == NAVIGATION_LOCALIZATION_CONFIG and
-            status.get('navigation_ready') and
             not status.get('switching')
         ):
+            self._navigation_localization_ready.set()
             self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
             self._mark_pose_trusted(reason)
+            logger.info(
+                "Navigation localization config is already active after %s; keeping current Cartographer instance",
+                reason)
             return True
 
         if (not AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION
@@ -860,6 +882,35 @@ class NavigationServer:
             self._startup_global_log_snapshot = self._cartographer_log_snapshot()
             pose = self._resolve_startup_pose()
             if pose:
+                is_dock_startup_pose = str(pose.get('source', '')).startswith('dock_pose_from_')
+                status = self._get_localization_status()
+                if (
+                    is_dock_startup_pose
+                    and status.get('config') != NAVIGATION_LOCALIZATION_CONFIG
+                ):
+                    if generation is not None and generation != self._current_localization_generation():
+                        logger.info("Skipping stale dock startup localization request")
+                        return
+                    if not self.navigation_manager:
+                        logger.warning("Dock startup localization cannot start navigation config: no manager")
+                        self._mark_pose_untrusted("dock startup localization skipped: no navigation manager")
+                        return
+
+                    self._navigation_localization_ready.clear()
+                    self._localization_switching.set()
+                    logger.info(
+                        "Dock startup pose resolved; starting %s before publishing fixed initial pose "
+                        "x=%.3f y=%.3f yaw=%.3f",
+                        NAVIGATION_LOCALIZATION_CONFIG, pose['x'], pose['y'], pose['theta'])
+                    try:
+                        if not self.navigation_manager.switch_localization_config(NAVIGATION_LOCALIZATION_CONFIG):
+                            self._mark_pose_untrusted("dock startup navigation localization start failed")
+                            return
+                        self._set_localization_mode("dock_startup_navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+                        time.sleep(max(0.0, LOCALIZATION_SWITCH_SETTLE_SEC))
+                    finally:
+                        self._localization_switching.clear()
+
                 deadline = time.time() + max(1.0, BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC)
                 while time.time() < deadline:
                     if generation is not None and generation != self._current_localization_generation():
@@ -1576,7 +1627,20 @@ class NavigationServer:
                 jump = self._distance_xy(x, y, last_x, last_y)
                 speed = jump / dt
                 if jump > self.pose_health_max_jump_m and speed > self.pose_health_max_speed_mps:
-                    return False, f"Pose jump too large ({jump:.2f}m at {speed:.2f}m/s)"
+                    self._pose_health_jump_count += 1
+                    self._last_pose_health_sample = (x, y, now)
+                    if self._pose_health_jump_count < self.pose_health_max_consecutive_jumps:
+                        logger.warning(
+                            "Pose jump filtered as transient Cartographer correction: "
+                            "%.2fm at %.2fm/s (%d/%d)",
+                            jump, speed,
+                            self._pose_health_jump_count,
+                            self.pose_health_max_consecutive_jumps)
+                        return True, ""
+                    return False, (
+                        f"Pose jump too large ({jump:.2f}m at {speed:.2f}m/s, "
+                        f"count={self._pose_health_jump_count}/{self.pose_health_max_consecutive_jumps})")
+            self._pose_health_jump_count = 0
             self._last_pose_health_sample = (x, y, now)
             return True, ""
         except Exception as e:
@@ -3916,7 +3980,12 @@ class NavigationServer:
         generation = self._bump_localization_generation()
         self._mark_pose_untrusted(f"map changed to {name}")
         self._navigation_localization_ready.clear()
-        self._set_localization_mode("startup_global", STARTUP_LOCALIZATION_CONFIG)
+        startup_mode = (
+            "navigation_local_initializing"
+            if STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG
+            else "startup_global"
+        )
+        self._set_localization_mode(startup_mode, STARTUP_LOCALIZATION_CONFIG)
         if self.navigation_manager.change_map(os.path.join(MAP_BASE_DIR, name)):
             threading.Thread(
                 target=self._restore_initial_pose_when_ready,
