@@ -62,7 +62,10 @@ class AutoDockingNode(Node):
         self.state = DockingState.IDLE
         self.robot_pose = None
         self.target_yaw = 0.0
+        # Charge current may switch off at full battery while the robot remains docked.
+        # Preserve dock occupancy until a successful leave motion confirms departure.
         self.is_connected = self._load_charge_latch()
+        self.charge_contact_active = None
         self.charge_state_value = None
         self.state_start_time = self.get_clock().now()
         self.leave_start_xy = None
@@ -129,12 +132,16 @@ class AutoDockingNode(Node):
                 self.get_logger().warn(f"Ignoring unknown charge_state value: {raw_value}")
                 return
 
-            new_s = (raw_value == 0)
-            if self.is_connected != new_s:
-                self.is_connected = new_s
+            self.charge_contact_active = (raw_value == 0)
+            if self.charge_contact_active and not self.is_connected:
+                self.is_connected = True
                 self._save_charge_latch()
                 self.get_logger().info(
-                    f"Charge state changed: value={raw_value}, connected={self.is_connected}")
+                    f"Charge contact detected: value={raw_value}, dock_latched={self.is_connected}")
+            elif not self.charge_contact_active and self.is_connected:
+                self.get_logger().info(
+                    "Charge contact inactive while dock latch is retained; "
+                    "battery may be full and robot remains on charger.")
         except (json.JSONDecodeError, TypeError, ValueError):
             self.get_logger().error("Failed to parse alarm_state JSON")
 
@@ -288,15 +295,20 @@ class AutoDockingNode(Node):
         if distance_moved >= self.leave_distance:
             self.get_logger().info(
                 f"Leave charger distance reached: {distance_moved:.2f} m >= {self.leave_distance:.2f} m")
+            if self.is_connected:
+                self.is_connected = False
+                self._save_charge_latch()
+                self.get_logger().info("Leave distance confirmed; dock latch cleared.")
             self._stop_robot()
             self.leave_stop_time = self.get_clock().now()
             return
 
         if elapsed >= self.leave_timeout:
-            self.get_logger().warn(
-                f"Leave charger timeout reached at {distance_moved:.2f} m, forcing stop.")
+            self.get_logger().error(
+                f"Leave charger failed: timeout reached at {distance_moved:.2f} m "
+                f"< {self.leave_distance:.2f} m; keeping dock latch and blocking navigation.")
             self._stop_robot()
-            self.leave_stop_time = self.get_clock().now()
+            self._transition_to(DockingState.CHARGING)
             return
 
         cmd = Twist()
@@ -321,9 +333,8 @@ class AutoDockingNode(Node):
                 if self.is_connected:
                     self._transition_to(DockingState.CHARGING)
             elif self.state == DockingState.CHARGING:
-                if not self.is_connected:
-                    self.get_logger().warn("Charging contact lost; returning to IDLE.")
-                    self._transition_to(DockingState.IDLE)
+                # Only confirmed departure clears the persisted dock latch.
+                pass
             # Status Update
             msg = String()
             msg.data = self.state.value
