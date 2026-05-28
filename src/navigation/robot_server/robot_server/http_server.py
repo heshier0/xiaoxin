@@ -188,10 +188,10 @@ LOCALIZATION_SWITCH_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_LOCALIZATION
 LOCALIZATION_SWITCH_SETTLE_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_SETTLE_SEC", "2.0"))
 POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "0.50"))
 POSE_HEALTH_MAP_MARGIN_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAP_MARGIN_M", "0.20"))
-POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "1.80"))
-POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "3.0"))
+POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "0.75"))
+POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "1.2"))
 POSE_HEALTH_MAX_CONSECUTIVE_JUMPS = int(
-    os.environ.get("ROBOT_POSE_HEALTH_MAX_CONSECUTIVE_JUMPS", "3"))
+    os.environ.get("ROBOT_POSE_HEALTH_MAX_CONSECUTIVE_JUMPS", "2"))
 HOME_DOCK_POSITION_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_POSITION_TOLERANCE", "0.18"))
 HOME_DOCK_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_YAW_TOLERANCE", "0.10"))
 HOME_DOCK_LATERAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LATERAL_TOLERANCE", "0.04"))
@@ -2088,29 +2088,9 @@ class NavigationServer:
                     home_x, home_y, home_theta if home_theta is not None else 0.0, len(prepared)
                 )
 
-        adjusted = []
-        for idx, waypoint in enumerate(prepared):
-            theta = waypoint['theta']
-            if idx < len(prepared) - 1:
-                next_waypoint = prepared[idx + 1]
-                theta = self._segment_heading(
-                    waypoint['x'], waypoint['y'],
-                    next_waypoint['x'], next_waypoint['y'],
-                    theta
-                )
-                logger.info(
-                    "Queue waypoint %s uses next-segment heading %.2f rad instead of stored yaw %.2f rad",
-                    waypoint.get('tag') or "__unnamed__",
-                    theta,
-                    waypoint['theta'])
-            adjusted.append({
-                'x': waypoint['x'],
-                'y': waypoint['y'],
-                'theta': self._normalize_angle(theta),
-                'tag': waypoint.get('tag'),
-            })
-
-        return adjusted
+        # Each tag's stored yaw is part of its task pose and completion check.
+        # Route heading may guide travel, but must not replace that required yaw.
+        return prepared
 
     def _maybe_refine_queue_final_pose(self, final_goal):
         if not final_goal:
