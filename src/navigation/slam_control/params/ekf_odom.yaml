@@ -14,18 +14,19 @@ ekf_filter_node:
     base_link_frame: base_link
     world_frame: odom
 
-    # Use wheel twist only; integrated wheel pose/yaw drift during long runs.
+    # Use wheel linear twist only; encoder yaw has intermittent jumps on this chassis.
+    # Yaw rate comes from the calibrated IMU gyro-z below.
     odom0: /wheel_odom
     odom0_config: [false, false, false,
                    false, false, false,
                    true, false, false,
-                   false, false, true,
+                   false, false, false,
                    false, false, false]
     odom0_queue_size: 15
     odom0_differential: false
     odom0_relative: false
 
-    # Gyro z provides short-term rotational observation without absolute yaw.
+    # Fuse calibrated IMU gyro-z only. Do not fuse absolute IMU yaw.
     imu0: /imu/data_raw
     imu0_config: [false, false, false,
                   false, false, false,

@@ -501,9 +501,13 @@ void RobotFoot::deal_upload_value(const std::vector<int16_t>& raw_val) {
     
     // 编码器位置 (0x104-0x107)
     int32_t encoder1_low = (static_cast<int32_t>(raw_val[motor1_start + 4]) << 16) | (static_cast<uint16_t>(raw_val[motor1_start + 5]) & 0xFFFF);
-    // int32_t encoder1_high = (static_cast<int32_t>(raw_val[motor1_start + 6]) << 16) | (static_cast<uint16_t>(raw_val[motor1_start + 7]) & 0xFFFF);
-    int32_t encoder1_corrected = -encoder1_low; // 左电机反转
-    float motor1_rev = encoder1_corrected / cfg_.ENCODER_RESOLUTION;
+    int32_t encoder1_high = (static_cast<int32_t>(raw_val[motor1_start + 6]) << 16) | (static_cast<uint16_t>(raw_val[motor1_start + 7]) & 0xFFFF);
+    // 组合成 64 位（无符号）
+    uint64_t encoder1_combined = (static_cast<uint64_t>(encoder1_high) << 32) | encoder1_low;
+    // 转为有符号 64 位（如果协议定义编码器值为有符号数）
+    int64_t encoder1_corrected = static_cast<int64_t>(encoder1_combined);
+    int64_t encoder1_value = encoder1_low; // 
+    float motor1_rev = encoder1_value / cfg_.ENCODER_RESOLUTION;
     float wheel1_rev = motor1_rev / cfg_.gear_ratio;
     float distance1_m = wheel1_rev * cfg_.WHEEL_CIRCUMFERENCE;
     foot_state->positions[1] = static_cast<int32_t>(distance1_m * 1000);
@@ -528,8 +532,13 @@ void RobotFoot::deal_upload_value(const std::vector<int16_t>& raw_val) {
     
     // 编码器位置 (0x10C-0x10F)
     int32_t encoder2_low = (static_cast<int32_t>(raw_val[motor2_start + 4]) << 16) | (static_cast<uint16_t>(raw_val[motor2_start + 5]) & 0xFFFF);
-    // int32_t encoder2_high = (static_cast<int32_t>(raw_val[motor2_start + 6]) << 16) | (static_cast<uint16_t>(raw_val[motor2_start + 7]) & 0xFFFF);
-    int32_t encoder2_corrected = encoder2_low; // 右电机不反转
+    int32_t encoder2_high = (static_cast<int32_t>(raw_val[motor2_start + 6]) << 16) | (static_cast<uint16_t>(raw_val[motor2_start + 7]) & 0xFFFF);
+    // 组合成 64 位（无符号）
+    uint64_t encoder2_combined = (static_cast<uint64_t>(encoder2_high) << 32) | encoder2_low;
+    // 转为有符号 64 位（如果协议定义编码器值为有符号数）
+    int64_t encoder2_value = static_cast<int64_t>(encoder2_combined);
+    
+    int64_t encoder2_corrected = -encoder2_value; // 右电机反转
     float motor2_rev = encoder2_corrected / cfg_.ENCODER_RESOLUTION;
     float wheel2_rev = motor2_rev / cfg_.gear_ratio;
     float distance2_m = wheel2_rev * cfg_.WHEEL_CIRCUMFERENCE;

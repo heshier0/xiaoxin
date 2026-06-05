@@ -24,6 +24,7 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('blocked_linear_epsilon', 0.01)
         self.declare_parameter('blocked_angular_ratio', 0.25)
         self.declare_parameter('scan_timeout', 0.35)
+        self.declare_parameter('min_valid_range', 0.05)
         self.declare_parameter('prediction_time', 0.8)
         self.declare_parameter('min_prediction_angle', 0.18)
         self.declare_parameter('angle_step', 0.0872665)
@@ -31,6 +32,8 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('front', 0.37007)
         self.declare_parameter('rear', -0.24223)
         self.declare_parameter('half_width', 0.297805)
+        self.declare_parameter('laser_offset_x', 0.3862)
+        self.declare_parameter('laser_offset_y', 0.0)
         self.declare_parameter('max_released_angular_speed', 0.30)
         self.declare_parameter('log_period_sec', 2.0)
 
@@ -39,6 +42,7 @@ class RotationSafetyFilter(Node):
         self.blocked_linear_epsilon = float(self.get_parameter('blocked_linear_epsilon').value)
         self.blocked_angular_ratio = float(self.get_parameter('blocked_angular_ratio').value)
         self.scan_timeout = float(self.get_parameter('scan_timeout').value)
+        self.min_valid_range = max(0.0, float(self.get_parameter('min_valid_range').value))
         self.prediction_time = float(self.get_parameter('prediction_time').value)
         self.min_prediction_angle = float(self.get_parameter('min_prediction_angle').value)
         self.angle_step = max(0.02, float(self.get_parameter('angle_step').value))
@@ -46,6 +50,8 @@ class RotationSafetyFilter(Node):
         self.front = float(self.get_parameter('front').value) + self.footprint_padding
         self.rear = float(self.get_parameter('rear').value) - self.footprint_padding
         self.half_width = float(self.get_parameter('half_width').value) + self.footprint_padding
+        self.laser_offset_x = float(self.get_parameter('laser_offset_x').value)
+        self.laser_offset_y = float(self.get_parameter('laser_offset_y').value)
         self.max_released_angular_speed = abs(float(self.get_parameter('max_released_angular_speed').value))
         self.log_period_sec = float(self.get_parameter('log_period_sec').value)
 
@@ -125,9 +131,9 @@ class RotationSafetyFilter(Node):
         angles = [direction * total_angle * i / steps for i in range(steps + 1)]
         angle = float(scan.angle_min)
         for r in scan.ranges:
-            if math.isfinite(r) and scan.range_min <= r <= scan.range_max:
-                px = r * math.cos(angle)
-                py = r * math.sin(angle)
+            if math.isfinite(r) and r > self.min_valid_range and scan.range_min <= r <= scan.range_max:
+                px = self.laser_offset_x + r * math.cos(angle)
+                py = self.laser_offset_y + r * math.sin(angle)
                 for theta in angles:
                     if self._point_in_rotated_footprint(px, py, theta):
                         return False

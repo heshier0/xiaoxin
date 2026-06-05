@@ -235,6 +235,8 @@ def generate_launch_description():
             'collision_cmd_topic': 'cmd_vel_collision',
             'output_cmd_topic': 'cmd_vel',
             'scan_topic': '/scan',
+            'laser_offset_x': 0.3862,
+            'laser_offset_y': 0.0,
         }],
         output='screen',
     )

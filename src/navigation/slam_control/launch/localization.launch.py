@@ -26,7 +26,7 @@ from slam_control.site_paths import default_cartographer_map_prefix
 def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time', default='false')
     cpu_affinity = LaunchConfiguration('cpu_affinity', default='1-4')
-    wheel_base_m = LaunchConfiguration('wheel_base_m', default='0.349')
+    wheel_base_m = LaunchConfiguration('wheel_base_m', default='0.298')
     foot_state_topic = LaunchConfiguration('foot_state_topic', default='/foot_state')
     launch_wheel_odometry_ekf = LaunchConfiguration(
         'launch_wheel_odometry_ekf', default='true')
@@ -121,7 +121,7 @@ def generate_launch_description():
         DeclareLaunchArgument('cpu_affinity', default_value='1-4'),
         DeclareLaunchArgument(
             'wheel_base_m',
-            default_value='0.349',
+            default_value='0.298',
             description='Must match robot_control_node wheel_base_m (m).'),
         DeclareLaunchArgument(
             'foot_state_topic',

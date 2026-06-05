@@ -21,6 +21,7 @@ from rclpy.node import Node
 from std_srvs.srv import Empty
 from std_msgs.msg import String
 from geometry_msgs.msg import PoseStamped, Twist
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 
 # External module imports
@@ -86,9 +87,9 @@ QUEUE_SEGMENT_MAX_ATTEMPTS = int(os.environ.get("ROBOT_QUEUE_SEGMENT_MAX_ATTEMPT
 QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW = float(os.environ.get("ROBOT_QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW", "3.0"))
 QUEUE_SEGMENT_RETRY_DELAY = float(os.environ.get("ROBOT_QUEUE_SEGMENT_RETRY_DELAY", "1.5"))
 # Queue segment finalize: aligned with Nav2 (~0.15m) and cmd_vel yaw settle in logs.
-QUEUE_SEGMENT_ARRIVAL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ARRIVAL_TOLERANCE", "0.18"))
+QUEUE_SEGMENT_ARRIVAL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ARRIVAL_TOLERANCE", "0.25"))
 QUEUE_SEGMENT_FINALIZE_ENABLED = _env_flag("ROBOT_QUEUE_SEGMENT_FINALIZE_ENABLED", "true")
-QUEUE_SEGMENT_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_YAW_TOLERANCE", "0.45"))
+QUEUE_SEGMENT_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_YAW_TOLERANCE", "0.12"))
 QUEUE_SEGMENT_FINAL_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_TIMEOUT", "40.0"))
 QUEUE_SEGMENT_FINAL_STABLE_HOLD = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_STABLE_HOLD", "0.4"))
 QUEUE_SEGMENT_XY_FAIL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_XY_FAIL_TOLERANCE", "0.80"))
@@ -108,9 +109,9 @@ QUEUE_STUCK_SPIN_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_TIMEOUT"
 QUEUE_STUCK_POST_BACKUP_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_POST_BACKUP_SPIN_DIST", "0.28"))
 QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND = float(os.environ.get("ROBOT_QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND", "0.04"))
 QUEUE_STUCK_SCAN_MAX_AGE = float(os.environ.get("ROBOT_QUEUE_STUCK_SCAN_MAX_AGE", "0.6"))
-QUEUE_STUCK_LASER_OFFSET_X = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_X", "0.29374"))
-QUEUE_STUCK_LASER_OFFSET_Y = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_Y", "-0.003"))
-QUEUE_STUCK_LASER_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_YAW", "3.14159"))
+QUEUE_STUCK_LASER_OFFSET_X = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_X", "0.3862"))
+QUEUE_STUCK_LASER_OFFSET_Y = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_Y", "0.0"))
+QUEUE_STUCK_LASER_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_YAW", "0.0"))
 QUEUE_CONTINUE_ON_SEGMENT_FAILURE = _env_flag("ROBOT_QUEUE_CONTINUE_ON_SEGMENT_FAILURE", "true")
 QUEUE_MAX_CONSECUTIVE_FAILURES = int(os.environ.get("ROBOT_QUEUE_MAX_CONSECUTIVE_FAILURES", "2"))
 QUEUE_DOORWAY_DIAG_ENABLED = _env_flag("ROBOT_QUEUE_DOORWAY_DIAG_ENABLED", "true")
@@ -136,19 +137,20 @@ SINGLE_NARROW_ENTRY_OFFSET = float(os.environ.get("ROBOT_SINGLE_NARROW_ENTRY_OFF
 SINGLE_NARROW_EXIT_OFFSET = float(os.environ.get("ROBOT_SINGLE_NARROW_EXIT_OFFSET", "0.60"))
 SINGLE_NARROW_SAMPLE_STEP = float(os.environ.get("ROBOT_SINGLE_NARROW_SAMPLE_STEP", "0.08"))
 SINGLE_NARROW_MIN_SUBGOAL_SPACING = float(os.environ.get("ROBOT_SINGLE_NARROW_MIN_SUBGOAL_SPACING", "0.35"))
-SINGLE_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_TOLERANCE", "0.35"))
-SINGLE_FINAL_REFINE_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_DISTANCE", "0.25"))
+SINGLE_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_TOLERANCE", "0.08"))
+SINGLE_FINAL_REFINE_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_DISTANCE", "0.05"))
 SINGLE_FINAL_REFINE_TIMEOUT = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_TIMEOUT", "70.0"))
 SINGLE_FINAL_STABLE_HOLD_SEC = float(os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
-SINGLE_FINAL_YAW_DEADBAND = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_DEADBAND", "0.06"))
+SINGLE_FINAL_YAW_DEADBAND = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_DEADBAND", "0.03"))
 SINGLE_FINAL_MIN_SPIN_DELTA = float(os.environ.get("ROBOT_SINGLE_FINAL_MIN_SPIN_DELTA", "0.10"))
-SINGLE_APPROACH_BEARING_ENABLED = _env_flag("ROBOT_SINGLE_APPROACH_BEARING_ENABLED", "true")
+SINGLE_APPROACH_BEARING_ENABLED = _env_flag("ROBOT_SINGLE_APPROACH_BEARING_ENABLED", "false")
 # Final tag orientation is converged by low-rate cmd_vel by default. Nav2 Spin is optional only.
 SINGLE_FINAL_USE_NAV2_SPIN = _env_flag("ROBOT_SINGLE_FINAL_USE_NAV2_SPIN", "false")
 SINGLE_FINAL_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_SINGLE_FINAL_ALIGN_MIN_SPEED", "0.02"))
 SINGLE_FINAL_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_SINGLE_FINAL_ALIGN_MAX_SPEED", "0.08"))
 SINGLE_FINAL_DIRECT_YAW_GAIN = float(os.environ.get("ROBOT_SINGLE_FINAL_DIRECT_YAW_GAIN", "0.14"))
 SINGLE_FINAL_NAV_WAIT_TIMEOUT = float(os.environ.get("ROBOT_SINGLE_FINAL_NAV_WAIT_TIMEOUT", "120.0"))
+DIRECT_CMD_TOPIC = os.environ.get("ROBOT_DIRECT_CMD_TOPIC", "/cmd_vel_pre_collision")
 POST_GOAL_REFINE_ENABLED = _env_flag("ROBOT_POST_GOAL_REFINE_ENABLED", "true")
 STARTUP_DOCKING_STATUS_TIMEOUT = float(os.environ.get("ROBOT_STARTUP_DOCKING_STATUS_TIMEOUT", "12.0"))
 STARTUP_DOCK_RECOVERY_CHECK_INTERVAL_SEC = float(
@@ -157,7 +159,7 @@ POSE_PERSISTENCE_ENABLED = _env_flag("ROBOT_POSE_PERSISTENCE_ENABLED", "false")
 AUTO_RESTORE_LAST_POSE = _env_flag("ROBOT_AUTO_RESTORE_LAST_POSE", "false")
 AUTO_RESTORE_HOME_POSE_WHEN_CHARGING = _env_flag("ROBOT_AUTO_RESTORE_HOME_POSE_WHEN_CHARGING", "false")
 AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING = _env_flag("ROBOT_AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING", "true")
-STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "true")
+STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "false")
 STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "0.0"))
 STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "0.0"))
 # Non-dock startup cannot be made reliable from 2D lidar alone in repeated corridors.
@@ -186,15 +188,22 @@ NAVIGATION_LOCALIZATION_CONFIG = os.environ.get(
 AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION = _env_flag("ROBOT_AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION", "true")
 LOCALIZATION_SWITCH_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_READY_TIMEOUT_SEC", "45.0"))
 LOCALIZATION_SWITCH_SETTLE_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_SETTLE_SEC", "2.0"))
-POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "0.50"))
+POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "1.20"))
 POSE_HEALTH_MAP_MARGIN_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAP_MARGIN_M", "0.20"))
 POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "0.75"))
 POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "1.2"))
 POSE_HEALTH_MAX_CONSECUTIVE_JUMPS = int(
     os.environ.get("ROBOT_POSE_HEALTH_MAX_CONSECUTIVE_JUMPS", "2"))
+QUEUE_ODOM_MAP_FUSION_ENABLED = _env_flag("ROBOT_QUEUE_ODOM_MAP_FUSION_ENABLED", "false")
+QUEUE_ODOM_MAP_DIVERGENCE_THRESHOLD_M = float(
+    os.environ.get("ROBOT_QUEUE_ODOM_MAP_DIVERGENCE_THRESHOLD_M", "0.8"))
+QUEUE_ODOM_MAP_FUSION_MIN_TRAVEL_M = float(
+    os.environ.get("ROBOT_QUEUE_ODOM_MAP_FUSION_MIN_TRAVEL_M", "2.0"))
+QUEUE_ODOM_MAP_FUSION_COOLDOWN_SEC = float(
+    os.environ.get("ROBOT_QUEUE_ODOM_MAP_FUSION_COOLDOWN_SEC", "4.0"))
 HOME_DOCK_POSITION_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_POSITION_TOLERANCE", "0.18"))
 HOME_DOCK_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_YAW_TOLERANCE", "0.10"))
-HOME_DOCK_LATERAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LATERAL_TOLERANCE", "0.04"))
+HOME_DOCK_LATERAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LATERAL_TOLERANCE", "0.06"))
 HOME_DOCK_LONGITUDINAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LONGITUDINAL_TOLERANCE", "0.18"))
 HOME_DOCK_REFINE_ATTEMPTS = int(os.environ.get("ROBOT_HOME_DOCK_REFINE_ATTEMPTS", "3"))
 HOME_DOCK_REFINE_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_REFINE_TIMEOUT", "30.0"))
@@ -210,6 +219,10 @@ HOME_DOCK_BACK_IN_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_
 HOME_DOCK_BACK_IN_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_TIMEOUT", "30.0"))
 HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED", "0.025"))
 HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED", "0.12"))
+LEAVE_CHARGER_WAIT_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_WAIT_SEC", "14.0"))
+LEAVE_CHARGER_MAX_ATTEMPTS = int(os.environ.get("ROBOT_LEAVE_CHARGER_MAX_ATTEMPTS", "3"))
+LEAVE_CHARGER_STABLE_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_STABLE_SEC", "1.0"))
+LEAVE_CHARGER_DISPLAY_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_DISPLAY_SEC", "2.0"))
 
 class DockingClient:
     """负责与 auto_docking_node 通信的 ROS2 客户端"""
@@ -278,6 +291,9 @@ class NavigationServer:
         self._last_cmd_vel_time = 0.0
         self._last_cmd_vel = (0.0, 0.0)
         self._active_action_until = {}
+        self._charge_signal_lock = threading.Lock()
+        self._charge_signal_active = None
+        self._charge_signal_time = 0.0
         self._scan_lock = threading.Lock()
         self._last_scan = None
         self._last_scan_time = 0.0
@@ -293,7 +309,8 @@ class NavigationServer:
 
         self.executor = MultiThreadedExecutor()
         self.executor.add_node(self.navigator)
-        self.cmd_vel_pub = self.navigator.create_publisher(Twist, '/cmd_vel', 10)
+        self.cmd_vel_pub = self.navigator.create_publisher(Twist, DIRECT_CMD_TOPIC, 10)
+        logger.info("Direct finalize cmd_vel publisher uses %s", DIRECT_CMD_TOPIC)
         self._setup_motion_state_subscriptions()
         self._setup_scan_subscription()
         
@@ -406,6 +423,16 @@ class NavigationServer:
         self.pose_health_max_jump_m = POSE_HEALTH_MAX_JUMP_M
         self.pose_health_max_speed_mps = POSE_HEALTH_MAX_SPEED_MPS
         self.pose_health_max_consecutive_jumps = max(1, POSE_HEALTH_MAX_CONSECUTIVE_JUMPS)
+        self.queue_odom_map_fusion_enabled = QUEUE_ODOM_MAP_FUSION_ENABLED
+        self.queue_odom_map_divergence_threshold_m = max(
+            0.2, QUEUE_ODOM_MAP_DIVERGENCE_THRESHOLD_M)
+        self.queue_odom_map_fusion_min_travel_m = max(
+            0.5, QUEUE_ODOM_MAP_FUSION_MIN_TRAVEL_M)
+        self.queue_odom_map_fusion_cooldown_sec = max(
+            0.5, QUEUE_ODOM_MAP_FUSION_COOLDOWN_SEC)
+        self._wheel_odom_lock = threading.Lock()
+        self._latest_wheel_odom = None
+        self._last_odom_map_fusion_time = 0.0
         self.boot_global_stable_sec = max(0.0, BOOT_GLOBAL_STABLE_SEC)
         self.boot_global_sample_interval_sec = max(0.2, BOOT_GLOBAL_SAMPLE_INTERVAL_SEC)
         self.boot_global_max_position_drift_m = max(0.0, BOOT_GLOBAL_MAX_POSITION_DRIFT_M)
@@ -440,12 +467,18 @@ class NavigationServer:
         self.home_dock_back_in_align_max_speed = HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED
         self._last_pose_health_sample = None
         self._pose_health_jump_count = 0
+        self._nav_task_active = threading.Event()
+        self._navigation_status_lock = threading.Lock()
+        self._navigation_phase = "idle"
+        self._last_navigation_result = None
+        self._last_navigation_finished_at = None
         self._last_reported_pose = None
         self._last_reported_pose_lock = threading.Lock()
         self._pose_restore_done = threading.Event()
         self._pose_save_enabled = threading.Event()
         self._dock_startup_recovery_running = threading.Event()
         self._dock_startup_recovery_started = False
+        self._leaving_charger_display_until = 0.0
         # Navigation health uses this; /current_pose always reports TF pose when available.
         self._pose_trusted = threading.Event()
         self._pose_persistence_started = False
@@ -553,6 +586,8 @@ class NavigationServer:
 
     def _maybe_trigger_dock_startup_recovery(self, reason):
         if not AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING:
+            return False
+        if self._nav_task_active.is_set():
             return False
         if not self.docking_client:
             return False
@@ -946,6 +981,17 @@ class NavigationServer:
                 "non-dock automatic global localization is disabled. "
                 "Please set initial pose from map_edit before navigation.")
             self._mark_pose_untrusted("startup localization requires manual initial pose")
+            ok, reason = self._check_pose_health()
+            if ok:
+                logger.info(
+                    "Startup auto-restore skipped but map->base_link TF is healthy; "
+                    "marking navigation localization ready.")
+                self._navigation_localization_ready.set()
+                self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
+            else:
+                logger.warning(
+                    "Navigation remains blocked until initial pose is set: %s", reason)
+            return
         except Exception as e:
             logger.error(f"Failed to restore initial pose: {e}")
         finally:
@@ -1289,6 +1335,11 @@ class NavigationServer:
 
     def _setup_motion_state_subscriptions(self):
         self.navigator.create_subscription(Twist, '/cmd_vel', self._cmd_vel_callback, 10)
+        self.navigator.create_subscription(String, '/alarm_state', self._alarm_state_callback, 10)
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        wheel_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.navigator.create_subscription(
+            Odometry, '/wheel_odom', self._wheel_odom_callback, wheel_qos)
         for topic in (
             '/navigate_to_pose/_action/status',
             '/follow_path/_action/status',
@@ -1329,6 +1380,25 @@ class NavigationServer:
         with self._motion_lock:
             self._last_cmd_vel_time = time.time()
             self._last_cmd_vel = (linear, angular)
+
+    def _alarm_state_callback(self, msg):
+        try:
+            data = json.loads(msg.data)
+            raw_value = int(data.get("charge_state", {}).get("value"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        if raw_value == -1:
+            return
+        if raw_value not in (0, 1):
+            logger.warning("Ignoring unknown charge_state value from /alarm_state: %s", raw_value)
+            return
+        with self._charge_signal_lock:
+            self._charge_signal_active = (raw_value == 0)
+            self._charge_signal_time = time.time()
+
+    def _is_charge_signal_active(self):
+        with self._charge_signal_lock:
+            return self._charge_signal_active is True
 
     def _action_status_callback(self, action_name, msg):
         active_statuses = {
@@ -1431,8 +1501,9 @@ class NavigationServer:
             cmd = ["ros2", "bag", "record", "-o", bag_path] + topics
         else:
             # 录制核心话题，避免录制所有话题导致磁盘溢出
-            cmd = ["ros2", "bag", "record", "-o", bag_path, 
-                   "/scan", "/tf", "/tf_static", "/cmd_vel", "/map", "/odom", "/plan", "/task_goal"]
+            cmd = ["ros2", "bag", "record", "-o", bag_path,
+                   "/scan", "/tf", "/tf_static", "/cmd_vel", "/map", "/odom",
+                   "/wheel_odom", "/foot_state", "/imu/data_raw", "/plan", "/task_goal"]
         
         try:
             logger.info(f"Starting bag recording: {bag_name} with topics: {topics if topics else 'default'}")
@@ -1473,6 +1544,30 @@ class NavigationServer:
 
     # --- 状态与任务管理 ---
 
+    def _set_navigation_phase(self, phase):
+        with self._navigation_status_lock:
+            self._navigation_phase = phase
+
+    def _record_navigation_finished(self, result, mode=None):
+        result_name = result.name if isinstance(result, TaskResult) else str(result)
+        with self._navigation_status_lock:
+            self._last_navigation_result = result_name
+            self._last_navigation_finished_at = time.time()
+            self._navigation_phase = "idle"
+        mode_label = mode if mode else "unknown"
+        logger.info(
+            "Navigation finished (%s): %s — use /nav_state for authoritative task status",
+            mode_label,
+            result_name)
+
+    def _get_navigation_status_snapshot(self):
+        with self._navigation_status_lock:
+            return {
+                "phase": self._navigation_phase,
+                "last_result": self._last_navigation_result,
+                "last_finished_at": self._last_navigation_finished_at,
+            }
+
     def _get_motion_snapshot(self):
         now = time.time()
         with self._motion_lock:
@@ -1508,66 +1603,103 @@ class NavigationServer:
             logger.info(f"Robot State {self._current_state.value} -> {state.value}")
             self._current_state = state
 
+    def _resolve_operational_state(self, motion=None) -> RobotState:
+        """Derive user-visible state from http_server task lifecycle, not each Nav2 action."""
+        if motion is None:
+            motion = self._get_motion_snapshot()
+
+        with self._state_lock:
+            internal = self._current_state
+
+        now = time.time()
+        docking_status = self.docking_client.get_status() if self.docking_client else None
+        charge_signal_active = self._is_charge_signal_active()
+        nav_task_active = self._nav_task_active.is_set()
+        nav_phase = self._get_navigation_status_snapshot()["phase"]
+
+        if internal == RobotState.CANCELLING:
+            return RobotState.CANCELLING
+
+        if internal == RobotState.DOCKING or docking_status in {"APPROACHING", "ROTATING", "DOCKING"}:
+            return RobotState.DOCKING
+
+        if internal == RobotState.LEAVING_CHARGER or docking_status == "LEAVE_CHARGER":
+            if now < self._leaving_charger_display_until:
+                return RobotState.LEAVING_CHARGER
+            if nav_task_active or motion["nav_action_active"] or motion["cmd_vel_active"]:
+                return RobotState.NAVIGATING
+            return RobotState.IDLE
+
+        # Task thread owns lifecycle: one Nav2 Goal succeeded != whole navigation done.
+        if nav_task_active:
+            return RobotState.NAVIGATING
+
+        if charge_signal_active or docking_status == "CHARGING":
+            return RobotState.CHARGING
+
+        if internal in (RobotState.WAITING_NAV2, RobotState.ERROR):
+            return internal
+
+        # Task finished: ignore stale Nav2 action status or residual cmd_vel.
+        return RobotState.IDLE
+
+    def _sync_idle_or_charging_state(self):
+        docking_status = self.docking_client.get_status() if self.docking_client else None
+        if self._is_charge_signal_active() or docking_status == "CHARGING":
+            self._set_state(RobotState.CHARGING)
+        else:
+            self._set_state(RobotState.IDLE)
+
     def _get_internal_state_value(self):
         with self._state_lock:
             return self._current_state.value
 
     def _get_state(self) -> RobotState:
-        motion = self._get_motion_snapshot()
-        with self._state_lock:
-            # Docking/undocking are task-specific motion states and should not be
-            # hidden behind the generic cmd_vel/action "NAVIGATING" display.
-            if self._current_state == RobotState.CANCELLING:
-                return RobotState.CANCELLING
-            if self._current_state == RobotState.LEAVING_CHARGER:
-                return RobotState.LEAVING_CHARGER
-            if self._current_state == RobotState.DOCKING:
-                return RobotState.DOCKING
-
-            if self.docking_client:
-                ds = self.docking_client.get_status()
-                if ds == "LEAVE_CHARGER":
-                    return RobotState.LEAVING_CHARGER
-                if ds in {"APPROACHING", "ROTATING", "DOCKING"}:
-                    return RobotState.DOCKING
-
-                if motion["nav_action_active"] or motion["cmd_vel_active"]:
-                    return RobotState.NAVIGATING
-
-                if ds == "CHARGING" and self._current_state != RobotState.CHARGING:
-                    logger.info(
-                        "Docking status is CHARGING; overriding robot state %s -> CHARGING",
-                        self._current_state.value)
-                    self._current_state = RobotState.CHARGING
-                elif ds in {"IDLE", "FAILED"} and self._current_state == RobotState.CHARGING:
-                    self._current_state = RobotState.IDLE
-
-            if motion["nav_action_active"] or motion["cmd_vel_active"]:
-                return RobotState.NAVIGATING
-
-            return self._current_state
+        return self._resolve_operational_state()
 
     def _ensure_undocked(self):
-        """核心逻辑：如果处于充电中，先执行脱离动作"""
-        # 获取当前内部状态及对接节点的实时状态
-        current = self._get_state()
-        
-        if self.docking_client:
-            real_ds = self.docking_client.get_status()
-            if real_ds == "CHARGING" or current == RobotState.CHARGING:
-                logger.info("检测到正在充电，开始执行离开程序...")
-                self.docking_client.leave_charger()
-                
-                # 等待状态变为 IDLE 或不再是充电状态
-                t0 = time.time()
-                while time.time() - t0 < 15.0:
-                    if self.docking_client.get_status() == "IDLE":
+        """Leave the dock before navigation and confirm status stays non-CHARGING."""
+        if not self.docking_client:
+            return True
+
+        max_attempts = max(1, LEAVE_CHARGER_MAX_ATTEMPTS)
+        wait_sec = max(5.0, LEAVE_CHARGER_WAIT_SEC)
+        stable_sec = max(0.5, LEAVE_CHARGER_STABLE_SEC)
+
+        for attempt in range(1, max_attempts + 1):
+            docking_status = self.docking_client.get_status()
+            charge_signal_active = self._is_charge_signal_active()
+            if not charge_signal_active and docking_status not in ("CHARGING", "LEAVE_CHARGER"):
+                return True
+
+            logger.info(
+                "检测到正在充电，开始执行离开程序 (%d/%d)...",
+                attempt, max_attempts)
+            self._leaving_charger_display_until = time.time() + max(0.0, LEAVE_CHARGER_DISPLAY_SEC)
+            self._set_state(RobotState.LEAVING_CHARGER)
+            self.docking_client.leave_charger()
+
+            deadline = time.time() + wait_sec
+            stable_since = None
+            while time.time() < deadline:
+                docking_status = self.docking_client.get_status()
+                charge_signal_active = self._is_charge_signal_active()
+                if charge_signal_active or docking_status in ("CHARGING", "LEAVE_CHARGER"):
+                    stable_since = None
+                else:
+                    if stable_since is None:
+                        stable_since = time.time()
+                    elif time.time() - stable_since >= stable_sec:
                         logger.info("已成功离开充电桩")
                         return True
-                    time.sleep(0.5)
-                logger.error("离开充电桩超时")
-                return False
-        return True
+                time.sleep(0.2)
+
+            logger.warning(
+                "离开充电桩 attempt %d/%d 未完成 (status=%s)",
+                attempt, max_attempts, self.docking_client.get_status())
+
+        logger.error("离开充电桩超时")
+        return False
 
     @staticmethod
     def _normalize_angle(theta):
@@ -1707,6 +1839,84 @@ class NavigationServer:
         self._mark_pose_untrusted(msg)
         logger.warning("Navigation cancelled because localization is unhealthy: %s", msg)
         return False
+
+    def _wheel_odom_callback(self, msg):
+        with self._wheel_odom_lock:
+            self._latest_wheel_odom = msg
+
+    @staticmethod
+    def _yaw_from_odom(msg: Odometry):
+        q = msg.pose.pose.orientation
+        return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+    def _get_latest_wheel_pose(self):
+        with self._wheel_odom_lock:
+            msg = self._latest_wheel_odom
+        if msg is None:
+            return None
+        return (
+            float(msg.pose.pose.position.x),
+            float(msg.pose.pose.position.y),
+            self._yaw_from_odom(msg),
+        )
+
+    def _snapshot_odom_map_baseline(self):
+        wheel_pose = self._get_latest_wheel_pose()
+        try:
+            mx, my, myaw = self.navigator.getCurrentPose()
+            map_pose = (float(mx), float(my), float(myaw))
+        except Exception:
+            map_pose = None
+        return {'wheel': wheel_pose, 'map': map_pose, 'time': time.time()}
+
+    def _wheel_map_divergence(self, baseline):
+        if not baseline or baseline.get('wheel') is None or baseline.get('map') is None:
+            return 0.0, None, 0.0
+        wheel_pose = self._get_latest_wheel_pose()
+        if wheel_pose is None:
+            return 0.0, None, 0.0
+        wx0, wy0, wyaw0 = baseline['wheel']
+        mx0, my0, myaw0 = baseline['map']
+        wx, wy, wyaw = wheel_pose
+        try:
+            mx, my, myaw = self.navigator.getCurrentPose()
+            mx, my, myaw = float(mx), float(my), float(myaw)
+        except Exception:
+            return 0.0, None, 0.0
+        wheel_travel = self._distance_xy(wx0, wy0, wx, wy)
+        expected_mx = mx0 + (wx - wx0)
+        expected_my = my0 + (wy - wy0)
+        expected_myaw = self._normalize_angle(myaw0 + (wyaw - wyaw0))
+        divergence = self._distance_xy(mx, my, expected_mx, expected_my)
+        return divergence, (expected_mx, expected_my, expected_myaw), wheel_travel
+
+    def _maybe_correct_map_pose_from_wheel_odom(self, context, baseline):
+        """When wheel odom and map pose diverge, re-seed Cartographer from wheel delta."""
+        if not self.queue_odom_map_fusion_enabled:
+            return True
+        now = time.time()
+        if now - self._last_odom_map_fusion_time < self.queue_odom_map_fusion_cooldown_sec:
+            return True
+        divergence, expected_pose, wheel_travel = self._wheel_map_divergence(baseline)
+        if expected_pose is None:
+            return True
+        if wheel_travel < self.queue_odom_map_fusion_min_travel_m:
+            return True
+        if divergence < self.queue_odom_map_divergence_threshold_m:
+            return True
+        if not self._wait_initialpose_subscriber(timeout_sec=1.0):
+            logger.warning("%s: wheel/map fusion skipped (no initialpose subscriber)", context)
+            return False
+        ex, ey, etheta = expected_pose
+        logger.warning(
+            "%s: correcting map pose from wheel odom (divergence=%.2fm wheel_travel=%.2fm) "
+            "-> (%.2f, %.2f, %.2f)",
+            context, divergence, wheel_travel, ex, ey, etheta)
+        self.navigator.setInitialPoseByPoint(ex, ey, etheta)
+        self._last_odom_map_fusion_time = now
+        self._last_pose_health_sample = None
+        time.sleep(0.8)
+        return True
 
     @staticmethod
     def _is_home_tag(tag):
@@ -2166,15 +2376,45 @@ class NavigationServer:
                 time.sleep(0.12)
                 continue
 
+            if in_xy and yaw_now > self.single_final_yaw_tolerance:
+                aligned = self._direct_align_yaw(
+                    float(target_theta),
+                    self.single_final_yaw_tolerance,
+                    min(12.0, max(4.0, yaw_now / 0.05 + 4.0)),
+                    self.single_final_align_min_speed,
+                    self.single_final_align_max_speed,
+                    "Single goal slow yaw",
+                    gain=self.single_final_direct_yaw_gain)
+                x_check, y_check, theta_check = self.navigator.getCurrentPose()
+                dist_check = self._distance_xy(
+                    float(x_check), float(y_check), float(target_x), float(target_y))
+                yaw_check = abs(self._normalize_angle(float(target_theta) - float(theta_check)))
+                if dist_check <= self.single_final_refine_distance and yaw_check <= self.single_final_yaw_tolerance:
+                    logger.info(
+                        "Single goal accepted after yaw alignment: "
+                        "dist=%.3f m yaw=%.3f rad aligned=%s",
+                        dist_check, yaw_check, aligned)
+                    self._stop_direct_cmd()
+                    return TaskResult.SUCCEEDED
+                logger.warning(
+                    "Single goal yaw alignment still outside tolerance: "
+                    "dist=%.3f m yaw=%.3f rad aligned=%s (tol %.3f m / %.3f rad)",
+                    dist_check,
+                    yaw_check,
+                    aligned,
+                    self.single_final_refine_distance,
+                    self.single_final_yaw_tolerance)
+                time.sleep(0.12)
+                continue
+
             stable_since = None
 
             if not in_xy:
-                approach_yaw = self._approach_bearing(
-                    x_now, y_now, float(target_x), float(target_y), target_theta)
                 logger.info(
-                    "Single goal XY tighten: dist=%.3f m -> Nav2 (%.2f, %.2f) approach_yaw=%.3f",
-                    dist_now, target_x, target_y, approach_yaw)
-                if not self.navigator.goToPoseByPoint(float(target_x), float(target_y), approach_yaw):
+                    "Single goal XY tighten: dist=%.3f m -> Nav2 (%.2f, %.2f) target_yaw=%.3f",
+                    dist_now, target_x, target_y, float(target_theta))
+                if not self.navigator.goToPoseByPoint(
+                        float(target_x), float(target_y), float(target_theta)):
                     logger.warning("Single goal position-tighten goal rejected by Nav2")
                     return TaskResult.FAILED
                 nav_wait = self._wait_current_task_result(
@@ -2183,6 +2423,19 @@ class NavigationServer:
                     drift_recovery=True)
                 if nav_wait == TaskResult.CANCELED:
                     return TaskResult.CANCELED
+                if nav_wait == TaskResult.SUCCEEDED:
+                    x_check, y_check, theta_check = self.navigator.getCurrentPose()
+                    dist_check = self._distance_xy(
+                        float(x_check), float(y_check), float(target_x), float(target_y))
+                    yaw_check = abs(self._normalize_angle(float(target_theta) - float(theta_check)))
+                    logger.info(
+                        "Single goal finalized by Nav2 final-goal success: "
+                        "dist=%.3f m yaw=%.3f rad (server tol %.3f m / %.3f rad)",
+                        dist_check,
+                        yaw_check,
+                        self.single_final_refine_distance,
+                        self.single_final_yaw_tolerance)
+                    return TaskResult.SUCCEEDED
                 if nav_wait != TaskResult.SUCCEEDED:
                     logger.warning(
                         "Single goal XY tighten Nav2 finished with %s; re-measuring pose",
@@ -2212,19 +2465,6 @@ class NavigationServer:
                 time.sleep(0.15)
                 continue
 
-            align_budget = min(
-                22.0,
-                max(4.0, deadline - time.time(), yaw_now / 0.05 + 6.0))
-            self._direct_align_yaw(
-                float(target_theta),
-                self.single_final_yaw_tolerance,
-                align_budget,
-                self.single_final_align_min_speed,
-                self.single_final_align_max_speed,
-                "Single goal slow yaw",
-                gain=self.single_final_direct_yaw_gain)
-            time.sleep(0.12)
-
         x_end, y_end, t_end = self.navigator.getCurrentPose()
         d_end = self._distance_xy(float(x_end), float(y_end), float(target_x), float(target_y))
         y_end_err = abs(self._normalize_angle(float(target_theta) - float(t_end)))
@@ -2236,6 +2476,7 @@ class NavigationServer:
             y_end_err,
             self.single_final_refine_distance,
             self.single_final_yaw_tolerance)
+        self._stop_direct_cmd()
         return TaskResult.FAILED
 
     def _wait_current_task_result(self, context, timeout_sec=None, drift_recovery=True):
@@ -2797,8 +3038,17 @@ class NavigationServer:
         """
         if not self.queue_segment_finalize_enabled:
             return self._verify_queue_segment_arrival(
-                idx, total, target_x, target_y, tag=tag)
+                idx, total, target_x, target_y, target_theta, tag=tag)
 
+        self._set_navigation_phase("finalize")
+        try:
+            return self._finalize_queue_segment_pose_impl(
+                idx, total, target_x, target_y, target_theta, tag=tag)
+        finally:
+            if self._nav_task_active.is_set():
+                self._set_navigation_phase("nav2")
+
+    def _finalize_queue_segment_pose_impl(self, idx, total, target_x, target_y, target_theta, tag=None):
         tag_label = tag or f"segment_{idx}"
         deadline = time.time() + self.queue_segment_final_timeout
         stable_since = None
@@ -2838,16 +3088,48 @@ class NavigationServer:
                 time.sleep(0.12)
                 continue
 
+            if in_xy and yaw_now > self.queue_segment_final_yaw_tolerance:
+                aligned = self._direct_align_yaw(
+                    float(target_theta),
+                    self.queue_segment_final_yaw_tolerance,
+                    min(10.0, max(4.0, yaw_now / 0.05 + 3.0)),
+                    self.single_final_align_min_speed,
+                    self.single_final_align_max_speed,
+                    f"Queue segment {idx}/{total} {tag_label} yaw",
+                    gain=self.single_final_direct_yaw_gain)
+                x_check, y_check, theta_check = self.navigator.getCurrentPose()
+                dist_check = self._distance_xy(
+                    float(x_check), float(y_check), float(target_x), float(target_y))
+                yaw_check = abs(self._normalize_angle(float(target_theta) - float(theta_check)))
+                if (
+                    dist_check <= self.queue_segment_arrival_tolerance and
+                    yaw_check <= self.queue_segment_final_yaw_tolerance and
+                    aligned
+                ):
+                    logger.info(
+                        "Queue segment %d/%d %s accepted after yaw alignment: "
+                        "dist=%.3f m yaw=%.3f rad",
+                        idx, total, tag_label, dist_check, yaw_check)
+                    self._stop_direct_cmd()
+                    return TaskResult.SUCCEEDED
+                logger.warning(
+                    "Queue segment %d/%d %s yaw alignment still outside tolerance: "
+                    "dist=%.3f m yaw=%.3f rad aligned=%s (tol %.3f m / %.3f rad)",
+                    idx, total, tag_label, dist_check, yaw_check, aligned,
+                    self.queue_segment_arrival_tolerance,
+                    self.queue_segment_final_yaw_tolerance)
+                time.sleep(0.12)
+                continue
+
             stable_since = None
 
             if not in_xy:
-                approach_yaw = self._approach_bearing(
-                    x_now, y_now, float(target_x), float(target_y), target_theta)
                 logger.info(
-                    "Queue segment %d/%d %s XY tighten: dist=%.3f m -> (%.2f, %.2f)",
-                    idx, total, tag_label, dist_now, float(target_x), float(target_y))
+                    "Queue segment %d/%d %s XY tighten: dist=%.3f m -> (%.2f, %.2f) target_yaw=%.3f",
+                    idx, total, tag_label, dist_now, float(target_x), float(target_y),
+                    float(target_theta))
                 if not self.navigator.goToPoseByPoint(
-                        float(target_x), float(target_y), approach_yaw):
+                        float(target_x), float(target_y), float(target_theta)):
                     logger.warning(
                         "Queue segment %d/%d %s position-tighten goal rejected by Nav2",
                         idx, total, tag_label)
@@ -2889,24 +3171,26 @@ class NavigationServer:
             idx, total, tag_label, dist_end, yaw_end,
             self.queue_segment_arrival_tolerance,
             self.queue_segment_final_yaw_tolerance)
-        if dist_end <= self.queue_segment_arrival_tolerance:
-            if yaw_end > self.queue_segment_final_yaw_tolerance:
-                logger.warning(
-                    "Queue segment %d/%d %s: XY within %.3fm but yaw %.3frad > %.3frad; "
-                    "continuing queue (no new failure state).",
-                    idx, total, tag_label,
-                    self.queue_segment_arrival_tolerance,
-                    yaw_end, self.queue_segment_final_yaw_tolerance)
+        if (
+            dist_end <= self.queue_segment_arrival_tolerance and
+            yaw_end <= self.queue_segment_final_yaw_tolerance
+        ):
             return TaskResult.SUCCEEDED
+        if dist_end <= self.queue_segment_arrival_tolerance:
+            logger.error(
+                "Queue segment %d/%d %s finalize timed out with XY ok but yaw wrong: "
+                "dist=%.3fm yaw=%.3frad (tol %.3frad)",
+                idx, total, tag_label, dist_end, yaw_end,
+                self.queue_segment_final_yaw_tolerance)
         if dist_end > self.queue_segment_xy_fail_tolerance:
             self._mark_pose_untrusted(
                 f"queue_segment_{idx}_finalize_timeout: {dist_end:.2f}m from {tag_label}")
         return TaskResult.FAILED
 
-    def _verify_queue_segment_arrival(self, idx, total, target_x, target_y, tag=None):
-        """Nav2 may succeed while map pose is far from the commanded waypoint."""
+    def _verify_queue_segment_arrival(self, idx, total, target_x, target_y, target_theta, tag=None):
+        """Nav2 may succeed while map pose is far from the commanded tag pose."""
         try:
-            x_now, y_now, _ = self.navigator.getCurrentPose()
+            x_now, y_now, theta_now = self.navigator.getCurrentPose()
         except Exception as e:
             logger.error(
                 "Queue segment %d/%d arrival check failed to read pose: %s",
@@ -2914,17 +3198,23 @@ class NavigationServer:
             return TaskResult.FAILED
 
         dist = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
-        if dist <= self.queue_segment_arrival_tolerance:
+        yaw_err = abs(self._normalize_angle(float(target_theta) - float(theta_now)))
+        tag_label = tag or f"segment_{idx}"
+        if (
+            dist <= self.queue_segment_arrival_tolerance and
+            yaw_err <= self.queue_segment_final_yaw_tolerance
+        ):
             return TaskResult.SUCCEEDED
 
-        tag_label = tag or f"segment_{idx}"
         logger.error(
-            "Queue segment %d/%d Nav2 reported success but robot is %.2fm from "
-            "commanded waypoint %s (%.2f, %.2f); actual=(%.2f, %.2f), tol=%.2fm",
-            idx, total, dist, tag_label, float(target_x), float(target_y),
-            x_now, y_now, self.queue_segment_arrival_tolerance)
+            "Queue segment %d/%d Nav2 reported success but robot pose mismatches "
+            "tag %s (%.2f, %.2f, %.2f): actual=(%.2f, %.2f, %.2f) "
+            "error=(dist=%.2fm yaw=%.2frad tol=%.2fm/%.2frad)",
+            idx, total, tag_label, float(target_x), float(target_y), float(target_theta),
+            x_now, y_now, theta_now, dist, yaw_err,
+            self.queue_segment_arrival_tolerance, self.queue_segment_final_yaw_tolerance)
         self._mark_pose_untrusted(
-            f"queue_segment_{idx}_arrival_mismatch: {dist:.2f}m from {tag_label}")
+            f"queue_segment_{idx}_arrival_mismatch: {dist:.2f}m yaw={yaw_err:.2f}rad from {tag_label}")
         return TaskResult.FAILED
 
     def _wait_for_queue_recovery_scan(self, after_time, timeout=0.8):
@@ -3258,6 +3548,7 @@ class NavigationServer:
                     idx, total, attempt, max_attempts_for_log, x, y, theta
                 )
                 segment_started_at = time.time()
+                segment_odom_baseline = self._snapshot_odom_map_baseline()
                 accepted = self.navigator.goToPoseByPoint(x, y, theta)
                 stuck_recovery_ran = False
                 task_failed_by_stuck = False
@@ -3274,6 +3565,9 @@ class NavigationServer:
                             self.navigator.cancelTask()
                             return TaskResult.CANCELED
                         if not self._recover_from_pose_drift(f"queue_segment_{idx}_runtime"):
+                            return TaskResult.FAILED
+                        if not self._maybe_correct_map_pose_from_wheel_odom(
+                                f"queue_segment_{idx}_odom_fusion", segment_odom_baseline):
                             return TaskResult.FAILED
                         if self._get_state() == RobotState.CANCELLING:
                             self.navigator.cancelTask()
@@ -3516,16 +3810,31 @@ class NavigationServer:
 
     def _handle_get_nav_state(self):
 
-        state = self._get_state()
         motion = self._get_motion_snapshot()
+        state = self._resolve_operational_state(motion)
         docking_status = self.docking_client.get_status() if self.docking_client else None
-        # 只有在 IDLE 或 CHARGING 状态时才认为是不忙
-        is_busy = state not in [RobotState.IDLE, RobotState.CHARGING]
+        internal_state = self._get_internal_state_value()
+        nav_task_active = self._nav_task_active.is_set()
+        navigation_status = self._get_navigation_status_snapshot()
+        is_busy = nav_task_active or state not in (
+            RobotState.IDLE, RobotState.CHARGING)
         return jsonify({
             'state': state.value,
             'is_busy': is_busy,
-            'internal_state': self._get_internal_state_value(),
+            'internal_state': internal_state,
+            'task_state': internal_state,
+            'nav_task_active': nav_task_active,
+            'navigation': {
+                'task_active': nav_task_active,
+                'phase': navigation_status['phase'],
+                'last_result': navigation_status['last_result'],
+                'last_finished_at': navigation_status['last_finished_at'],
+                'nav2_active': motion['nav_action_active'],
+                'cmd_vel_active': motion['cmd_vel_active'],
+                'authoritative': True,
+            },
             'docking_status': docking_status,
+            'charge_signal_active': self._is_charge_signal_active(),
             'motion': motion,
             'localization': self._get_localization_status(),
             'last_queue_summary': self._get_last_queue_summary(),
@@ -3749,16 +4058,23 @@ class NavigationServer:
             logger.warning(f"Dock clearance move failed (continuing): {e}")
 
     def run_navigation_task(self, mode, data):
+        self._nav_task_active.set()
+        self._set_navigation_phase("nav2")
+        nav_result = TaskResult.FAILED
         try:
             self._start_bag_record(task_label=f"nav_{mode.lower()}")
             was_charging = (self._get_state() == RobotState.CHARGING)
             final_queue_goal = None
             if not self._ensure_undocked():
                 self._set_state(RobotState.IDLE)
+                nav_result = TaskResult.FAILED
                 return
 
             if was_charging:
                 self._move_clear_of_dock()
+
+            if self._get_internal_state_value() == RobotState.LEAVING_CHARGER.value:
+                self._set_state(RobotState.NAVIGATING)
 
             if mode == 'SINGLE':
                 def _wait_nav_result():
@@ -3793,6 +4109,7 @@ class NavigationServer:
                         continue
                     ret = _wait_nav_result()
                     if ret is None:
+                        nav_result = TaskResult.CANCELED
                         return
                     nav_result = ret
                     if nav_result == TaskResult.SUCCEEDED:
@@ -3806,6 +4123,7 @@ class NavigationServer:
                 if not prepared_waypoints:
                     logger.info("Queue navigation skipped because all waypoints are already within %.2f m of the current pose.",
                                 self.queue_start_skip_distance)
+                    nav_result = TaskResult.SUCCEEDED
                     return
                 final_queue_goal = (
                     prepared_waypoints[-1]['x'],
@@ -3814,13 +4132,13 @@ class NavigationServer:
                 )
                 nav_result = self._run_queue_waypoints_sequentially(prepared_waypoints)
 
-            logger.info(f"Navigation finished: {nav_result}")
             if (
                 mode == 'SINGLE' and
                 nav_result == TaskResult.SUCCEEDED and
                 self.post_goal_refine_enabled and
                 self._get_state() != RobotState.CANCELLING
             ):
+                self._set_navigation_phase("finalize")
                 try:
                     x_now, y_now, theta_now = self.navigator.getCurrentPose()
                     goal_dist = self._distance_xy(
@@ -3853,6 +4171,19 @@ class NavigationServer:
                 except Exception as e:
                     logger.warning("Post-success distance validation failed: %s", e)
 
+            if self._get_state() == RobotState.CANCELLING:
+                nav_result = TaskResult.CANCELED
+
+            if (
+                mode != 'SINGLE' and
+                nav_result == TaskResult.SUCCEEDED and
+                final_queue_goal is not None and
+                self.post_goal_refine_enabled and
+                self._get_state() != RobotState.CANCELLING
+            ):
+                self._set_navigation_phase("finalize")
+                self._maybe_refine_queue_final_pose(final_queue_goal)
+
             if nav_result == TaskResult.FAILED and self._get_state() != RobotState.CANCELLING:
                 self._set_manual_relocalization_required(
                     False,
@@ -3861,22 +4192,18 @@ class NavigationServer:
                 logger.error("Navigation failed; returning to IDLE because robot is stopped.")
                 self._set_state(RobotState.IDLE)
                 return
-            if (
-                mode != 'SINGLE' and
-                nav_result == TaskResult.SUCCEEDED and
-                final_queue_goal is not None and
-                self.post_goal_refine_enabled and
-                self._get_state() != RobotState.CANCELLING
-            ):
-                self._maybe_refine_queue_final_pose(final_queue_goal)
         except Exception as e:
             logger.exception(f"Nav task error: {e}")
+            nav_result = TaskResult.FAILED
             self._set_state(RobotState.IDLE)
         finally:
+            self._record_navigation_finished(nav_result, mode=mode)
+            self._nav_task_active.clear()
             self._stop_bag_record()
-            self._set_state(RobotState.IDLE)
+            self._sync_idle_or_charging_state()
 
     def run_go_home_task(self, pose: dict):
+        self._nav_task_active.set()
         try:
             self._start_bag_record(task_label="go_home")
             if not self._ensure_undocked():
@@ -3894,13 +4221,12 @@ class NavigationServer:
 
             if nav_result == TaskResult.SUCCEEDED and self.docking_client:
                 self._set_state(RobotState.DOCKING)
-                tag0_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
-                if not self._direct_align_home_back_in_yaw(tag0_theta):
-                    logger.error("Failed to align robot to tag0 back-in yaw before docking.")
+                if not self._ensure_home_docking_pose(pose):
+                    logger.error("Go-home pose changed before docking; refusing to reverse.")
                     self._set_state(RobotState.IDLE)
                     return
-                if not self.docking_client.start_docking_aligned():
-                    logger.error("Failed to call /start_docking_aligned service.")
+                if not self.docking_client.start_docking():
+                    logger.error("Failed to call /start_docking service.")
                     self._set_state(RobotState.IDLE)
                     return
                 t0 = time.time()
@@ -3923,8 +4249,10 @@ class NavigationServer:
             logger.exception(f"GoHome task error: {e}")
             self._set_state(RobotState.IDLE)
         finally:
+            self._nav_task_active.clear()
             self._stop_bag_record()
-    
+            if self._get_internal_state_value() != RobotState.CHARGING.value:
+                self._sync_idle_or_charging_state()
 
     def _handle_start_mapping(self):
         if not self.navigation_manager: return jsonify({'error': 'No manager'}), 500

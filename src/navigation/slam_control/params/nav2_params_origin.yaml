@@ -90,19 +90,19 @@ controller_server:
     staged_phase1_yaw_tolerance: 3.14
     staged_phase2_xy_tolerance: 0.16
     staged_phase2_yaw_tolerance: 0.22
-    final_goal_position_only_tolerance: 0.22
-    final_goal_strict_position_only_tolerance: 0.08
-    final_goal_yaw_tolerance: 0.35
+    final_goal_position_only_tolerance: 0.06
+    final_goal_strict_position_only_tolerance: 0.03
+    final_goal_yaw_tolerance: 0.08
     final_goal_latch_time: 0.5
     final_goal_max_speed: 0.035
     final_goal_max_angular_speed: 0.06
-    final_goal_yaw_managed_by_post_spin: true
+    final_goal_yaw_managed_by_post_spin: false
     front_stop_base_distance: 0.33
     # 巡航提高后略加强前向实时限速，避免门口/窄道“冲”
     front_stop_speed_gain: 0.68
     doorway_side_frame_y_margin: 0.08
-    laser_offset_x: 0.29374
-    laser_offset_y: -0.003
+    laser_offset_x: 0.3862
+    laser_offset_y: 0.0
     doorway_align_min_forward_speed: 0.06
     doorway_align_min_forward_clearance: 0.50
     doorway_exit_commit_hold_sec: 1.8
@@ -128,14 +128,14 @@ controller_server:
     # Goal checker parameters
     precise_goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.25
-      yaw_goal_tolerance: 0.25
+      xy_goal_tolerance: 0.05
+      yaw_goal_tolerance: 0.08
       stateful: True
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.15
-      yaw_goal_tolerance: 0.30
+      xy_goal_tolerance: 0.08
+      yaw_goal_tolerance: 0.12
     position_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"

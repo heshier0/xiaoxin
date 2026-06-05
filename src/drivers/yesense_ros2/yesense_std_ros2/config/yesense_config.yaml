@@ -6,5 +6,13 @@ yesense_pub:
         driver_type: "linux_serial"
         imu_topic_ros: "imu/data_raw"
         imu_topic: "imu_data"
-
+        gyro_bias_x_rad_s: 0.001804620
+        gyro_bias_y_rad_s: -0.000433736
+        gyro_bias_z_rad_s: 0.000016077
+        angular_velocity_covariance_x: 0.00001
+        angular_velocity_covariance_y: 0.00001
+        angular_velocity_covariance_z: 0.00001
+        linear_acceleration_covariance_x: 0.00010
+        linear_acceleration_covariance_y: 0.00010
+        linear_acceleration_covariance_z: 0.00010
 

@@ -115,6 +115,15 @@ class YESENSE_Publisher : public rclcpp::Node
 		this->declare_parameter<std::string>("driver_type", "ros_serial");
 		this->declare_parameter<std::string>("imu_topic_ros", "imu_data_ros");
 		this->declare_parameter<std::string>("imu_topic", "imu_data");
+		this->declare_parameter<double>("gyro_bias_x_rad_s", 0.0);
+		this->declare_parameter<double>("gyro_bias_y_rad_s", 0.0);
+		this->declare_parameter<double>("gyro_bias_z_rad_s", 0.0);
+		this->declare_parameter<double>("angular_velocity_covariance_x", 0.02);
+		this->declare_parameter<double>("angular_velocity_covariance_y", 0.02);
+		this->declare_parameter<double>("angular_velocity_covariance_z", 0.03);
+		this->declare_parameter<double>("linear_acceleration_covariance_x", 0.04);
+		this->declare_parameter<double>("linear_acceleration_covariance_y", 0.04);
+		this->declare_parameter<double>("linear_acceleration_covariance_z", 0.04);
 		//this->declare_parameter<std::string>("driver_type", "linux_serial");
 		
 		std::string driver_type_str,imu_topic_ros,imu_topic;
@@ -124,10 +133,23 @@ class YESENSE_Publisher : public rclcpp::Node
 		this->get_parameter("driver_type", driver_type_str);	
 		this->get_parameter("imu_topic_ros", imu_topic_ros);
 		this->get_parameter("imu_topic", imu_topic);	
+		this->get_parameter("gyro_bias_x_rad_s", gyro_bias_x_rad_s);
+		this->get_parameter("gyro_bias_y_rad_s", gyro_bias_y_rad_s);
+		this->get_parameter("gyro_bias_z_rad_s", gyro_bias_z_rad_s);
+		this->get_parameter("angular_velocity_covariance_x", angular_velocity_covariance_x);
+		this->get_parameter("angular_velocity_covariance_y", angular_velocity_covariance_y);
+		this->get_parameter("angular_velocity_covariance_z", angular_velocity_covariance_z);
+		this->get_parameter("linear_acceleration_covariance_x", linear_acceleration_covariance_x);
+		this->get_parameter("linear_acceleration_covariance_y", linear_acceleration_covariance_y);
+		this->get_parameter("linear_acceleration_covariance_z", linear_acceleration_covariance_z);
 		RCLCPP_INFO(this->get_logger(), "serial port %s\n", serial_port.c_str());
 		RCLCPP_INFO(this->get_logger(), "baudrate %d\n", baud_rate);
 		RCLCPP_INFO(this->get_logger(), "frame id %s\n", frame_id.c_str());
 		RCLCPP_INFO(this->get_logger(), "driver type %s\n", driver_type_str.c_str());
+		RCLCPP_INFO(
+			this->get_logger(),
+			"gyro bias rad/s [%.9f, %.9f, %.9f]",
+			gyro_bias_x_rad_s, gyro_bias_y_rad_s, gyro_bias_z_rad_s);
 		pub_imu_ros 		= this->create_publisher<sensor_msgs::msg::Imu>(imu_topic_ros.c_str(), 10);				
 		pub_pose_geometry 	= this->create_publisher<geometry_msgs::msg::PoseStamped>("pose_geo", 10);		
 		pub_marker 			= this->create_publisher<visualization_msgs::msg::Marker>("marker", 10);	
@@ -306,6 +328,15 @@ class YESENSE_Publisher : public rclcpp::Node
 	int baud_rate;
 	std::string frame_id;	
 	int driver_type;	// 选择使用ROS串口驱动或是linux原生驱动
+	double gyro_bias_x_rad_s;
+	double gyro_bias_y_rad_s;
+	double gyro_bias_z_rad_s;
+	double angular_velocity_covariance_x;
+	double angular_velocity_covariance_y;
+	double angular_velocity_covariance_z;
+	double linear_acceleration_covariance_x;
+	double linear_acceleration_covariance_y;
+	double linear_acceleration_covariance_z;
 
 	// ===
 	yis_out_data_t yis_out;
@@ -358,12 +389,19 @@ void YESENSE_Publisher::publish_msg(yis_out_data_t *result)
     imu_ros_data.orientation.z = result->quat.q3;
     imu_ros_data.orientation.w = result->quat.q0;      
  
-    imu_ros_data.angular_velocity.x = result->gyro.x / DEG_TO_RAD_FACTOR;
-    imu_ros_data.angular_velocity.y = result->gyro.y / DEG_TO_RAD_FACTOR;
-    imu_ros_data.angular_velocity.z = result->gyro.z / DEG_TO_RAD_FACTOR;
+    imu_ros_data.angular_velocity.x = result->gyro.x / DEG_TO_RAD_FACTOR - gyro_bias_x_rad_s;
+    imu_ros_data.angular_velocity.y = result->gyro.y / DEG_TO_RAD_FACTOR - gyro_bias_y_rad_s;
+    imu_ros_data.angular_velocity.z = result->gyro.z / DEG_TO_RAD_FACTOR - gyro_bias_z_rad_s;
     imu_ros_data.linear_acceleration.x = result->acc.x;
     imu_ros_data.linear_acceleration.y = result->acc.y;
     imu_ros_data.linear_acceleration.z = result->acc.z;
+    imu_ros_data.orientation_covariance[0] = -1.0;
+    imu_ros_data.angular_velocity_covariance[0] = angular_velocity_covariance_x;
+    imu_ros_data.angular_velocity_covariance[4] = angular_velocity_covariance_y;
+    imu_ros_data.angular_velocity_covariance[8] = angular_velocity_covariance_z;
+    imu_ros_data.linear_acceleration_covariance[0] = linear_acceleration_covariance_x;
+    imu_ros_data.linear_acceleration_covariance[4] = linear_acceleration_covariance_y;
+    imu_ros_data.linear_acceleration_covariance[8] = linear_acceleration_covariance_z;
     pub_imu_ros->publish(imu_ros_data); //tues
 
 

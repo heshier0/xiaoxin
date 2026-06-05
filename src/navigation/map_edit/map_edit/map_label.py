@@ -53,6 +53,7 @@ class MapLabel(QLabel):
     
     def update_robot_pose(self, pose):
         self.robot_pose = pose
+        self.update()
         # self.update() # 被定时器取代
 
     def update_laser_scan(self, scan_points):

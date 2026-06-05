@@ -62,9 +62,13 @@ class AutoDockingNode(Node):
         self.state = DockingState.IDLE
         self.robot_pose = None
         self.target_yaw = 0.0
-        # Charge current may switch off at full battery while the robot remains docked.
-        # Preserve dock occupancy until a successful leave motion confirms departure.
-        self.is_connected = self._load_charge_latch()
+        # Only the live charge signal represents CHARGING. The persisted latch is
+        # kept for compatibility with older deployments, but it must not make an
+        # idle robot look like it is currently charging.
+        self.is_connected = False
+        # Set after a confirmed leave motion; blocks stale dock latch from
+        # re-entering CHARGING while the robot is away from the charger.
+        self.departure_confirmed = False
         self.charge_contact_active = None
         self.charge_state_value = None
         self.state_start_time = self.get_clock().now()
@@ -139,9 +143,12 @@ class AutoDockingNode(Node):
                 self.get_logger().info(
                     f"Charge contact detected: value={raw_value}, dock_latched={self.is_connected}")
             elif not self.charge_contact_active and self.is_connected:
+                self.is_connected = False
+                self._save_charge_latch()
                 self.get_logger().info(
-                    "Charge contact inactive while dock latch is retained; "
-                    "battery may be full and robot remains on charger.")
+                    f"Charge contact inactive: value={raw_value}, dock_latched={self.is_connected}")
+                if self.state == DockingState.CHARGING:
+                    self._transition_to(DockingState.IDLE)
         except (json.JSONDecodeError, TypeError, ValueError):
             self.get_logger().error("Failed to parse alarm_state JSON")
 
@@ -175,6 +182,8 @@ class AutoDockingNode(Node):
             self.rotate_aligned_since = None
         elif new_state != DockingState.ROTATING:
             self.rotate_aligned_since = None
+        if new_state == DockingState.CHARGING:
+            self.departure_confirmed = False
         if new_state == DockingState.LEAVE_CHARGER and self.robot_pose is not None:
             self.leave_start_xy = (
                 self.robot_pose.position.x,
@@ -252,6 +261,22 @@ class AutoDockingNode(Node):
             self._transition_to(DockingState.CHARGING)
             return
 
+        if self.dock_start_xy is None:
+            if self.robot_pose is not None:
+                self.dock_start_xy = (
+                    self.robot_pose.position.x,
+                    self.robot_pose.position.y
+                )
+            elif elapsed > 1.0:
+                self.get_logger().error(
+                    "Docking aborted: odom pose unavailable, refusing blind reverse.")
+                self._stop_robot()
+                self._transition_to(DockingState.FAILED)
+                return
+            else:
+                self._stop_robot()
+                return
+
         distance_moved = 0.0
         if self.dock_start_xy is not None and self.robot_pose is not None:
             dx = self.robot_pose.position.x - self.dock_start_xy[0]
@@ -299,6 +324,7 @@ class AutoDockingNode(Node):
                 self.is_connected = False
                 self._save_charge_latch()
                 self.get_logger().info("Leave distance confirmed; dock latch cleared.")
+            self.departure_confirmed = True
             self._stop_robot()
             self.leave_stop_time = self.get_clock().now()
             return
@@ -333,8 +359,8 @@ class AutoDockingNode(Node):
                 if self.is_connected:
                     self._transition_to(DockingState.CHARGING)
             elif self.state == DockingState.CHARGING:
-                # Only confirmed departure clears the persisted dock latch.
-                pass
+                if not self.is_connected:
+                    self._transition_to(DockingState.IDLE)
             # Status Update
             msg = String()
             msg.data = self.state.value

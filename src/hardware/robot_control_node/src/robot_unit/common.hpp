@@ -64,7 +64,7 @@ enum {
 struct FootKinematicsConfig {
     float wheel_diameter_m  = 0.245f;   // 轮直径 单位：m
     float wheel_base_m      = 0.349f;   // 轮距 单位：m
-    float gear_ratio        = 50.0f;    // 电机减速比
+    float gear_ratio        = 51.0f;    // 电机减速比
     float motor_rpm_limit   = 3000.0f;  // 电机最大转速 rpm
 
     float max_v = 0.2f;       // 最大线速度 
@@ -75,7 +75,7 @@ struct FootKinematicsConfig {
     float max_alpha_decel = 0.5f;  // 最大角减速度（用于减速/停止）
 
     // 编码器参数（用于位置计算）
-    static constexpr float ENCODER_RESOLUTION = 32768.0f;           // 编码器分辨率（脉冲/转）
+    static constexpr float ENCODER_RESOLUTION = 65536.0f;           // 编码器分辨率（脉冲/转）
     static constexpr float WHEEL_CIRCUMFERENCE = 3.14159f * 0.245f; // 轮周长（m）
 };
 

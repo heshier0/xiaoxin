@@ -924,7 +924,7 @@ void ControllerServer::computeAndPublishVelocity()
   const double DOORWAY_CENTER_TRAVERSE_MAX_WZ = 0.16;
   const double DOORWAY_CENTERLINE_HOLD_SEC = 1.60;
   const double DOORWAY_CENTERLINE_SINGLE_SIDE_GAIN = 0.55;
-  const double DOORWAY_ESCAPE_BACKUP_VX = -0.040;
+  const double DOORWAY_ESCAPE_BACKUP_VX = 0.0;
   const double DOORWAY_ESCAPE_TURN_WZ = 0.180;
   const double DOORWAY_ESCAPE_BACKUP_SEC = 0.55;
   const double DOORWAY_ESCAPE_TURN_SEC = 0.85;
@@ -1003,9 +1003,11 @@ void ControllerServer::computeAndPublishVelocity()
       return;
     }
 
-    auto start_doorway_escape = [&](int direction) {
+    auto start_doorway_escape = [&](int direction, bool front_blocked = false) {
       doorway_escape_direction_ = direction;
-      if (rear_clear_for_backup()) {
+      // When the door frame is ahead, backing only repeats the same frontal view.
+      // Rotate in place first so the scan can rediscover the opening.
+      if (!front_blocked && rear_clear_for_backup()) {
         doorway_escape_phase_ = 1;
         doorway_escape_until_ =
           current_time + rclcpp::Duration::from_seconds(DOORWAY_ESCAPE_BACKUP_SEC);
@@ -1017,37 +1019,40 @@ void ControllerServer::computeAndPublishVelocity()
           current_time + rclcpp::Duration::from_seconds(DOORWAY_ESCAPE_TURN_SEC);
         cmd_vel_2d.twist.linear.x = 0.0;
         cmd_vel_2d.twist.angular.z =
-          doorway_escape_direction_ * DOORWAY_ESCAPE_TURN_WZ;
+          doorway_escape_direction_ * (front_blocked ? 0.26 : DOORWAY_ESCAPE_TURN_WZ);
       }
     };
-    auto run_scene_disentangle = [&]() {
+    auto run_scene_disentangle = [&](bool front_blocked = false) {
       if (current_time >= scene_disentangle_until) {
         return false;
       }
       auto disentangle_cmd = cmd_vel_2d;
-      const bool can_reverse = rear_clear_for_backup();
-      disentangle_cmd.twist.linear.x = can_reverse ? -0.03 : 0.05;
-      disentangle_cmd.twist.angular.z = scene_disentangle_direction * 0.16;
+      if (front_blocked) {
+        disentangle_cmd.twist.linear.x = 0.0;
+        disentangle_cmd.twist.angular.z = scene_disentangle_direction * 0.24;
+      } else {
+        disentangle_cmd.twist.linear.x = 0.0;
+        disentangle_cmd.twist.angular.z = scene_disentangle_direction * 0.16;
+      }
       RCLCPP_INFO_THROTTLE(
         get_logger(), *this->get_clock(), 800,
-        "Scene disentangle window active: vx=%.2f wz=%.2f reverse=%d",
+        "Scene disentangle window active: vx=%.2f wz=%.2f reverse=0",
         disentangle_cmd.twist.linear.x,
-        disentangle_cmd.twist.angular.z,
-        can_reverse ? 1 : 0);
+        disentangle_cmd.twist.angular.z);
       publishVelocity(disentangle_cmd);
       return true;
     };
-    auto trigger_scene_disentangle_or_escape = [&](int direction) {
-      if (run_scene_disentangle()) {
+    auto trigger_scene_disentangle_or_escape = [&](int direction, bool front_blocked = false) {
+      if (run_scene_disentangle(front_blocked)) {
         return true;
       }
       if (current_time >= scene_disentangle_cooldown_until) {
         scene_disentangle_direction = direction;
         scene_disentangle_until = current_time + rclcpp::Duration::from_seconds(0.9);
         scene_disentangle_cooldown_until = current_time + rclcpp::Duration::from_seconds(5.0);
-        return run_scene_disentangle();
+        return run_scene_disentangle(front_blocked);
       }
-      start_doorway_escape(direction);
+      start_doorway_escape(direction, front_blocked);
       return false;
     };
 
@@ -1060,7 +1065,7 @@ void ControllerServer::computeAndPublishVelocity()
             escape_cmd.twist.angular.z = 0.0;
             RCLCPP_WARN_THROTTLE(
               get_logger(), *this->get_clock(), 1000,
-              "Doorway escape phase 1: backing away from close side obstacle");
+              "Doorway escape phase 1: holding before rotation; reverse disabled");
           } else {
             doorway_escape_phase_ = 2;
             doorway_escape_until_ =
@@ -1136,7 +1141,6 @@ void ControllerServer::computeAndPublishVelocity()
       }
       
       double angle = latest_scan_->angle_min + i * latest_scan_->angle_increment;
-      angle *= -1; // 雷达坐标系与base_link坐标系左右相反
       
       if (range < min_dist) {
         min_dist = range;
@@ -1697,6 +1701,33 @@ void ControllerServer::computeAndPublishVelocity()
     };
 
     const int recovery_direction = choose_recovery_direction();
+    const bool front_blocked_for_door = front_path_clearance < 0.42;
+
+    // Misaligned approach: only one jamb visible and the frame is ahead. Rotate to
+    // rediscover the opening instead of repeating small forward/back adjustments.
+    const bool door_search_rotate_needed =
+      !doorway_candidate_raw &&
+      !corridor_candidate &&
+      !doorway_transit_active_ &&
+      front_blocked_for_door &&
+      min_dist < 0.55 &&
+      (side_close || single_side_visible) &&
+      std::abs(path_heading_error) < 1.0 &&
+      feedback->distance_to_goal > 0.35;
+    if (door_search_rotate_needed && !escape_cooldown_active) {
+      cmd_vel_2d.twist.linear.x = 0.0;
+      cmd_vel_2d.twist.angular.z = recovery_direction * 0.28;
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *this->get_clock(), 800,
+        "Scene door_search_rotate: front=%.2f left=%.2f right=%.2f path=%.2f wz=%.2f",
+        front_path_clearance,
+        std::isfinite(min_left_clearance) ? min_left_clearance : -1.0,
+        std::isfinite(min_right_clearance) ? min_right_clearance : -1.0,
+        path_heading_error,
+        cmd_vel_2d.twist.angular.z);
+      publishVelocity(cmd_vel_2d);
+      return;
+    }
 
     // Once a real, passable doorway has been observed, keep one centerline controller in
     // charge until the body has crossed it. This prevents align/traverse toggling while
@@ -1751,7 +1782,7 @@ void ControllerServer::computeAndPublishVelocity()
     {
       last_single_side_hard_escape_time = current_time;
       clear_scene_tracking();
-      start_doorway_escape(recovery_direction);
+      start_doorway_escape(recovery_direction, front_blocked_for_door);
       RCLCPP_WARN(
         get_logger(),
         "Scene recovery: single-side hard-escape triggered. left=%.2f right=%.2f front=%.2f dir=%d",
@@ -1765,7 +1796,7 @@ void ControllerServer::computeAndPublishVelocity()
 
     if (dead_end_candidate && !escape_cooldown_active) {
       clear_scene_tracking();
-      start_doorway_escape(recovery_direction);
+      start_doorway_escape(recovery_direction, front_blocked_for_door);
       RCLCPP_WARN(
         get_logger(),
         "Scene recovery: dead-end or frontal trap detected. left=%.2f right=%.2f front=%.2f dir=%d",
@@ -1831,7 +1862,7 @@ void ControllerServer::computeAndPublishVelocity()
     if (doorway_pre_align_needed && !doorway_exit_commit) {
       arm_scene(SCENE_DOOR_ALIGN, 1.2, SCENE_STUCK_TIMEOUT);
       if (scene_stuck(SCENE_STUCK_TIMEOUT) && !escape_cooldown_active) {
-        if (trigger_scene_disentangle_or_escape(recovery_direction)) {
+        if (trigger_scene_disentangle_or_escape(recovery_direction, front_blocked_for_door)) {
           return;
         }
       }
@@ -1865,7 +1896,7 @@ void ControllerServer::computeAndPublishVelocity()
     if (doorway_align_needed && !doorway_exit_commit) {
       arm_scene(SCENE_DOOR_ALIGN, 1.2, SCENE_STUCK_TIMEOUT);
       if (scene_stuck(SCENE_STUCK_TIMEOUT) && !escape_cooldown_active) {
-        if (trigger_scene_disentangle_or_escape(recovery_direction)) {
+        if (trigger_scene_disentangle_or_escape(recovery_direction, front_blocked_for_door)) {
           return;
         }
         RCLCPP_WARN(
@@ -1879,6 +1910,7 @@ void ControllerServer::computeAndPublishVelocity()
       }
 
       const bool allow_forward_align =
+        both_sides_visible &&
         doorway_center_x > 0.32 &&
         front_path_clearance > doorway_align_min_forward_clearance_ &&
         std::abs(doorway_guidance_heading) < 0.20 &&
@@ -1936,7 +1968,7 @@ void ControllerServer::computeAndPublishVelocity()
     if (doorway_context_active && front_path_clearance > DOORWAY_CENTER_TRAVERSE_MIN_FRONT) {
       arm_scene(SCENE_DOOR_TRAVERSE, 1.4, 4.5);
       if (scene_stuck(4.5) && !escape_cooldown_active) {
-        if (trigger_scene_disentangle_or_escape(recovery_direction)) {
+        if (trigger_scene_disentangle_or_escape(recovery_direction, front_blocked_for_door)) {
           return;
         }
         RCLCPP_WARN(
@@ -2006,7 +2038,7 @@ void ControllerServer::computeAndPublishVelocity()
     if (corridor_candidate) {
       arm_scene(SCENE_CORRIDOR, 1.0, 4.5);
       if (scene_stuck(4.5) && !escape_cooldown_active) {
-        if (trigger_scene_disentangle_or_escape(recovery_direction)) {
+        if (trigger_scene_disentangle_or_escape(recovery_direction, front_blocked_for_door)) {
           return;
         }
         RCLCPP_WARN(
@@ -2060,7 +2092,7 @@ void ControllerServer::computeAndPublishVelocity()
         (follow_left ? SCENE_WALL_LEFT : SCENE_WALL_RIGHT),
         0.8, 3.5);
       if (scene_stuck(3.5) && !escape_cooldown_active) {
-        if (trigger_scene_disentangle_or_escape(recovery_direction)) {
+        if (trigger_scene_disentangle_or_escape(recovery_direction, front_blocked_for_door)) {
           return;
         }
         RCLCPP_WARN(
@@ -2288,6 +2320,7 @@ bool ControllerServer::isGoalReached()
       speed <= final_goal_max_speed_ &&
       angular_speed <= final_goal_max_angular_speed_;
     const bool final_position_stall_fallback_ok =
+      final_goal_yaw_managed_by_post_spin_ &&
       dist_error <= final_goal_strict_position_only_tolerance_ &&
       speed <= final_goal_max_speed_ &&
       angular_speed <= final_goal_max_angular_speed_;
