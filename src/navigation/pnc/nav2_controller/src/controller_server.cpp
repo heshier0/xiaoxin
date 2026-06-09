@@ -145,6 +145,12 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
     "laser_offset_y",
     rclcpp::ParameterValue(laser_offset_y_));
   declare_parameter(
+    "laser_yaw",
+    rclcpp::ParameterValue(laser_yaw_));
+  declare_parameter(
+    "laser_flip_y",
+    rclcpp::ParameterValue(laser_flip_y_));
+  declare_parameter(
     "doorway_align_min_forward_speed",
     rclcpp::ParameterValue(doorway_align_min_forward_speed_));
   declare_parameter(
@@ -253,6 +259,8 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
   get_parameter("doorway_side_frame_y_margin", doorway_side_frame_y_margin_);
   get_parameter("laser_offset_x", laser_offset_x_);
   get_parameter("laser_offset_y", laser_offset_y_);
+  get_parameter("laser_yaw", laser_yaw_);
+  get_parameter("laser_flip_y", laser_flip_y_);
   get_parameter("doorway_align_min_forward_speed", doorway_align_min_forward_speed_);
   get_parameter("doorway_align_min_forward_clearance", doorway_align_min_forward_clearance_);
   get_parameter("doorway_exit_commit_hold_sec", doorway_exit_commit_hold_sec_);
@@ -969,6 +977,8 @@ void ControllerServer::computeAndPublishVelocity()
   const double FORWARD_PATH_MIN_X = 0.08;
   const double LASER_OFFSET_X = laser_offset_x_;
   const double LASER_OFFSET_Y = laser_offset_y_;
+  const double LASER_COS_YAW = std::cos(laser_yaw_);
+  const double LASER_SIN_YAW = std::sin(laser_yaw_);
   const int MIN_STOP_CLUSTER_POINTS = 2;  // 斜角过门时激光打到门框可能有间隙，降低门槛
 
   std::lock_guard<std::mutex> lock(scan_mutex_);
@@ -1149,14 +1159,17 @@ void ControllerServer::computeAndPublishVelocity()
       // 计算相对于雷达的位置
       double x = range * std::cos(angle);
       double y = range * std::sin(angle);
+      if (laser_flip_y_) {
+        y = -y;
+      }
       
       double stop_thresh = SIDE_HARD_STOP_DISTANCE;
       double vtheta = cmd_vel_2d.twist.angular.z;
       
       // 判定障碍物是否在当前运动轨迹的扫掠范围内 (Swept Path)
       bool in_path = false;
-      double x_base = x + LASER_OFFSET_X;
-      double y_base = y + LASER_OFFSET_Y;
+      double x_base = LASER_OFFSET_X + LASER_COS_YAW * x - LASER_SIN_YAW * y;
+      double y_base = LASER_OFFSET_Y + LASER_SIN_YAW * x + LASER_COS_YAW * y;
       double dist_to_robot = std::hypot(x_base, y_base);
       double abs_y_base = std::abs(y_base);
 
@@ -2471,6 +2484,10 @@ ControllerServer::dynamicParametersCallback(std::vector<rclcpp::Parameter> param
         laser_offset_x_ = parameter.as_double();
       } else if (name == "laser_offset_y") {
         laser_offset_y_ = parameter.as_double();
+      } else if (name == "laser_yaw") {
+        laser_yaw_ = parameter.as_double();
+      } else if (name == "laser_flip_y") {
+        laser_flip_y_ = parameter.as_bool();
       } else if (name == "doorway_align_min_forward_speed") {
         doorway_align_min_forward_speed_ = parameter.as_double();
       } else if (name == "doorway_align_min_forward_clearance") {

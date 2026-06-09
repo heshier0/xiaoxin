@@ -163,8 +163,8 @@ class MapEditor(QMainWindow):
         
         # 激光雷达安装位姿 (laser_link -> base_link)
         # 默认：Lidar安装在中心 (0,0,0)。如果你的雷达在前侧，比如偏移 0.2m，则设置 x=0.2
-        self.laser_offset_x = 0.3862
-        self.laser_offset_y = 0.0
+        self.laser_offset_x = 0.29374
+        self.laser_offset_y = -0.003
         self.laser_offset_yaw = 0.0
         self.is_setting_pose = False
         # Door capture/semantic-door annotation intentionally removed (rollback).
@@ -309,6 +309,10 @@ class MapEditor(QMainWindow):
             if hasattr(self, 'statusBar'):
                 self.statusBar().showMessage(f'已从磁盘加载地图: {yaml_path}')
             print(f'[map_edit] 已从磁盘加载 {yaml_path} + {pgm_path}')
+
+            json_path = os.path.join(base, f'{self.file_name}.json')
+            if os.path.isfile(json_path):
+                self.load_points(json_path)
         except Exception as e:
             print(f'[map_edit] 从磁盘加载地图失败: {e}')
 
@@ -527,8 +531,6 @@ class MapEditor(QMainWindow):
             data = resp.json()
             pose = data.get('pose') or {}
             if not pose:
-                self.robot_pose = None
-                self.map_label.update_robot_pose(None)
                 if hasattr(self, 'coord_label'):
                     self.coord_label.setText(data.get('reason') or "未重定位")
                 return
@@ -641,7 +643,7 @@ class MapEditor(QMainWindow):
                 valid_angles = angles[valid_mask]
                 
                 # Transform to global coordinates
-                global_angles = valid_angles + robot_theta
+                global_angles = valid_angles + robot_theta + self.laser_offset_yaw
                 global_xs = laser_x + valid_ranges * np.cos(global_angles)
                 global_ys = laser_y + valid_ranges * np.sin(global_angles)
                 
@@ -925,17 +927,13 @@ class MapEditor(QMainWindow):
         self.statusBar().showMessage("就绪：左键拖拽，右键采样")
 
     def poll_navigation_state(self):
-        """从服务器获取当前导航状态并更新UI（以 http_server 任务状态为准，非单次 Nav2 Goal）"""
+        """从服务器获取当前导航状态并更新UI"""
         res = self.call_api('/nav_state', method='GET')
-
+        
         if res:
             state = res.get('state', 'IDLE')
-            nav = res.get('navigation') or {}
-            phase = nav.get('phase', 'idle')
-            last_result = nav.get('last_result')
-            task_active = nav.get('task_active', False)
-            nav2_active = nav.get('nav2_active', False)
-
+            
+            # 映射状态显示
             status_map = {
                 "IDLE": ("空闲", "color: #5cb85c;"),
                 "WAITING_NAV2": ("正在激活导航服务...", "color: #f0ad4e;"),
@@ -946,12 +944,9 @@ class MapEditor(QMainWindow):
                 "ERROR": ("机器人异常", "color: #d9534f;"),
                 "CHARGING": ("正在充电...", "color: #9b59b6;"),
             }
-
-            if state == "NAVIGATING" and not nav2_active and phase == "nav2":
-                text, style = ("等待 Nav2 响应...", "color: #5bc0de;")
-            else:
-                text, style = status_map.get(state, ("未知状态", "color: #aaaaaa;"))
-
+            
+            text, style = status_map.get(state, ("未知状态", "color: #aaaaaa;"))
+            
             self.nav_status_label.setText(text)
             self.nav_status_label.setStyleSheet(style)
         else:

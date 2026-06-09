@@ -61,7 +61,7 @@ def generate_launch_description():
         arguments=cartographer_localization_arguments + [
             '-load_state_filename', pbstream_filename
         ],
-        remappings=[('/imu', '/imu/data_raw')],
+        remappings=[('/imu', '/imu/data_nav')],
         output='screen',
     )
 

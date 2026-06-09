@@ -19,7 +19,6 @@
   <depend>nav_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>tf2_ros</depend>
-  <depend>sick_scan_xd</depend>
   <depend>robot_localization</depend>
   <depend>robot_control_node</depend>
   <depend>visualization_msgs</depend>

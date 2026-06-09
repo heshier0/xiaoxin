@@ -19,8 +19,7 @@ def generate_launch_description():
     carto_config_arg = DeclareLaunchArgument(
         'cartographer_config',
         default_value='m10p_2d_imu.lua',
-        description='Mapping uses standalone m10p_2d_imu.lua (Cartographer publishes map->base_link). '
-                    'Use m10p_2d_imu_external_odom.lua only if wheel EKF must fuse during mapping.',
+        description='Default m10p_2d_imu.lua (scan+IMU). Use m10p_2d_imu_external_odom.lua only when wheel EKF is already running.',
     )
 
     # # 雷达驱动节点

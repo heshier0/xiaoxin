@@ -25,13 +25,6 @@ fi
 
 export ROBOT_XIAOXIN_WS ROBOT_MAP_DIR ROBOT_DEFAULT_MAP_STEM ROBOT_LOG_DIR ROBOT_STATE_DIR ROBOT_UNDERLAY_SETUPS
 
-# SICK laser mount (base_link -> laser_link), see slam_control/launch/laser.launch.py
-: "${ROBOT_LASER_OFFSET_X:=0.3862}"
-: "${ROBOT_LASER_OFFSET_Y:=0.0}"
-: "${ROBOT_LASER_OFFSET_Z:=0.149}"
-: "${ROBOT_LASER_MOUNT_YAW:=0.0}"
-export ROBOT_LASER_OFFSET_X ROBOT_LASER_OFFSET_Y ROBOT_LASER_OFFSET_Z ROBOT_LASER_MOUNT_YAW
-
 _LOCAL_OVERRIDE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/robot_site.local.env.sh"
 if [ -f "${_LOCAL_OVERRIDE}" ]; then
   # shellcheck source=/dev/null

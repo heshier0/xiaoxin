@@ -191,7 +191,7 @@ class BasicNavigator(Node):
         return True
     
     # 新增方法, 直接提供x,y,yaw导航
-    def goToPoseByPoint(self, x, y, yaw):
+    def goToPoseByPoint(self, x, y, yaw, behavior_tree=''):
         pose = PoseStamped()
         pose.header.frame_id = 'map'
         pose.header.stamp = self.get_clock().now().to_msg()
@@ -202,7 +202,7 @@ class BasicNavigator(Node):
         qw = math.cos(yaw / 2.0)
         pose.pose.orientation.z = qz
         pose.pose.orientation.w = qw
-        return self.goToPose(pose)
+        return self.goToPose(pose, behavior_tree=behavior_tree)
     
     # 新增方法, 直接提供点列表导航，每个点为(x,y,yaw)元组
     def followWaypointsByList(self, waypoints):

@@ -101,8 +101,10 @@ controller_server:
     # 巡航提高后略加强前向实时限速，避免门口/窄道“冲”
     front_stop_speed_gain: 0.68
     doorway_side_frame_y_margin: 0.08
-    laser_offset_x: 0.3862
-    laser_offset_y: 0.0
+    laser_offset_x: 0.29374
+    laser_offset_y: -0.003
+    laser_yaw: 0.0
+    laser_flip_y: true
     doorway_align_min_forward_speed: 0.06
     doorway_align_min_forward_clearance: 0.50
     doorway_exit_commit_hold_sec: 1.8

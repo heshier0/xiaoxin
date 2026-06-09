@@ -32,8 +32,10 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('front', 0.37007)
         self.declare_parameter('rear', -0.24223)
         self.declare_parameter('half_width', 0.297805)
-        self.declare_parameter('laser_offset_x', 0.3862)
-        self.declare_parameter('laser_offset_y', 0.0)
+        self.declare_parameter('laser_offset_x', 0.29374)
+        self.declare_parameter('laser_offset_y', -0.003)
+        self.declare_parameter('laser_yaw', 0.0)
+        self.declare_parameter('laser_flip_y', True)
         self.declare_parameter('max_released_angular_speed', 0.30)
         self.declare_parameter('log_period_sec', 2.0)
 
@@ -52,6 +54,10 @@ class RotationSafetyFilter(Node):
         self.half_width = float(self.get_parameter('half_width').value) + self.footprint_padding
         self.laser_offset_x = float(self.get_parameter('laser_offset_x').value)
         self.laser_offset_y = float(self.get_parameter('laser_offset_y').value)
+        laser_yaw = float(self.get_parameter('laser_yaw').value)
+        self.laser_flip_y = bool(self.get_parameter('laser_flip_y').value)
+        self.laser_cos_yaw = math.cos(laser_yaw)
+        self.laser_sin_yaw = math.sin(laser_yaw)
         self.max_released_angular_speed = abs(float(self.get_parameter('max_released_angular_speed').value))
         self.log_period_sec = float(self.get_parameter('log_period_sec').value)
 
@@ -132,8 +138,12 @@ class RotationSafetyFilter(Node):
         angle = float(scan.angle_min)
         for r in scan.ranges:
             if math.isfinite(r) and r > self.min_valid_range and scan.range_min <= r <= scan.range_max:
-                px = self.laser_offset_x + r * math.cos(angle)
-                py = self.laser_offset_y + r * math.sin(angle)
+                lx = r * math.cos(angle)
+                ly = r * math.sin(angle)
+                if self.laser_flip_y:
+                    ly = -ly
+                px = self.laser_offset_x + self.laser_cos_yaw * lx - self.laser_sin_yaw * ly
+                py = self.laser_offset_y + self.laser_sin_yaw * lx + self.laser_cos_yaw * ly
                 for theta in angles:
                     if self._point_in_rotated_footprint(px, py, theta):
                         return False

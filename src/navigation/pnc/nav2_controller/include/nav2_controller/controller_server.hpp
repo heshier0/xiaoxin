@@ -324,8 +324,10 @@ protected:
   double front_stop_base_distance_{0.31};
   double front_stop_speed_gain_{0.55};
   double doorway_side_frame_y_margin_{0.08};
-  double laser_offset_x_{0.3862};
-  double laser_offset_y_{0.0};
+  double laser_offset_x_{0.29374};
+  double laser_offset_y_{-0.003};
+  double laser_yaw_{0.0};
+  bool laser_flip_y_{true};
   double doorway_align_min_forward_speed_{0.05};
   double doorway_align_min_forward_clearance_{0.43};
   double doorway_exit_commit_hold_sec_{1.4};
