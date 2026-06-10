@@ -1319,6 +1319,54 @@ class NavigationTaskManager:
                 f"queue_segment_{idx}_finalize_timeout: {dist_end:.2f}m from {tag_label}")
         return self.TaskResult.FAILED
 
+    def _verify_queue_segment_xy_arrival(self, idx, total, target_x, target_y, tag=None):
+        """After Nav2 success, reject only large XY drift; yaw is handled in finalize."""
+        try:
+            x_now, y_now, _theta_now = self.navigator.getCurrentPose()
+        except Exception as e:
+            logger.error(
+                "Queue segment %d/%d XY arrival check failed to read pose: %s",
+                idx, total, e)
+            return self.TaskResult.FAILED
+
+        dist = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
+        tag_label = tag or f"segment_{idx}"
+        if dist <= self.queue_segment_arrival_tolerance:
+            return self.TaskResult.SUCCEEDED
+
+        logger.error(
+            "Queue segment %d/%d Nav2 reported success but robot XY mismatches "
+            "tag %s (%.2f, %.2f): actual=(%.2f, %.2f) error=dist=%.2fm tol=%.2fm",
+            idx, total, tag_label, float(target_x), float(target_y),
+            x_now, y_now, dist, self.queue_segment_arrival_tolerance)
+        self._mark_pose_untrusted(
+            f"queue_segment_{idx}_xy_arrival_mismatch: {dist:.2f}m from {tag_label}")
+        return self.TaskResult.FAILED
+
+    def _verify_queue_segment_xy_arrival(self, idx, total, target_x, target_y, target_theta, tag=None):
+        """After Nav2 success, reject only large XY mismatch; yaw is handled in finalize."""
+        try:
+            x_now, y_now, theta_now = self.navigator.getCurrentPose()
+        except Exception as e:
+            logger.error(
+                "Queue segment %d/%d XY arrival check failed to read pose: %s",
+                idx, total, e)
+            return self.TaskResult.FAILED
+
+        dist = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
+        tag_label = tag or f"segment_{idx}"
+        if dist <= self.queue_segment_arrival_tolerance:
+            return self.TaskResult.SUCCEEDED
+
+        logger.error(
+            "Queue segment %d/%d Nav2 reported success but robot XY mismatches "
+            "tag %s (%.2f, %.2f): actual=(%.2f, %.2f) error=dist=%.2fm tol=%.2fm",
+            idx, total, tag_label, float(target_x), float(target_y),
+            x_now, y_now, dist, self.queue_segment_arrival_tolerance)
+        self._mark_pose_untrusted(
+            f"queue_segment_{idx}_xy_arrival_mismatch: {dist:.2f}m from {tag_label}")
+        return self.TaskResult.FAILED
+
     def _verify_queue_segment_arrival(self, idx, total, target_x, target_y, target_theta, tag=None):
         """Nav2 may succeed while map pose is far from the commanded tag pose."""
         try:
@@ -1831,6 +1879,27 @@ class NavigationTaskManager:
                 self._set_last_queue_summary(summary)
                 return segment_result
 
+            if self.queue_segment_nav_arrival_verify:
+                arrival_result = self._verify_queue_segment_xy_arrival(
+                    idx, total, x, y, theta, tag=tag)
+                if arrival_result != self.TaskResult.SUCCEEDED:
+                    logger.warning(
+                        "Queue segment %d/%d %s Nav2 success rejected: XY mismatch with tag",
+                        idx, total, tag or f"segment_{idx}")
+                    attempt += 1
+                    if attempt > self.queue_segment_max_attempts + recovery_retry_budget:
+                        consecutive_failures += 1
+                        if self._queue_skip_or_fail_segment(
+                                idx, total, waypoint, self.TaskResult.FAILED, summary,
+                                consecutive_failures, "segment XY arrival verify failed"):
+                            self._set_last_queue_summary(summary)
+                            continue
+                        summary['status'] = 'failed'
+                        self._set_last_queue_summary(summary)
+                        return self.TaskResult.FAILED
+                    time.sleep(max(0.0, self.queue_segment_retry_delay))
+                    continue
+
             if not self._maybe_correct_map_pose_from_wheel_odom(
                     f"queue_segment_{idx}_pre_finalize_odom_fusion",
                     segment_odom_baseline):
@@ -1856,6 +1925,18 @@ class NavigationTaskManager:
                 summary['status'] = 'failed'
                 self._set_last_queue_summary(summary)
                 return finalize_result
+
+            if not self._maybe_anchor_queue_segment_pose(
+                    idx, total, x, y, theta, tag=tag):
+                consecutive_failures += 1
+                if self._queue_skip_or_fail_segment(
+                        idx, total, waypoint, self.TaskResult.FAILED, summary,
+                        consecutive_failures, "segment anchor failed"):
+                    self._set_last_queue_summary(summary)
+                    continue
+                summary['status'] = 'failed'
+                self._set_last_queue_summary(summary)
+                return self.TaskResult.FAILED
 
             if self.queue_segment_refine_enabled and not self.queue_segment_finalize_enabled:
                 refine_result = self._maybe_refine_queue_segment_pose(

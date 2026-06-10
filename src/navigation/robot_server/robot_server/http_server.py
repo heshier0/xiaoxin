@@ -105,6 +105,11 @@ QUEUE_SEGMENT_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FI
 QUEUE_SEGMENT_FINAL_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_TIMEOUT", "40.0"))
 QUEUE_SEGMENT_FINAL_STABLE_HOLD = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_STABLE_HOLD", "0.4"))
 QUEUE_SEGMENT_XY_FAIL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_XY_FAIL_TOLERANCE", "0.80"))
+QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY = _env_flag("ROBOT_QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY", "true")
+QUEUE_SEGMENT_ANCHOR_ENABLED = _env_flag("ROBOT_QUEUE_SEGMENT_ANCHOR_ENABLED", "true")
+QUEUE_SEGMENT_ANCHOR_MIN_SCORE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_MIN_SCORE", "80.0"))
+QUEUE_SEGMENT_ANCHOR_STABLE_SEC = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_STABLE_SEC", "0.4"))
+QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT", "3.0"))
 QUEUE_START_MAX_GOAL_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_MAX_GOAL_DISTANCE", "1.20"))
 QUEUE_START_GOAL_DISTANCE_WARN_ONLY = _env_flag("ROBOT_QUEUE_START_GOAL_DISTANCE_WARN_ONLY", "true")
 QUEUE_STUCK_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_RECOVERY_ENABLED", "true")
@@ -378,6 +383,11 @@ class NavigationServer:
         self.queue_segment_final_stable_hold = max(0.0, QUEUE_SEGMENT_FINAL_STABLE_HOLD)
         self.queue_segment_xy_fail_tolerance = max(
             self.queue_segment_arrival_tolerance, QUEUE_SEGMENT_XY_FAIL_TOLERANCE)
+        self.queue_segment_nav_arrival_verify = QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY
+        self.queue_segment_anchor_enabled = QUEUE_SEGMENT_ANCHOR_ENABLED
+        self.queue_segment_anchor_min_score = max(0.0, QUEUE_SEGMENT_ANCHOR_MIN_SCORE)
+        self.queue_segment_anchor_stable_sec = max(0.0, QUEUE_SEGMENT_ANCHOR_STABLE_SEC)
+        self.queue_segment_anchor_pose_timeout = max(0.5, QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT)
         self.queue_start_max_goal_distance = max(0.20, QUEUE_START_MAX_GOAL_DISTANCE)
         self.queue_start_goal_distance_warn_only = QUEUE_START_GOAL_DISTANCE_WARN_ONLY
         self.queue_stuck_recovery_enabled = QUEUE_STUCK_RECOVERY_ENABLED
@@ -1856,6 +1866,100 @@ class NavigationServer:
             time.sleep(0.25)
         logger.warning("Pose health not recovered after auto relocalization (%s): %s", context, last_reason)
         return False
+
+    def _recent_cartographer_match_scores(self, log_snapshot=None):
+        text = self._read_cartographer_log_since_snapshot(log_snapshot)
+        if not text:
+            return []
+        return [
+            float(match.group(1))
+            for match in re.finditer(r"with score ([0-9.]+)%", text)
+        ]
+
+    def _cartographer_match_score_ok(self, min_score=None, log_snapshot=None):
+        threshold = self.queue_segment_anchor_min_score if min_score is None else float(min_score)
+        scores = self._recent_cartographer_match_scores(log_snapshot)
+        if not scores:
+            logger.warning(
+                "Cartographer match score unavailable; anchor score gate skipped (need >= %.1f%%)",
+                threshold)
+            return True
+        best = max(scores)
+        if best >= threshold:
+            return True
+        logger.warning(
+            "Cartographer match score %.1f%% below anchor threshold %.1f%%",
+            best, threshold)
+        return False
+
+    def _maybe_anchor_queue_segment_pose(self, idx, total, target_x, target_y, target_theta, tag=None):
+        """Re-seed Cartographer at the tag pose after verified segment finalize."""
+        if not self.queue_segment_anchor_enabled:
+            return True
+
+        tag_label = tag or f"segment_{idx}"
+        verify_result = self.task_manager._verify_queue_segment_arrival(
+            idx, total, target_x, target_y, target_theta, tag=tag)
+        if verify_result != TaskResult.SUCCEEDED:
+            logger.warning(
+                "Queue segment %d/%d %s anchor skipped: arrival verify failed before anchor",
+                idx, total, tag_label)
+            return False
+
+        log_snapshot = self._cartographer_log_snapshot()
+        if not self._cartographer_match_score_ok(log_snapshot=log_snapshot):
+            logger.warning(
+                "Queue segment %d/%d %s anchor skipped: Cartographer score below threshold",
+                idx, total, tag_label)
+            return True
+
+        if not self._wait_initialpose_subscriber(timeout_sec=1.0):
+            logger.warning(
+                "Queue segment %d/%d %s anchor skipped: initialpose subscriber unavailable",
+                idx, total, tag_label)
+            return True
+
+        self.navigator.setInitialPoseByPoint(
+            float(target_x), float(target_y), float(target_theta))
+        deadline = time.time() + self.queue_segment_anchor_pose_timeout
+        stable_since = None
+        while time.time() < deadline:
+            if self._get_state() == RobotState.CANCELLING:
+                return False
+            ok, reason = self._check_pose_health()
+            try:
+                x_now, y_now, theta_now = self.navigator.getCurrentPose()
+            except Exception as e:
+                logger.warning(
+                    "Queue segment %d/%d %s anchor wait failed to read pose: %s",
+                    idx, total, tag_label, e)
+                time.sleep(0.12)
+                continue
+            dist_now = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
+            yaw_now = abs(self._normalize_angle(float(target_theta) - float(theta_now)))
+            if (
+                ok and
+                dist_now <= self.queue_segment_arrival_tolerance and
+                yaw_now <= self.queue_segment_final_yaw_tolerance
+            ):
+                if stable_since is None:
+                    stable_since = time.time()
+                elif time.time() - stable_since >= self.queue_segment_anchor_stable_sec:
+                    logger.info(
+                        "Queue segment %d/%d %s anchor applied: (%.2f, %.2f, %.2f) "
+                        "dist=%.3fm yaw=%.3frad hold=%.1fs",
+                        idx, total, tag_label,
+                        float(target_x), float(target_y), float(target_theta),
+                        dist_now, yaw_now, self.queue_segment_anchor_stable_sec)
+                    return True
+            else:
+                stable_since = None
+            time.sleep(0.12)
+
+        logger.warning(
+            "Queue segment %d/%d %s anchor timed out after %.1fs; continuing without anchor lock",
+            idx, total, tag_label, self.queue_segment_anchor_pose_timeout)
+        return True
 
     def _recover_from_pose_drift(self, context):
         ok, reason = self._check_pose_health()

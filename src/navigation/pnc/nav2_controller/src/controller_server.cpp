@@ -557,6 +557,7 @@ void ControllerServer::computeControl()
       return;
     }
 
+    following_path_goal_locked_ = false;
     setPlannerPath(action_server_->get_current_goal()->path);
     progress_checker_->reset();
 
@@ -639,6 +640,16 @@ void ControllerServer::setPlannerPath(const nav_msgs::msg::Path & path)
   if (path.poses.empty()) {
     throw nav2_core::PlannerException("Invalid path, Path is empty.");
   }
+  if (following_path_goal_locked_) {
+    controllers_[current_controller_]->setPlan(path);
+    current_path_ = path;
+    RCLCPP_DEBUG(
+      get_logger(),
+      "Replanned path update only; keeping locked final goal (%.2f, %.2f)",
+      final_goal_pose_.pose.position.x, final_goal_pose_.pose.position.y);
+    return;
+  }
+
   controllers_[current_controller_]->setPlan(path);
 
   final_goal_pose_ = path.poses.back();
@@ -687,6 +698,7 @@ void ControllerServer::setPlannerPath(const nav_msgs::msg::Path & path)
   doorway_escape_direction_ = 0;
 
   current_path_ = path;
+  following_path_goal_locked_ = true;
 }
 
 bool ControllerServer::computeStagingGoalPose(

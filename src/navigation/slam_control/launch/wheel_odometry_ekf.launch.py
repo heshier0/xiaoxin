@@ -31,6 +31,19 @@ def generate_launch_description():
         }],
     )
 
+    imu_filter_node = Node(
+        package='slam_control',
+        executable='imu_gyro_bias_filter',
+        name='imu_gyro_bias_filter',
+        output='screen',
+        parameters=[{
+            'use_sim_time': use_sim_time,
+            'input_topic': '/imu/data_raw',
+            'output_topic': '/imu/data_nav',
+            'wheel_odom_topic': '/wheel_odom',
+        }],
+    )
+
     ekf_node = Node(
         package='robot_localization',
         executable='ekf_node',
@@ -56,5 +69,6 @@ def generate_launch_description():
             default_value='/foot_state',
             description='FootSideState topic from robot_control_node.'),
         wheel_odom_node,
+        imu_filter_node,
         ekf_node,
     ])

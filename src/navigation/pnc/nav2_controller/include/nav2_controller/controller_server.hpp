@@ -303,6 +303,7 @@ protected:
   // Whether we've published the single controller warning yet
   geometry_msgs::msg::PoseStamped end_pose_;
   geometry_msgs::msg::PoseStamped final_goal_pose_;
+  bool following_path_goal_locked_{false};
   bool staged_goal_mode_{true};
   bool in_final_goal_phase_{true};
   double staged_goal_distance_{0.45};
