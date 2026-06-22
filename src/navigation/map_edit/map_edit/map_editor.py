@@ -1,4 +1,4 @@
-# MapEditor.py
+# MapEditor — 通过 HTTP + rosbridge 连接机器人（ROS2 / PC 共用）
 import math
 import sys
 import yaml
@@ -8,18 +8,10 @@ import time
 import numpy as np
 from PIL import Image
 import os
-import sys
-
-# 强制将当前项目的路径加入 sys.path，确保使用本地的 map_edit 包
-current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.dirname(current_dir)  # src/map_edit
-if parent_dir not in sys.path:
-    sys.path.insert(0, parent_dir)
-    print(f"DEBUG: Added {parent_dir} to sys.path")
 
 from threading import Thread
 
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout, QHBoxLayout, 
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout, QHBoxLayout,
                              QWidget, QSlider, QSpinBox, QColorDialog, QPushButton, QFileDialog,
                              QListWidget, QSplitter, QToolBar, QStatusBar, QMessageBox, QLineEdit,
                              QScrollArea, QComboBox, QGroupBox, QFormLayout, QGridLayout, QFrame,
@@ -30,9 +22,11 @@ from PyQt5.QtCore import Qt, QPoint, pyqtSignal, QRectF, QPointF, QTimer, pyqtSl
 
 from map_edit.map_label import MapLabel
 from map_edit.point_with_tag import PointWithTag
+from map_edit import config as map_config
+from map_edit import __version__ as MAP_EDIT_VERSION
 
-import requests # 必须导入
-import roslibpy # Added roslibpy
+import requests
+import roslibpy
 
 # --- roslibpy 补丁：究极解决 "fragment" 处理器缺失及消息重组问题 ---
 try:
@@ -108,19 +102,17 @@ class MapEditor(QMainWindow):
     
     def __init__(self, ip=None):
         super().__init__()
-        self.setWindowTitle("地图编辑器（V7.0.0）")
+        pc_mode = map_config.is_pc_mode()
+        title_suffix = " PC 版" if pc_mode else ""
+        self.setWindowTitle(f"地图编辑器{title_suffix}（V{MAP_EDIT_VERSION}）")
         self.setGeometry(0, 0, 1000, 700)
-        
-        #   ros2 run map_edit map_edit_node -- <机器人IP>
-        # 或 export MAP_EDIT_ROSBRIDGE_HOST=<IP>
-        self.default_ip = ip if ip else os.environ.get(
-            'MAP_EDIT_ROSBRIDGE_HOST',
-            os.environ.get('ROSBRIDGE_HOST', '192.168.42.1'),
-        )
-        self.rosbridge_port = int(os.environ.get('MAP_EDIT_ROSBRIDGE_PORT', '9091'))
-        # self.map_topic_name = "/global_costmap/costmap"
+
+        # PC: python -m map_edit_pc [机器人IP]  或 export MAP_EDIT_ROBOT_IP=<IP>
+        # ROS2: ros2 run map_edit map_edit_node -- <机器人IP>
+        self.default_ip = ip if ip else map_config.default_robot_ip()
+        self.rosbridge_port = map_config.rosbridge_port()
         self.map_topic_name = "/map"
-        self.api_port = "2333"
+        self.api_port = str(map_config.api_port())
 
         # 初始化变量
         self.map_image = None
@@ -132,31 +124,16 @@ class MapEditor(QMainWindow):
         self.tag_counter = 0  # tag计数器
         self.is_mapping_active = False
         self.map_pixmap = None
-        try:
-            from slam_control.site_paths import default_map_stem, map_dir
-            self.file_name = default_map_stem()
-            self.base_dir = map_dir()
-        except ImportError:
-            self.file_name = 'myfloor3'
-            _ws = os.environ.get('ROBOT_XIAOXIN_WS', os.path.join(os.path.expanduser('~'), 'robot_xiaoxin_ws'))
-            self.base_dir = os.path.join(_ws, 'maps')
+        self.file_name = map_config.default_map_stem()
+        self.base_dir = map_config.map_dir()
+        os.makedirs(self.base_dir, exist_ok=True)
         if not self.base_dir.endswith(os.sep):
             self.base_dir += os.sep
-        print(self.base_dir)
+        print(f"[map_edit] 启动 v{MAP_EDIT_VERSION}，地图目录: {self.base_dir}")
         self.point_path = None # 点位文件
         self.selected_point_index = None  # 记录当前选中的点索引
         
         # 默认配置已移动到初始化变量之前
-
-        # Debugging MapLabel
-        try:
-            from map_edit.map_label import MapLabel
-            import map_edit.map_label as ml_mod
-            print(f"DEBUG: MapLabel file: {ml_mod.__file__}")
-            print(f"DEBUG: MapLabel class: {MapLabel}")
-            print(f"DEBUG: update_laser_scan exists: {hasattr(MapLabel, 'update_laser_scan')}")
-        except Exception as e:
-            print(f"DEBUG: MapLabel check failed: {e}")
 
         # 机器人位姿相关
         self.robot_pose = None  # 存储机器人位姿 (x, y, theta)
@@ -166,6 +143,7 @@ class MapEditor(QMainWindow):
         self.laser_offset_x = 0.29374
         self.laser_offset_y = -0.003
         self.laser_offset_yaw = 0.0
+        self.laser_flip_y = True
         self.is_setting_pose = False
         # Door capture/semantic-door annotation intentionally removed (rollback).
 
@@ -202,6 +180,9 @@ class MapEditor(QMainWindow):
         self.render_timer.start(500)  # 50ms = 20fps
 
         self.api_base_url = f"http://{self.default_ip}:{self.api_port}"
+        # 导航状态缓存：轮询失败时保持上次成功结果，避免误报「无法连接服务器」
+        self._nav_status_cache = ("就绪", "color: #5cb85c;")
+        self._nav_api_timeout = 2.0
 
         # 定时轮询机器人位置（通过 HTTP /current_pose），不依赖 rosbridge 话题订阅
         # 500ms 一次，保证启动后自动出现位置，不受 Cartographer 启动时序影响
@@ -231,9 +212,9 @@ class MapEditor(QMainWindow):
         QTimer.singleShot(500, self.show_help)
 
     def _try_load_default_map_from_disk(self):
-        """从 ROBOT_MAP_DIR + ROBOT_DEFAULT_MAP_STEM（或 site_paths 默认）加载 .yaml/.pgm。
+        """从 map_dir 加载 .yaml/.pgm 作为底图。
 
-        界面栅格主要来自 rosbridge 的 /map；若定位未启动或 rosbridge 地址错误，仍可从 maps 目录显示底图。
+        界面栅格优先来自 rosbridge 的 /map；若定位未启动，仍可从本地目录显示底图。
         """
         base = self.base_dir.rstrip(os.sep)
         yaml_path = os.path.join(base, f'{self.file_name}.yaml')
@@ -248,7 +229,7 @@ class MapEditor(QMainWindow):
                 hint = f' 无法列出 maps 目录 {base}: {e}'
             print(
                 f'[map_edit] 未找到默认地图 {yaml_path}；'
-                f'请设置 ROBOT_DEFAULT_MAP_STEM=<无后缀名> 与文件名一致，或菜单「打开地图」。{hint}',
+                f'请设置 MAP_EDIT_DEFAULT_MAP / ROBOT_DEFAULT_MAP_STEM 或菜单「切换地图」。{hint}',
             )
             return
         try:
@@ -309,15 +290,22 @@ class MapEditor(QMainWindow):
             if hasattr(self, 'statusBar'):
                 self.statusBar().showMessage(f'已从磁盘加载地图: {yaml_path}')
             print(f'[map_edit] 已从磁盘加载 {yaml_path} + {pgm_path}')
-
-            json_path = os.path.join(base, f'{self.file_name}.json')
-            if os.path.isfile(json_path):
-                self.load_points(json_path)
         except Exception as e:
             print(f'[map_edit] 从磁盘加载地图失败: {e}')
 
+    def reconnect_robot(self):
+        """根据输入框 IP 重新连接机器人 HTTP 与 rosbridge。"""
+        ip = self.ip_edit.text().strip()
+        if not ip:
+            QMessageBox.warning(self, "提示", "请输入机器人 IP 地址")
+            return
+        self.default_ip = ip
+        self.api_base_url = f"http://{ip}:{self.api_port}"
+        self.connect_to_ros(ip)
+        self.statusBar().showMessage(f"正在连接机器人 {ip} …")
+
     def connect_to_ros(self, ip_address):
-        """连接到ROS Bridge"""
+        """连接到 ROS Bridge（websocket，无需本地 ROS2）"""
         if self.ros_client:
             try:
                 self.ros_client.terminate()
@@ -481,16 +469,17 @@ class MapEditor(QMainWindow):
             self.statusBar().showMessage(f"已切换地图话题为: {self.map_topic_name}")
 
     # --- 抽象出的 HTTP 请求工具方法 ---
-    def call_api(self, endpoint, method='POST', data=None):
+    def call_api(self, endpoint, method='POST', data=None, timeout=None):
         url = f"{self.api_base_url}{endpoint}"
+        if timeout is None:
+            timeout = 30 if method == 'POST' else 2.0
         try:
             if method == 'POST':
-                response = requests.post(url, json=data, timeout=30)
+                response = requests.post(url, json=data, timeout=timeout)
             else:
-                response = requests.get(url, timeout=0.1)
+                response = requests.get(url, timeout=timeout)
             return response.json()
-        except Exception as e:
-            # print(f"API调用失败 [{endpoint}]: {e}")
+        except Exception:
             return None
     
     # --- 线程安全的槽函数 ---
@@ -531,6 +520,8 @@ class MapEditor(QMainWindow):
             data = resp.json()
             pose = data.get('pose') or {}
             if not pose:
+                self.robot_pose = None
+                self.map_label.update_robot_pose(None)
                 if hasattr(self, 'coord_label'):
                     self.coord_label.setText(data.get('reason') or "未重定位")
                 return
@@ -643,6 +634,8 @@ class MapEditor(QMainWindow):
                 valid_angles = angles[valid_mask]
                 
                 # Transform to global coordinates
+                if self.laser_flip_y:
+                    valid_angles = -valid_angles
                 global_angles = valid_angles + robot_theta + self.laser_offset_yaw
                 global_xs = laser_x + valid_ranges * np.cos(global_angles)
                 global_ys = laser_y + valid_ranges * np.sin(global_angles)
@@ -727,6 +720,20 @@ class MapEditor(QMainWindow):
         control_layout.setContentsMargins(8, 8, 8, 8)
         control_layout.setSpacing(8)
         scroll_area.setWidget(control_panel)
+
+        # --- 机器人连接 ---
+        conn_group = QGroupBox("机器人连接")
+        conn_layout = QHBoxLayout()
+        conn_layout.setSpacing(6)
+        self.ip_edit = QLineEdit(self.default_ip)
+        self.ip_edit.setPlaceholderText("机器人 IP，如 192.168.42.1")
+        btn_reconnect = QPushButton("连接")
+        btn_reconnect.clicked.connect(self.reconnect_robot)
+        conn_layout.addWidget(QLabel("IP:"))
+        conn_layout.addWidget(self.ip_edit, 1)
+        conn_layout.addWidget(btn_reconnect)
+        conn_group.setLayout(conn_layout)
+        control_layout.addWidget(conn_group)
 
         # --- 地图话题 (独立分组) ---
         topic_group = QGroupBox("地图话题")
@@ -883,8 +890,8 @@ class MapEditor(QMainWindow):
         
         status_box = QHBoxLayout()
         status_box.addWidget(QLabel("状态:"))
-        self.nav_status_label = QLabel("未启动")
-        self.nav_status_label.setStyleSheet("color: #4b5563; font-weight: bold;")
+        self.nav_status_label = QLabel("就绪")
+        self.nav_status_label.setStyleSheet("color: #5cb85c; font-weight: bold;")
         status_box.addWidget(self.nav_status_label)
         status_box.addStretch()
         bottom_layout.addLayout(status_box)
@@ -926,32 +933,66 @@ class MapEditor(QMainWindow):
         
         self.statusBar().showMessage("就绪：左键拖拽，右键采样")
 
-    def poll_navigation_state(self):
-        """从服务器获取当前导航状态并更新UI"""
-        res = self.call_api('/nav_state', method='GET')
-        
-        if res:
-            state = res.get('state', 'IDLE')
-            
-            # 映射状态显示
-            status_map = {
-                "IDLE": ("空闲", "color: #5cb85c;"),
-                "WAITING_NAV2": ("正在激活导航服务...", "color: #f0ad4e;"),
-                "NAVIGATING": ("正在导航中...", "color: #5bc0de;"),
-                "DOCKING": ("正在对接充电桩...", "color: #f0ad4e;"),
-                "LEAVE_CHARGER": ("正在离开充电桩...", "color: #f0ad4e;"),
-                "CANCELLING": ("正在取消...", "color: #d9534f;"),
-                "ERROR": ("机器人异常", "color: #d9534f;"),
-                "CHARGING": ("正在充电...", "color: #9b59b6;"),
+    def _format_nav_status(self, res):
+        """将 /nav_state 响应转为显示文案与样式。"""
+        state = res.get('state', 'IDLE')
+        nav = res.get('navigation') or {}
+        phase = nav.get('phase', 'idle')
+        nav2_active = nav.get('nav2_active', False)
+        docking_status = res.get('docking_status')
+        charge_active = res.get('charge_signal_active', False)
+
+        status_map = {
+            "IDLE": ("空闲", "color: #5cb85c;"),
+            "WAITING_NAV2": ("正在激活导航服务...", "color: #f0ad4e;"),
+            "NAVIGATING": ("正在导航中...", "color: #5bc0de;"),
+            "DOCKING": ("正在对接充电桩...", "color: #f0ad4e;"),
+            "LEAVE_CHARGER": ("正在离开充电桩...", "color: #f0ad4e;"),
+            "CANCELLING": ("正在取消...", "color: #d9534f;"),
+            "ERROR": ("机器人异常", "color: #d9534f;"),
+            "CHARGING": ("正在充电...", "color: #9b59b6;"),
+        }
+
+        if state == "NAVIGATING":
+            if phase == "finalize":
+                return ("正在精对准...", "color: #5bc0de;")
+            if phase == "nav2" and not nav2_active:
+                return ("等待 Nav2 响应...", "color: #5bc0de;")
+            return status_map["NAVIGATING"]
+
+        if state == "DOCKING" and docking_status:
+            dock_labels = {
+                "APPROACHING": "正在接近充电桩...",
+                "ROTATING": "正在调整对接角度...",
+                "DOCKING": "正在对接充电桩...",
             }
-            
-            text, style = status_map.get(state, ("未知状态", "color: #aaaaaa;"))
-            
-            self.nav_status_label.setText(text)
-            self.nav_status_label.setStyleSheet(style)
-        else:
-            self.nav_status_label.setText("无法连接服务器")
-            self.nav_status_label.setStyleSheet("color: #d9534f;")
+            text = dock_labels.get(docking_status, status_map["DOCKING"][0])
+            return (text, status_map["DOCKING"][1])
+
+        if state == "CHARGING" or charge_active or docking_status == "CHARGING":
+            return status_map["CHARGING"]
+
+        return status_map.get(state, ("未知状态", "color: #aaaaaa;"))
+
+    def _apply_nav_status(self, text, style):
+        self._nav_status_cache = (text, style)
+        self.nav_status_label.setText(text)
+        self.nav_status_label.setStyleSheet(style)
+
+    def poll_navigation_state(self):
+        """从服务器获取当前导航状态；失败时保留上次成功状态。"""
+        try:
+            resp = requests.get(
+                f"{self.api_base_url}/nav_state",
+                timeout=self._nav_api_timeout,
+            )
+            if resp.status_code != 200:
+                return
+            text, style = self._format_nav_status(resp.json())
+            self._apply_nav_status(text, style)
+        except Exception:
+            # 短暂超时/繁忙时不改状态栏，继续显示上次真实状态
+            pass
 
     def update_logs(self):
         """从服务器获取最近日志并更新"""
@@ -1258,7 +1299,7 @@ class MapEditor(QMainWindow):
     def open_map(self):
         """打开YAML地图文件（保持原有逻辑）"""
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "打开地图文件", "", "YAML文件 (*.yaml)")
+            self, "打开地图文件", self.base_dir.rstrip(os.sep), "YAML文件 (*.yaml)")
         
         if file_path and file_path.endswith('.yaml'):
             self.file_name = os.path.splitext(os.path.basename(file_path))[0]
@@ -1266,7 +1307,6 @@ class MapEditor(QMainWindow):
             res = self.call_api('/change_map', data={'map_name': self.file_name})
             if res and res.get('error'):
                 QMessageBox.critical(self, "切换地图失败", f"{res.get('error')}")
-            self.load_points(file_path.replace('.yaml', '.json'))
     
     def update_map_display(self):
         """仅触发重绘，不修改原始地图，保留缩放状态"""
@@ -1305,8 +1345,13 @@ class MapEditor(QMainWindow):
             "</ul>"
             "<b>4. 连接与地图文件:</b>"
             "<ul>"
-            "   <li>界面地图优先来自 rosbridge 订阅的 <b>/map</b>（需机器人上 <b>rosbridge 9091</b> 与定位/map_server 在播）。在机器人本机运行时默认连 <b>192.168.42.1</b>；在电脑远程连机器人请执行：<code>ros2 run map_edit map_edit_node -- &lt;机器人IP&gt;</code> 或设置环境变量 <b>MAP_EDIT_ROSBRIDGE_HOST</b>。</li>"
-            "   <li>同时会尝试从 <b>ROBOT_MAP_DIR</b>（默认 ~/robot_xiaoxin_ws/maps）加载 <b>ROBOT_DEFAULT_MAP_STEM</b>.yaml/.pgm 作为底图（无 /map 时也能编辑）。文件名需与 stem 一致。</li>"
+            "   <li>通过 HTTP（端口 <b>2333</b>）与 rosbridge WebSocket（端口 <b>9091</b>）连接机器人；PC 版<b>无需安装 ROS2</b>。</li>"
+            "   <li>在顶部「机器人连接」输入 IP 后点击「连接」；PC 启动：<code>python -m map_edit_pc 192.168.42.1</code>；"
+            "机器人本机：<code>ros2 run map_edit map_edit_node</code>；远程：<code>ros2 run map_edit map_edit_node -- &lt;IP&gt;</code>。"
+            "环境变量：<b>MAP_EDIT_ROBOT_IP</b> / <b>MAP_EDIT_ROSBRIDGE_HOST</b>。</li>"
+            "   <li>界面地图优先来自 rosbridge 的 <b>/map</b>；同时从本地地图目录加载默认 yaml/pgm 作为底图"
+            "（PC 默认 <b>MAP_EDIT_HOME/maps</b>，机器人默认 <b>ROBOT_MAP_DIR</b> 或 ~/robot_xiaoxin_ws/maps）。</li>"
+            "   <li>PC 可从机器人同步地图：<code>./sync_maps_from_robot.sh</code></li>"
             "</ul>"
             "<b>5. 其他说明:</b>"
             "<ul>"
@@ -1433,7 +1478,7 @@ class MapEditor(QMainWindow):
         self.points_list.clear()
         if not file_path:
             file_path, _ = QFileDialog.getOpenFileName(
-            self, "打开点文件", "", "JSON文件 (*.json);;CSV文件 (*.csv)")
+                self, "打开点文件", self.base_dir.rstrip(os.sep), "JSON文件 (*.json);;CSV文件 (*.csv)")
             
         if file_path and file_path.endswith('.json'):
             try:
@@ -1536,18 +1581,18 @@ class MapEditor(QMainWindow):
 
 def main(args=None):
     app = QApplication(sys.argv)
-    
-    # 查找第一个不是以 '-' 开头的参数作为目标 IP (跳过程序名)
-    # 这样可以避开 --ros-args 等 ROS 内部参数
+
     target_ip = None
     for arg in sys.argv[1:]:
-        if not arg.startswith('-'):
+        if not arg.startswith("-"):
             target_ip = arg
-            print(f"DEBUG: Using command line IP: {target_ip}")
+            print(f"[map_edit] 使用命令行 IP: {target_ip}")
             break
-        
+
     editor = MapEditor(ip=target_ip)
     editor.show()
     sys.exit(app.exec_())
+
+
 if __name__ == "__main__":
     main()

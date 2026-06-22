@@ -142,7 +142,7 @@ controller_server:
     position_goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"  # 仅位置目标检查器
       stateful: True                       # 是否记忆已满足的轴
-      xy_goal_tolerance: 0.10              # 位置容差（米）
+      xy_goal_tolerance: 0.14              # 位置容差（米），Nav2 只负责到目标点附近
       yaw_goal_tolerance: 3.14             # 航向容差（弧度）
 
     precise_goal_checker:
@@ -151,36 +151,25 @@ controller_server:
       xy_goal_tolerance: 0.05              # 位置容差（米）
       yaw_goal_tolerance: 0.08             # 航向容差（弧度）
 
-    # 路径跟踪：RotationShim 外包 Regulated Pure Pursuit
+    # 路径跟踪：普通导航由 RPP 负责 XY，最终 yaw 由任务层原地对齐
     FollowPath:
-      primary_controller: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"  # 内层主控制器
-      plugin: "nav2_rotation_shim_controller::RotationShimController"  # 外层旋转垫片控制器
-      angular_dist_threshold: 1.00         # 进入原地旋转对准的路径角偏差阈值（弧度），减少途中频繁停转
-      angular_disengage_threshold: 0.45    # 退出旋转对准的角偏差阈值（弧度），减少停顿
-      forward_sampling_distance: 0.20      # 旋转前向前采样距离（米）
-      rotate_to_heading_angular_vel: 0.34  # 旋转对准角速度（rad/s）
-      max_angular_accel: 1.35              # 最大角加速度（rad/s²）
-      simulate_ahead_time: 1.0             # 开环仿真前瞻时间（秒）
-      rotate_to_goal_heading: false        # 普通任务点不强制终点朝向，避免靠墙点到达后卡在转向
-      rotate_to_path_heading: false        # 是否旋转对准路径切向（false 减少途中原地转）
-      closed_loop: false                   # 旋转垫片是否使用闭环速度控制
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"  # 路径跟踪控制器
 
-      # 室内巡航保留小幅提速；门口由居中辅助低速通过，避免高速触发保守碰撞预测
-      desired_linear_vel: 0.20             # 期望巡航线速度（m/s），先保证连续性
-      lookahead_dist: 0.50                 # 默认前瞻距离（米）
-      min_lookahead_dist: 0.30             # 最小前瞻距离（米）
-      max_lookahead_dist: 0.75             # 最大前瞻距离（米）
-      lookahead_time: 1.2                  # 速度缩放前瞻的时间系数（秒）
-      transform_tolerance: 0.3             # TF 查询超时容差（秒）
+      desired_linear_vel: 0.20             # 期望巡航线速度（m/s），提高普通路段速度
+      lookahead_dist: 0.85                 # 默认前瞻距离（米），拉长前瞻减少左右追线
+      min_lookahead_dist: 0.60             # 最小前瞻距离（米），避免直线段追得过近
+      max_lookahead_dist: 1.20             # 最大前瞻距离（米）
+      lookahead_time: 3.5                  # 速度缩放前瞻的时间系数（秒），0.20m/s 时约 0.70m 前瞻
+      transform_tolerance: 0.30            # TF 查询超时容差（秒）
       use_velocity_scaled_lookahead_dist: true  # 是否按速度缩放前瞻距离
       use_interpolation: true                # 路径点之间是否插值
       
-      # 接近目标时减速，提升到点准确性
-      min_approach_linear_velocity: 0.050  # 接近终点最小线速度（m/s），避免终点前挪不动
-      approach_velocity_scaling_dist: 0.50   # 开始按距离减速的半径（米），避免过早降速
+      # 只在最后一小段明显减速，避免普通行驶中线速度忽高忽低
+      min_approach_linear_velocity: 0.050  # 接近终点最小线速度（m/s）
+      approach_velocity_scaling_dist: 0.35 # 开始按距离减速的半径（米）
 
       # 保持 RPP 碰撞预测贴近近场门洞开口；此前 0.50m 投影碰撞视野在较宽门洞易误停
-      max_allowed_time_to_collision_up_to_carrot: 0.80  # 到前瞻点允许的最大碰撞时间（秒），降低靠墙点保守停滞
+      max_allowed_time_to_collision_up_to_carrot: 1.0   # 到前瞻点允许的最大碰撞时间（秒）
       use_collision_detection: true        # 是否启用基于代价地图的碰撞预测限速
 
       # 仅当两侧门框形成可通行中心线后，controller_server 才打开此开关；下游紧急前停仍有效
@@ -190,22 +179,23 @@ controller_server:
 
       use_regulated_linear_velocity_scaling: true   # 是否按曲率调节线速度
       use_cost_regulated_linear_velocity_scaling: true  # 是否按代价地图调节线速度
-      regulated_linear_scaling_min_radius: 0.70  # 曲率限速对应的最小转弯半径（米）
-      regulated_linear_scaling_min_speed: 0.060   # 曲率/代价限速后的最低线速度（m/s）
+      regulated_linear_scaling_min_radius: 0.45  # 曲率限速对应的最小转弯半径（米），减少轻微曲率降速
+      regulated_linear_scaling_min_speed: 0.080  # 曲率/代价限速后的最低线速度（m/s）
 
-      cost_scaling_dist: 0.35              # 代价限速开始作用的距离（米），避免离墙较近时长期低速
-      cost_scaling_gain: 0.70               # 代价限速增益，降低走走停停
+      cost_scaling_dist: 0.35              # 代价限速开始作用的距离（米），减少贴边代价导致的速度波动
+      cost_scaling_gain: 1.0               # 代价限速增益
       inflation_cost_scaling_factor: 3.0     # 膨胀代价缩放因子（与 costmap 一致）
 
 
       # 差速底盘建议禁止普通导航倒车，倒车只给充电流程
       allow_reversing: false
 
-      # 起步/终点角度修正
-      use_rotate_to_heading: false           # 内层 RPP 不再重复原地转向，由 RotationShim 统一处理
-      rotate_to_heading_min_angle: 0.45      # 触发 rotate-to-heading 的最小角偏差（弧度）
-      rotate_to_heading_angular_vel: 0.30
-      max_angular_accel: 0.90
+      # 起步角度修正；终点 yaw 由任务层 _direct_align_yaw 接管
+      use_rotate_to_heading: true            # 是否启用起步路径朝向修正
+      rotate_to_goal_heading: false          # 终点不由 RPP 原地旋转，避免到点前停转
+      rotate_to_heading_min_angle: 0.35      # 触发 rotate-to-heading 的最小角偏差（弧度）
+      rotate_to_heading_angular_vel: 0.20
+      max_angular_accel: 0.50
       #goal_rotation_mode_exit_tolerance_multiplier: 1.8  # 退出终点旋转模式的容差倍数
 
 local_costmap:

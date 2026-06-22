@@ -105,7 +105,9 @@ class FakeServer:
         self.single_approach_bearing_enabled = False
         self.go_home_behavior_tree = "go_home.xml"
         self.cmd_vel_pub = FakePublisher()
+        self.raw_cmd_vel_pub = FakePublisher()
         self.docking_bypass = False
+        self._docking_collision_bypass_active = False
         self.refine_called = False
         self.navigation_phase = None
         self.state = RobotState.NAVIGATING
@@ -114,8 +116,8 @@ class FakeServer:
         self.queue_self_localization_calls = []
         self.manual_relocalization_updates = []
         self.single_final_refine_distance = 0.05
-        self.single_final_accept_distance = 0.10
-        self.single_final_yaw_align_distance = 0.12
+        self.single_final_accept_distance = 0.14
+        self.single_final_yaw_align_distance = 0.14
         self.single_final_yaw_tolerance = 0.08
         self.single_final_refine_timeout = 1.0
         self.single_final_nav_wait_timeout = 0.5
@@ -164,6 +166,7 @@ class FakeServer:
 
     def _set_docking_collision_bypass(self, enabled, reason=""):
         self.docking_bypass = bool(enabled)
+        self._docking_collision_bypass_active = bool(enabled)
 
     def _is_home_tag(self, tag):
         if tag is None:
@@ -239,6 +242,49 @@ def test_prepare_home_docking_pose_skips_nav2_inside_direct_zone(monkeypatch):
     assert manager.navigator.cancel_count == 1
     assert manager.navigator.goals == []
     assert called["align"] == 1
+
+
+def test_docking_direct_cmd_uses_raw_cmd_vel_when_bypass_is_active():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server._set_docking_collision_bypass(True, "test")
+
+    manager._publish_direct_cmd(0.0, 0.12)
+
+    assert len(manager.server.cmd_vel_pub.messages) == 0
+    assert len(manager.server.raw_cmd_vel_pub.messages) == 1
+    assert manager.server.raw_cmd_vel_pub.messages[-1].angular.z == pytest_approx(0.12)
+
+
+def test_close_to_dock_facing_tag0_backs_away_before_turning(monkeypatch):
+    tag0 = {"x": 0.2495, "y": 0.0835, "theta": math.pi}
+    manager = make_manager((0.4345, 0.1245, 3.099))
+    manager.server.home_dock_back_in_line_align_attempts = 2
+    calls = []
+    ready_checks = {"count": 0}
+
+    def verify_ready(_pose, log=True):
+        ready_checks["count"] += 1
+        return ready_checks["count"] > 1
+
+    def fail_align(*_args, **_kwargs):
+        raise AssertionError("should back away before turning in tight dock zone")
+
+    def backup(distance, speed, label):
+        calls.append(("backup", distance, speed, label))
+        return True
+
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", verify_ready)
+    monkeypatch.setattr(manager, "_direct_align_yaw", fail_align)
+    monkeypatch.setattr(manager, "_direct_backup", backup)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep",
+        lambda _duration: None)
+
+    assert manager._direct_home_dock_align_from_any_pose(tag0) is True
+    assert calls
+    assert calls[0][0] == "backup"
+    assert calls[0][1] > 0.0
+    assert "escape" in calls[0][3]
 
 
 def test_appended_tag0_is_marked_as_home_landing():

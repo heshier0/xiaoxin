@@ -8,18 +8,21 @@
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="3" name="NavigateRecovery">
       <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="3.0">
-          <RecoveryNode number_of_retries="2" name="ComputePathToPose">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-	    <Sequence name="PlannerRecovery">
-              <ClearEntireCostmap name="ClearGlobalCostmap-Planner" service_name="global_costmap/clear_entirely_global_costmap"/>
-	      <Wait wait_duration="0.2" />
-	    </Sequence>
-          </RecoveryNode>
+        <RateController hz="1.0">
+          <Sequence name="ComputeAndSmoothPath">
+            <RecoveryNode number_of_retries="2" name="ComputePathToPose">
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+	      <Sequence name="PlannerRecovery">
+                <ClearEntireCostmap name="ClearGlobalCostmap-Planner" service_name="global_costmap/clear_entirely_global_costmap"/>
+	        <Wait wait_duration="0.2" />
+	      </Sequence>
+            </RecoveryNode>
+            <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother" max_smoothing_duration="0.4"/>
+          </Sequence>
         </RateController>
 
         <RecoveryNode number_of_retries="3" name="FollowPath">
-          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="precise_goal_checker"/>
+          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
 
 	  <Sequence name="ControllerRecovery">
             <ClearEntireCostmap name="ClearLocalCostmap-Controller" service_name="local_costmap/clear_entirely_local_costmap"/>

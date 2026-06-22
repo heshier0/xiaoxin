@@ -723,6 +723,12 @@ class NavigationTaskManager:
         cmd = Twist()
         cmd.linear.x = float(linear_x)
         cmd.angular.z = float(angular_z)
+        if (
+            bool(getattr(self.server, "_docking_collision_bypass_active", False)) and
+            getattr(self.server, "raw_cmd_vel_pub", None) is not None
+        ):
+            self.server.raw_cmd_vel_pub.publish(cmd)
+            return
         self.cmd_vel_pub.publish(cmd)
 
     def _stop_direct_cmd(self):
@@ -943,13 +949,23 @@ class NavigationTaskManager:
                 yaw_error)
 
             if longitudinal > -0.25:
+                move = min(0.12, max(0.0, longitudinal + standoff))
+                facing_tag_yaw = abs(self._normalize_angle(tag0_theta - yaw_now))
+                if move > 0.0 and facing_tag_yaw <= 0.35:
+                    logger.info(
+                        "Go-home dock escape: facing tag0 (yaw_err=%.3f); "
+                        "backing away before turn",
+                        facing_tag_yaw)
+                    if not self._direct_backup(
+                            move, 0.06, "Go-home dock escape from wall"):
+                        return False
+                    continue
                 if not self._direct_align_yaw(
                         back_yaw, 0.08, self.home_dock_back_in_align_timeout,
                         self.home_dock_back_in_align_min_speed,
                         self.home_dock_back_in_align_max_speed,
                         "Go-home dock escape yaw"):
                     return False
-                move = min(0.12, max(0.0, longitudinal + standoff))
                 if not self._direct_forward(move, 0.06, "Go-home dock escape from wall"):
                     return False
                 continue
