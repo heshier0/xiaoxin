@@ -25,7 +25,8 @@ from slam_control.site_paths import default_cartographer_map_prefix
 
 def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time', default='false')
-    cpu_affinity = LaunchConfiguration('cpu_affinity', default='1-4')
+    cpu_affinity = LaunchConfiguration('cpu_affinity', default='4')
+    wheel_ekf_cpu_affinity = LaunchConfiguration('wheel_ekf_cpu_affinity', default='1')
     wheel_base_m = LaunchConfiguration('wheel_base_m', default='0.298')
     foot_state_topic = LaunchConfiguration('foot_state_topic', default='/foot_state')
     launch_wheel_odometry_ekf = LaunchConfiguration(
@@ -43,6 +44,7 @@ def generate_launch_description():
             ('use_sim_time', use_sim_time),
             ('wheel_base_m', wheel_base_m),
             ('foot_state_topic', foot_state_topic),
+            ('cpu_affinity', wheel_ekf_cpu_affinity),
         ],
     )
 
@@ -118,7 +120,14 @@ def generate_launch_description():
             default_value=default_cartographer_map_prefix(),
             description='No extension; uses ROBOT_MAP_DIR + ROBOT_DEFAULT_MAP_STEM if unset env.',
         ),
-        DeclareLaunchArgument('cpu_affinity', default_value='1-4'),
+        DeclareLaunchArgument(
+            'cpu_affinity',
+            default_value='4',
+            description='CPU affinity for Cartographer; CPU1-4 are high-performance cores on the robot.'),
+        DeclareLaunchArgument(
+            'wheel_ekf_cpu_affinity',
+            default_value='1',
+            description='CPU affinity passed to wheel_odometry_ekf.launch.py.'),
         DeclareLaunchArgument(
             'wheel_base_m',
             default_value='0.298',

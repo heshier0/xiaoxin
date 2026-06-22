@@ -7,6 +7,7 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Bool
 
 
 class RotationSafetyFilter(Node):
@@ -19,6 +20,7 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('collision_cmd_topic', 'cmd_vel_collision')
         self.declare_parameter('output_cmd_topic', 'cmd_vel')
         self.declare_parameter('scan_topic', '/scan')
+        self.declare_parameter('docking_bypass_topic', '/docking_collision_bypass')
         self.declare_parameter('linear_epsilon', 0.012)
         self.declare_parameter('angular_epsilon', 0.03)
         self.declare_parameter('blocked_linear_epsilon', 0.01)
@@ -67,20 +69,23 @@ class RotationSafetyFilter(Node):
         self._last_scan_time = 0.0
         self._last_release_log = 0.0
         self._last_block_log = 0.0
+        self._docking_bypass = False
 
         raw_topic = self.get_parameter('raw_cmd_topic').value
         collision_topic = self.get_parameter('collision_cmd_topic').value
         output_topic = self.get_parameter('output_cmd_topic').value
         scan_topic = self.get_parameter('scan_topic').value
+        docking_bypass_topic = self.get_parameter('docking_bypass_topic').value
 
         self._pub = self.create_publisher(Twist, output_topic, 10)
         self.create_subscription(Twist, raw_topic, self._raw_cmd_cb, 10)
         self.create_subscription(Twist, collision_topic, self._collision_cmd_cb, 10)
         self.create_subscription(LaserScan, scan_topic, self._scan_cb, qos_profile_sensor_data)
+        self.create_subscription(Bool, docking_bypass_topic, self._docking_bypass_cb, 10)
 
         self.get_logger().info(
-            'rotation_safety_filter active: raw=%s collision=%s output=%s scan=%s'
-            % (raw_topic, collision_topic, output_topic, scan_topic))
+            'rotation_safety_filter active: raw=%s collision=%s output=%s scan=%s docking_bypass=%s'
+            % (raw_topic, collision_topic, output_topic, scan_topic, docking_bypass_topic))
 
     def _raw_cmd_cb(self, msg):
         with self._lock:
@@ -91,11 +96,27 @@ class RotationSafetyFilter(Node):
             self._last_scan = msg
             self._last_scan_time = time.monotonic()
 
+    def _docking_bypass_cb(self, msg):
+        with self._lock:
+            previous = self._docking_bypass
+            self._docking_bypass = bool(msg.data)
+        if previous != bool(msg.data):
+            self.get_logger().warn('docking_collision_bypass = %s' % str(bool(msg.data)).lower())
+
     def _collision_cmd_cb(self, collision_cmd):
         with self._lock:
             raw_cmd = self._last_raw_cmd
             scan = self._last_scan
             scan_age = time.monotonic() - self._last_scan_time
+            docking_bypass = self._docking_bypass
+
+        if docking_bypass and self._is_docking_bypass_command(raw_cmd):
+            self._pub.publish(raw_cmd)
+            self._log_throttled(
+                '_last_release_log',
+                'Released raw docking command under docking_collision_bypass: vx=%.3f wz=%.3f'
+                % (raw_cmd.linear.x, raw_cmd.angular.z))
+            return
 
         if not self._should_consider_release(raw_cmd, collision_cmd):
             self._pub.publish(collision_cmd)
@@ -116,6 +137,14 @@ class RotationSafetyFilter(Node):
             return
 
         self._publish_blocked(collision_cmd, 'rotation sweep occupied')
+
+    def _is_docking_bypass_command(self, raw_cmd):
+        reverse_or_rotate = (
+            raw_cmd.linear.x <= self.linear_epsilon and
+            (abs(raw_cmd.linear.x) >= self.linear_epsilon or
+             abs(raw_cmd.angular.z) >= self.angular_epsilon)
+        )
+        return reverse_or_rotate and abs(raw_cmd.linear.y) <= self.linear_epsilon
 
     def _should_consider_release(self, raw_cmd, collision_cmd):
         raw_linear = abs(raw_cmd.linear.x)

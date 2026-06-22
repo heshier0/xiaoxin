@@ -14,6 +14,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time')
     wheel_base_m = LaunchConfiguration('wheel_base_m')
     foot_state_topic = LaunchConfiguration('foot_state_topic')
+    cpu_affinity = LaunchConfiguration('cpu_affinity')
 
     slam_share = get_package_share_directory('slam_control')
     ekf_params = os.path.join(slam_share, 'params', 'ekf_odom.yaml')
@@ -22,6 +23,7 @@ def generate_launch_description():
         package='slam_control',
         executable='wheel_odom_from_foot',
         name='wheel_odom_from_foot',
+        prefix=['taskset -c ', cpu_affinity],
         output='screen',
         parameters=[{
             'use_sim_time': use_sim_time,
@@ -35,6 +37,7 @@ def generate_launch_description():
         package='slam_control',
         executable='imu_gyro_bias_filter',
         name='imu_gyro_bias_filter',
+        prefix=['taskset -c ', cpu_affinity],
         output='screen',
         parameters=[{
             'use_sim_time': use_sim_time,
@@ -48,6 +51,7 @@ def generate_launch_description():
         package='robot_localization',
         executable='ekf_node',
         name='ekf_filter_node',
+        prefix=['taskset -c ', cpu_affinity],
         output='screen',
         parameters=[
             ekf_params,
@@ -60,6 +64,10 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument(
+            'cpu_affinity',
+            default_value='1',
+            description='CPU affinity for wheel odometry, IMU filtering and EKF; CPU1-4 are high-performance cores on the robot.'),
         DeclareLaunchArgument(
             'wheel_base_m',
             default_value='0.298',

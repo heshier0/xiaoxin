@@ -1,12 +1,17 @@
 #pragma once
 
 #include "robot_unit/common.hpp"
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <vector>
 
 namespace unit {
 
-class RobotChest : IRobotUnit {
+class RobotChest : public IRobotUnit {
 public:
-    using IRobotUnit::IRobotUnit;
+    explicit RobotChest(std::shared_ptr<udp::UdpTransport> udp_transport);
+    ~RobotChest();
 
     struct ChestState {
         int32_t current_pos{0};
@@ -20,22 +25,24 @@ public:
         }
 
         bool completed() {
-            if ((updated_fields & 0x03) != 0x03) {
-                return false;
-            }
-            return true;
+            return (updated_fields & 0x03) == 0x03;
         }
     };
 
     void open();
     void close();
-
     void deal_upload_value(const std::vector<int16_t>& data);
+    void printStatus() const;
 
 private:
+    static constexpr int32_t DOOR_OPEN_POS = 0x1000;      // 开门目标位置 (4096)
+    static constexpr int32_t DOOR_CLOSE_POS = 0x012000;   // 关门目标位置 (73728)
+    
     std::mutex chest_state_mutex_;
     ChestState chest_state_;
-    //ChestStateCallback chest_cb_;
+    
+    std::atomic<bool> is_moving_{false};
+    std::atomic<int32_t> current_target_{0};
 };
 
 } // namespace unit

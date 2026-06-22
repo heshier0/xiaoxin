@@ -82,6 +82,7 @@ class NavigationTaskManager:
             server._start_bag_record(task_label=f"nav_{mode.lower()}")
             was_charging = (server._get_state() == self.RobotState.CHARGING)
             final_queue_goal = None
+            final_queue_waypoint = None
             if not server._ensure_undocked():
                 server._set_state(self.RobotState.IDLE)
                 nav_result = self.TaskResult.FAILED
@@ -142,11 +143,8 @@ class NavigationTaskManager:
                                 server.queue_start_skip_distance)
                     nav_result = self.TaskResult.SUCCEEDED
                     return
-                final_queue_goal = (
-                    prepared_waypoints[-1]['x'],
-                    prepared_waypoints[-1]['y'],
-                    prepared_waypoints[-1]['theta'],
-                )
+                final_queue_waypoint = prepared_waypoints[-1]
+                final_queue_goal = self._queue_goal_tuple(final_queue_waypoint)
                 nav_result = self._run_queue_waypoints_sequentially(prepared_waypoints)
 
             if (
@@ -176,13 +174,17 @@ class NavigationTaskManager:
                             goal_dist = server._distance_xy(
                                 x_now, y_now, float(data['x']), float(data['y']))
                             yaw_error = abs(server._normalize_angle(goal_theta - float(theta_now)))
+                            accept_distance = getattr(
+                                server,
+                                "single_final_accept_distance",
+                                server.single_final_refine_distance)
                             logger.error(
                                 "Single goal finalize failed (%s): dist=%.3f m yaw=%.3f rad "
                                 "(tol %.3f m / %.3f rad)",
                                 finalize_result,
                                 goal_dist,
                                 yaw_error,
-                                server.single_final_refine_distance,
+                                accept_distance,
                                 server.single_final_yaw_tolerance)
                             nav_result = self.TaskResult.FAILED
                 except Exception as e:
@@ -192,14 +194,37 @@ class NavigationTaskManager:
                 nav_result = self.TaskResult.CANCELED
 
             if (
+                mode == 'SINGLE' and
+                nav_result == self.TaskResult.SUCCEEDED and
+                server._get_state() != self.RobotState.CANCELLING
+            ):
+                goal_theta = server._normalize_angle(float(data.get('theta', 0.0)))
+                if not self._single_goal_pose_ready_for_self_localization(
+                        float(data['x']), float(data['y']), goal_theta):
+                    logger.error(
+                        "Single goal self-localization blocked because final pose is outside tolerance.")
+                    nav_result = self.TaskResult.FAILED
+                else:
+                    localized = server._post_goal_self_localize_after_single_goal(
+                        float(data['x']),
+                        float(data['y']),
+                        goal_theta)
+                    if not localized:
+                        if server._get_state() == self.RobotState.CANCELLING:
+                            nav_result = self.TaskResult.CANCELED
+                        else:
+                            logger.warning(
+                                "Single goal self-localization did not confirm; "
+                                "keeping navigation result as succeeded.")
+
+            if (
                 mode != 'SINGLE' and
                 nav_result == self.TaskResult.SUCCEEDED and
-                final_queue_goal is not None and
+                final_queue_waypoint is not None and
                 server.post_goal_refine_enabled and
                 server._get_state() != self.RobotState.CANCELLING
             ):
-                server._set_navigation_phase("finalize")
-                self._maybe_refine_queue_final_pose(final_queue_goal)
+                self._maybe_refine_queue_final_waypoint(final_queue_waypoint)
 
             if nav_result == self.TaskResult.FAILED and server._get_state() != self.RobotState.CANCELLING:
                 server._set_manual_relocalization_required(
@@ -242,12 +267,13 @@ class NavigationTaskManager:
 
             if nav_result == self.TaskResult.SUCCEEDED and server.docking_client:
                 server._set_state(self.RobotState.DOCKING)
-                if not self._ensure_home_docking_pose(pose):
-                    logger.error("Go-home pose changed before docking; refusing to reverse.")
+                if not self._verify_home_back_in_ready(pose):
+                    logger.error("Go-home back-in pose changed before docking; refusing to reverse.")
                     server._set_state(self.RobotState.IDLE)
                     return
-                if not server.docking_client.start_docking():
-                    logger.error("Failed to call /start_docking service.")
+                server._set_docking_collision_bypass(True, "go_home_dock_backin")
+                if not server.docking_client.start_docking_aligned():
+                    logger.error("Failed to call /start_docking_aligned service.")
                     server._set_state(self.RobotState.IDLE)
                     return
                 t0 = time.time()
@@ -270,6 +296,7 @@ class NavigationTaskManager:
             logger.exception("GoHome task error: %s", e)
             server._set_state(self.RobotState.IDLE)
         finally:
+            server._set_docking_collision_bypass(False, "go_home_finished")
             self.active.clear()
             server._stop_bag_record()
             if server._get_internal_state_value() != self.RobotState.CHARGING.value:
@@ -415,16 +442,49 @@ class NavigationTaskManager:
                     'x': home_x,
                     'y': home_y,
                     'theta': home_theta if home_theta is not None else final_waypoint['theta'],
-                    'tag': 'tag_0',
+                    'tag': '__home_landing__',
+                    'dock_tag': 'tag_0',
+                    'home_landing': True,
+                    'skip_yaw_finalize': self.queue_home_landing_skip_yaw,
+                    'skip_anchor': self.queue_home_landing_skip_anchor,
+                    'skip_final_refine': self.queue_home_landing_skip_final_refine,
                 })
                 logger.info(
-                    "Appended home pose tag_0 as final queue destination: home=(%.2f, %.2f, %.2f), total_goals=%d",
+                    "Appended home landing pose as final queue destination: "
+                    "home=(%.2f, %.2f, %.2f), total_goals=%d",
                     home_x, home_y, home_theta if home_theta is not None else 0.0, len(prepared)
                 )
 
         # Each tag's stored yaw is part of its task pose and completion check.
         # Route heading may guide travel, but must not replace that required yaw.
         return prepared
+
+    def _queue_goal_tuple(self, waypoint):
+        return (
+            float(waypoint['x']),
+            float(waypoint['y']),
+            float(waypoint['theta']),
+        )
+
+    def _is_home_landing_waypoint(self, idx, total, waypoint=None, tag=None):
+        if idx != total:
+            return False
+        if isinstance(waypoint, dict):
+            if waypoint.get('home_landing'):
+                return True
+            tag = waypoint.get('tag', tag)
+        return str(tag or '').strip().lower() in {'__home_landing__', 'tag0', 'tag_0'}
+
+    def _maybe_refine_queue_final_waypoint(self, waypoint):
+        if waypoint.get('skip_final_refine') or self._is_home_landing_waypoint(
+                1, 1, waypoint=waypoint):
+            logger.info(
+                "Queue final %s accepted as home landing; skip queue final pose refinement.",
+                waypoint.get('dock_tag') or waypoint.get('tag') or 'home_landing')
+            return
+
+        self._set_navigation_phase("finalize")
+        self._maybe_refine_queue_final_pose(self._queue_goal_tuple(waypoint))
 
     def _maybe_refine_queue_final_pose(self, final_goal):
         if not final_goal:
@@ -462,6 +522,35 @@ class NavigationTaskManager:
         if refine_result != self.TaskResult.SUCCEEDED:
             logger.warning("Queue final pose refinement did not succeed: %s", refine_result)
 
+    def _single_goal_pose_ready_for_self_localization(self, target_x, target_y, target_theta):
+        try:
+            x_now, y_now, theta_now = self.navigator.getCurrentPose()
+        except Exception as e:
+            logger.warning("Single goal self-localization guard failed to read pose: %s", e)
+            return False
+
+        dist = self._distance_xy(float(x_now), float(y_now), float(target_x), float(target_y))
+        yaw = abs(self._normalize_angle(float(target_theta) - float(theta_now)))
+        accept_distance = getattr(
+            self, "single_final_accept_distance", self.single_final_refine_distance)
+        ready = (
+            dist <= accept_distance and
+            yaw <= self.single_final_yaw_tolerance
+        )
+        if ready:
+            logger.info(
+                "Single goal self-localization guard passed: dist=%.3f m yaw=%.3f rad",
+                dist, yaw)
+        else:
+            logger.warning(
+                "Single goal self-localization skipped: final pose outside tolerance "
+                "dist=%.3f m yaw=%.3f rad (tol %.3f m / %.3f rad)",
+                dist,
+                yaw,
+                accept_distance,
+                self.single_final_yaw_tolerance)
+        return ready
+
     def _finalize_single_goal_pose(self, target_x, target_y, target_theta):
         """
         After Nav2 NavigateToPose succeeds, tighten XY first and then converge
@@ -470,6 +559,12 @@ class NavigationTaskManager:
         """
         deadline = time.time() + max(8.0, float(self.single_final_refine_timeout))
         stable_since = None
+        accept_distance = getattr(
+            self, "single_final_accept_distance", self.single_final_refine_distance)
+        yaw_align_distance = getattr(
+            self, "single_final_yaw_align_distance", accept_distance)
+        accept_distance = max(float(self.single_final_refine_distance), float(accept_distance))
+        yaw_align_distance = max(float(accept_distance), float(yaw_align_distance))
 
         while time.time() < deadline:
             if self._get_state() == self.RobotState.CANCELLING:
@@ -486,7 +581,7 @@ class NavigationTaskManager:
                     dist_now)
                 return self.TaskResult.FAILED
 
-            in_xy = dist_now <= self.single_final_refine_distance
+            in_xy = dist_now <= accept_distance
             in_yaw = yaw_now <= self.single_final_yaw_tolerance
 
             if in_xy and in_yaw:
@@ -500,7 +595,7 @@ class NavigationTaskManager:
                 time.sleep(0.12)
                 continue
 
-            if in_xy and yaw_now > self.single_final_yaw_tolerance:
+            if dist_now <= yaw_align_distance and yaw_now > self.single_final_yaw_tolerance:
                 aligned = self._direct_align_yaw(
                     float(target_theta),
                     self.single_final_yaw_tolerance,
@@ -513,7 +608,7 @@ class NavigationTaskManager:
                 dist_check = self._distance_xy(
                     float(x_check), float(y_check), float(target_x), float(target_y))
                 yaw_check = abs(self._normalize_angle(float(target_theta) - float(theta_check)))
-                if dist_check <= self.single_final_refine_distance and yaw_check <= self.single_final_yaw_tolerance:
+                if dist_check <= accept_distance and yaw_check <= self.single_final_yaw_tolerance:
                     logger.info(
                         "Single goal accepted after yaw alignment: "
                         "dist=%.3f m yaw=%.3f rad aligned=%s",
@@ -526,7 +621,7 @@ class NavigationTaskManager:
                     dist_check,
                     yaw_check,
                     aligned,
-                    self.single_final_refine_distance,
+                    accept_distance,
                     self.single_final_yaw_tolerance)
                 time.sleep(0.12)
                 continue
@@ -557,9 +652,16 @@ class NavigationTaskManager:
                         "dist=%.3f m yaw=%.3f rad (server tol %.3f m / %.3f rad)",
                         dist_check,
                         yaw_check,
-                        self.single_final_refine_distance,
+                        accept_distance,
                         self.single_final_yaw_tolerance)
-                    return self.TaskResult.SUCCEEDED
+                    if (
+                        dist_check <= accept_distance and
+                        yaw_check <= self.single_final_yaw_tolerance
+                    ):
+                        return self.TaskResult.SUCCEEDED
+                    logger.warning(
+                        "Single goal Nav2 final-goal success is outside tolerance; "
+                        "continuing finalize instead of accepting target pose.")
                 if nav_wait != self.TaskResult.SUCCEEDED:
                     logger.warning(
                         "Single goal XY tighten Nav2 finished with %s; re-measuring pose",
@@ -598,7 +700,7 @@ class NavigationTaskManager:
             float(self.single_final_refine_timeout),
             d_end,
             y_end_err,
-            self.single_final_refine_distance,
+            accept_distance,
             self.single_final_yaw_tolerance)
         self._stop_direct_cmd()
         return self.TaskResult.FAILED
@@ -707,6 +809,200 @@ class NavigationTaskManager:
             self.home_dock_back_in_align_max_speed,
             "Go-home back-in docking yaw")
 
+    def _ensure_nav2_idle(self, context, timeout_sec=3.0):
+        try:
+            self.navigator.cancelTask()
+        except Exception as e:
+            logger.warning("%s: cancelTask failed while entering direct docking: %s", context, e)
+        get_motion_snapshot = getattr(self.server, "_get_motion_snapshot", None)
+        if get_motion_snapshot is None:
+            return True
+        deadline = time.time() + max(0.0, float(timeout_sec))
+        while time.time() < deadline:
+            motion = get_motion_snapshot()
+            if not motion["motion_action_active"] and not motion["cmd_vel_active"]:
+                return True
+            time.sleep(0.1)
+        logger.warning("%s: Nav2/direct cmd still settling; continuing with docking takeover", context)
+        return True
+
+    def _direct_drive_distance(self, distance, speed, label):
+        distance = max(0.0, float(distance))
+        speed = float(speed)
+        if distance <= 1e-3:
+            return True
+
+        start_x, start_y, _ = self.navigator.getCurrentPose()
+        timeout = max(1.5, distance / max(0.01, abs(speed)) + 1.0)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._get_state() == self.RobotState.CANCELLING:
+                self._stop_direct_cmd()
+                return False
+            x_now, y_now, _ = self.navigator.getCurrentPose()
+            moved = self._distance_xy(start_x, start_y, x_now, y_now)
+            if moved >= distance:
+                self._stop_direct_cmd()
+                logger.info("%s direct move verified: %.3f/%.3f m", label, moved, distance)
+                return True
+            self._publish_direct_cmd(speed, 0.0)
+            time.sleep(0.1)
+
+        self._stop_direct_cmd()
+        logger.error("%s direct move timed out after %.3f m target", label, distance)
+        return False
+
+    def _direct_forward(self, distance, speed, label):
+        return self._direct_drive_distance(distance, abs(float(speed)), label)
+
+    def _direct_backup(self, distance, speed, label):
+        return self._direct_drive_distance(distance, -abs(float(speed)), label)
+
+    def _home_back_in_yaw(self, tag0_theta):
+        return self._normalize_angle(float(tag0_theta) + math.pi)
+
+    def _home_back_in_staging_pose(self, pose, standoff=None):
+        tag0_x = float(pose['x'])
+        tag0_y = float(pose['y'])
+        tag0_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+        distance = self.home_dock_back_in_standoff if standoff is None else float(standoff)
+        sx = tag0_x - math.cos(tag0_theta) * distance
+        sy = tag0_y - math.sin(tag0_theta) * distance
+        return sx, sy, self._home_back_in_yaw(tag0_theta)
+
+    def _home_dock_frame_error(self, current_x, current_y, current_theta, pose):
+        tag0_x = float(pose['x'])
+        tag0_y = float(pose['y'])
+        tag0_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+        dx = float(current_x) - tag0_x
+        dy = float(current_y) - tag0_y
+        ux = math.cos(tag0_theta)
+        uy = math.sin(tag0_theta)
+        vx = -math.sin(tag0_theta)
+        vy = math.cos(tag0_theta)
+        longitudinal = dx * ux + dy * uy
+        lateral = dx * vx + dy * vy
+        yaw_error = abs(self._normalize_angle(self._home_back_in_yaw(tag0_theta) - float(current_theta)))
+        return longitudinal, lateral, yaw_error
+
+    def _go_home_dist_to_tag(self, pose):
+        current_x, current_y, _ = self.navigator.getCurrentPose()
+        return self._distance_xy(current_x, current_y, float(pose['x']), float(pose['y']))
+
+    def _verify_home_back_in_ready(self, pose, log=True):
+        current_x, current_y, current_theta = self.navigator.getCurrentPose()
+        longitudinal, lateral, yaw_error = self._home_dock_frame_error(
+            current_x, current_y, current_theta, pose)
+        desired_longitudinal = -self.home_dock_back_in_standoff
+        lon_error = longitudinal - desired_longitudinal
+        ready = (
+            abs(lon_error) <= self.home_dock_back_in_standoff_tolerance and
+            abs(lateral) <= self.home_dock_back_in_y_tolerance and
+            yaw_error <= self.home_dock_back_in_yaw_tolerance
+        )
+        if log:
+            logger.info(
+                "Go-home back-in ready=%s: longitudinal=%.3f target=%.3f lateral=%.3f "
+                "yaw=%.3f (tol lon %.3f / lateral %.3f / yaw %.3f)",
+                ready,
+                longitudinal,
+                desired_longitudinal,
+                lateral,
+                yaw_error,
+                self.home_dock_back_in_standoff_tolerance,
+                self.home_dock_back_in_y_tolerance,
+                self.home_dock_back_in_yaw_tolerance)
+        return ready
+
+    def _direct_home_dock_align_from_any_pose(self, pose):
+        tag0_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+        back_yaw = self._home_back_in_yaw(tag0_theta)
+        standoff = self.home_dock_back_in_standoff
+
+        for attempt in range(1, self.home_dock_back_in_line_align_attempts + 1):
+            if self._get_state() == self.RobotState.CANCELLING:
+                self._stop_direct_cmd()
+                return False
+
+            x_now, y_now, yaw_now = self.navigator.getCurrentPose()
+            longitudinal, lateral, yaw_error = self._home_dock_frame_error(
+                x_now, y_now, yaw_now, pose)
+            lon_err = longitudinal + standoff
+
+            if self._verify_home_back_in_ready(pose, log=True):
+                return True
+
+            logger.info(
+                "Go-home direct dock align %d/%d: longitudinal=%.3f lon_err=%.3f "
+                "lateral=%.3f yaw=%.3f",
+                attempt,
+                self.home_dock_back_in_line_align_attempts,
+                longitudinal,
+                lon_err,
+                lateral,
+                yaw_error)
+
+            if longitudinal > -0.25:
+                if not self._direct_align_yaw(
+                        back_yaw, 0.08, self.home_dock_back_in_align_timeout,
+                        self.home_dock_back_in_align_min_speed,
+                        self.home_dock_back_in_align_max_speed,
+                        "Go-home dock escape yaw"):
+                    return False
+                move = min(0.12, max(0.0, longitudinal + standoff))
+                if not self._direct_forward(move, 0.06, "Go-home dock escape from wall"):
+                    return False
+                continue
+
+            if abs(lateral) > self.home_dock_back_in_y_tolerance:
+                lateral_heading = (
+                    tag0_theta - math.pi / 2.0
+                    if lateral > 0.0
+                    else tag0_theta + math.pi / 2.0
+                )
+                if not self._direct_align_yaw(
+                        self._normalize_angle(lateral_heading), 0.10,
+                        self.home_dock_back_in_align_timeout,
+                        self.home_dock_back_in_align_min_speed,
+                        self.home_dock_back_in_align_max_speed,
+                        "Go-home dock lateral yaw"):
+                    return False
+                move = min(self.home_dock_back_in_y_direct_step, abs(lateral))
+                move = min(move, self.home_dock_back_in_y_direct_max)
+                if not self._direct_forward(move, 0.05, "Go-home dock lateral trim"):
+                    return False
+                continue
+
+            if abs(lon_err) > self.home_dock_back_in_standoff_tolerance:
+                if not self._direct_align_yaw(
+                        back_yaw, 0.08, self.home_dock_back_in_align_timeout,
+                        self.home_dock_back_in_align_min_speed,
+                        self.home_dock_back_in_align_max_speed,
+                        "Go-home dock longitudinal yaw"):
+                    return False
+                move = min(0.08, abs(lon_err))
+                if lon_err > 0.0:
+                    if not self._direct_forward(move, 0.06, "Go-home dock longitudinal away"):
+                        return False
+                else:
+                    if not self._direct_backup(move, 0.05, "Go-home dock longitudinal toward"):
+                        return False
+                continue
+
+            if yaw_error > self.home_dock_back_in_yaw_tolerance:
+                if not self._direct_align_yaw(
+                        back_yaw, self.home_dock_back_in_yaw_tolerance,
+                        self.home_dock_back_in_align_timeout,
+                        self.home_dock_back_in_align_min_speed,
+                        self.home_dock_back_in_align_max_speed,
+                        "Go-home dock final back-in yaw"):
+                    return False
+                continue
+
+        logger.error("Direct home dock alignment failed after %d attempts",
+                     self.home_dock_back_in_line_align_attempts)
+        return False
+
     def _home_dock_pose_error(self, current_x, current_y, current_theta, target_x, target_y, target_theta):
         dx = float(current_x) - float(target_x)
         dy = float(current_y) - float(target_y)
@@ -740,6 +1036,21 @@ class NavigationTaskManager:
         approach_x, approach_y, approach_theta = self._home_dock_approach_pose(pose)
         attempts = self.home_dock_approach_retries + 1 if self.home_dock_approach_enabled else 1
 
+        dist_to_tag = self._go_home_dist_to_tag(pose)
+        if dist_to_tag <= self.home_dock_direct_control_radius:
+            logger.info(
+                "Go-home enters direct docking zone: dist=%.3f <= %.3f; "
+                "Nav2 will not be used near charger",
+                dist_to_tag,
+                self.home_dock_direct_control_radius)
+            self._ensure_nav2_idle("go_home_direct_zone", timeout_sec=3.0)
+            self.server._set_docking_collision_bypass(True, "go_home_direct_zone")
+            if self._direct_home_dock_align_from_any_pose(pose):
+                return self.TaskResult.SUCCEEDED
+            logger.error(
+                "Direct home dock alignment failed in charger zone; not falling back to Nav2")
+            return self.TaskResult.FAILED
+
         for attempt in range(1, attempts + 1):
             if self._get_state() == self.RobotState.CANCELLING:
                 self.navigator.cancelTask()
@@ -770,33 +1081,14 @@ class NavigationTaskManager:
                         return self.TaskResult.FAILED
                     continue
 
-            logger.info(
-                "Go-home docking final approach %d/%d: target=(%.2f, %.2f, %.2f)",
-                attempt, attempts, target_x, target_y, target_theta)
-            if not self.navigator.goToPoseByPoint(
-                    target_x, target_y, target_theta,
-                    behavior_tree=self.go_home_behavior_tree):
-                logger.error("Go-home docking final goal was rejected by Nav2.")
-                return self.TaskResult.FAILED
-            final_result = self._wait_current_task_result(
-                f"go_home_docking_final_{attempt}",
-                timeout_sec=self.home_dock_final_timeout)
-            if final_result == self.TaskResult.CANCELED:
-                return self.TaskResult.CANCELED
-            if final_result != self.TaskResult.SUCCEEDED:
-                logger.warning(
-                    "Go-home docking final approach %d/%d did not succeed: %s",
-                    attempt, attempts, final_result)
-                if attempt >= attempts:
-                    return self.TaskResult.FAILED
-                continue
-
-            if self._ensure_home_docking_pose(pose):
+            self._ensure_nav2_idle(f"go_home_virtual_approach_{attempt}_handoff", timeout_sec=3.0)
+            self.server._set_docking_collision_bypass(True, "go_home_direct_align")
+            if self._direct_home_dock_align_from_any_pose(pose):
                 return self.TaskResult.SUCCEEDED
 
             if attempt < attempts:
                 logger.warning(
-                    "Go-home docking pose still outside tolerance after final approach %d/%d; "
+                    "Go-home direct docking align failed after virtual approach %d/%d; "
                     "returning to virtual approach and retrying.",
                     attempt, attempts)
 
@@ -1163,11 +1455,32 @@ class NavigationTaskManager:
             idx, total, tag or f"waypoint_{idx}", attempt, result, elapsed,
             recovery_count, self.queue_nav2_failure_max_recoveries)
 
-    def _finalize_queue_segment_pose(self, idx, total, target_x, target_y, target_theta, tag=None):
+    def _finalize_queue_segment_pose(
+            self, idx, total, target_x, target_y, target_theta, tag=None, waypoint=None):
         """
         Nav2 may report success after XY-only convergence. Hold each queue segment
         until commanded XY and yaw are both within tolerance before advancing.
         """
+        if (
+            self._is_home_landing_waypoint(idx, total, waypoint=waypoint, tag=tag) and
+            (waypoint or {}).get('skip_yaw_finalize', self.queue_home_landing_skip_yaw)
+        ):
+            x_now, y_now, _ = self.navigator.getCurrentPose()
+            dist = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
+            if dist <= self.queue_home_landing_tolerance:
+                logger.info(
+                    "Queue final tag_0 accepted as home landing: "
+                    "dist=%.3fm <= %.3fm; skip yaw finalize",
+                    dist,
+                    self.queue_home_landing_tolerance)
+                self._stop_direct_cmd()
+                return self.TaskResult.SUCCEEDED
+            logger.warning(
+                "Queue final tag_0 home landing still far: "
+                "dist=%.3fm > %.3fm; fallback to normal finalize",
+                dist,
+                self.queue_home_landing_tolerance)
+
         if not self.queue_segment_finalize_enabled:
             return self._verify_queue_segment_arrival(
                 idx, total, target_x, target_y, target_theta, tag=tag)
@@ -1318,6 +1631,18 @@ class NavigationTaskManager:
             self._mark_pose_untrusted(
                 f"queue_segment_{idx}_finalize_timeout: {dist_end:.2f}m from {tag_label}")
         return self.TaskResult.FAILED
+
+    def _maybe_anchor_queue_segment_pose(
+            self, idx, total, target_x, target_y, target_theta, tag=None, waypoint=None):
+        if (
+            self._is_home_landing_waypoint(idx, total, waypoint=waypoint, tag=tag) and
+            (waypoint or {}).get('skip_anchor', self.queue_home_landing_skip_anchor)
+        ):
+            logger.info(
+                "Queue final tag_0 is home landing; skip anchor until charging is confirmed.")
+            return True
+        return self.server._post_goal_self_localize_after_queue_segment(
+            idx, total, target_x, target_y, target_theta, tag=tag)
 
     def _verify_queue_segment_xy_arrival(self, idx, total, target_x, target_y, tag=None):
         """After Nav2 success, reject only large XY drift; yaw is handled in finalize."""
@@ -1914,7 +2239,7 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             finalize_result = self._finalize_queue_segment_pose(
-                idx, total, x, y, theta, tag=tag)
+                idx, total, x, y, theta, tag=tag, waypoint=waypoint)
             if finalize_result != self.TaskResult.SUCCEEDED:
                 consecutive_failures += 1
                 if self._queue_skip_or_fail_segment(
@@ -1927,7 +2252,7 @@ class NavigationTaskManager:
                 return finalize_result
 
             if not self._maybe_anchor_queue_segment_pose(
-                    idx, total, x, y, theta, tag=tag):
+                    idx, total, x, y, theta, tag=tag, waypoint=waypoint):
                 consecutive_failures += 1
                 if self._queue_skip_or_fail_segment(
                         idx, total, waypoint, self.TaskResult.FAILED, summary,

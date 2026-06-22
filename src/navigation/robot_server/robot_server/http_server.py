@@ -19,7 +19,7 @@ import math
 import rclpy
 from rclpy.node import Node
 from std_srvs.srv import Empty
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
@@ -84,6 +84,11 @@ QUEUE_START_SKIP_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_SKIP_DISTANC
 QUEUE_HEADING_MIN_SEGMENT = float(os.environ.get("ROBOT_QUEUE_HEADING_MIN_SEGMENT", "0.10"))
 QUEUE_HOME_PROXIMITY_DISTANCE = float(os.environ.get("ROBOT_QUEUE_HOME_PROXIMITY_DISTANCE", "0.45"))
 QUEUE_HOME_YAW_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_HOME_YAW_TOLERANCE", "0.75"))
+QUEUE_HOME_LANDING_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_HOME_LANDING_TOLERANCE", "0.25"))
+QUEUE_HOME_LANDING_SKIP_YAW = _env_flag("ROBOT_QUEUE_HOME_LANDING_SKIP_YAW", "true")
+QUEUE_HOME_LANDING_SKIP_ANCHOR = _env_flag("ROBOT_QUEUE_HOME_LANDING_SKIP_ANCHOR", "true")
+QUEUE_HOME_LANDING_SKIP_FINAL_REFINE = _env_flag(
+    "ROBOT_QUEUE_HOME_LANDING_SKIP_FINAL_REFINE", "true")
 QUEUE_DEPARTURE_ENABLED = _env_flag("ROBOT_QUEUE_DEPARTURE_ENABLED", "false")
 QUEUE_DEPARTURE_DISTANCE = float(os.environ.get("ROBOT_QUEUE_DEPARTURE_DISTANCE", "0.45"))
 QUEUE_DEPARTURE_MIN_DISTANCE = float(os.environ.get("ROBOT_QUEUE_DEPARTURE_MIN_DISTANCE", "0.15"))
@@ -110,6 +115,9 @@ QUEUE_SEGMENT_ANCHOR_ENABLED = _env_flag("ROBOT_QUEUE_SEGMENT_ANCHOR_ENABLED", "
 QUEUE_SEGMENT_ANCHOR_MIN_SCORE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_MIN_SCORE", "80.0"))
 QUEUE_SEGMENT_ANCHOR_STABLE_SEC = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_STABLE_SEC", "0.4"))
 QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT", "3.0"))
+POST_GOAL_SELF_LOCALIZATION_ENABLED = _env_flag("ROBOT_POST_GOAL_SELF_LOCALIZATION_ENABLED", "true")
+POST_GOAL_SELF_LOCALIZATION_TIMEOUT = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_TIMEOUT", "3.0"))
+POST_GOAL_SELF_LOCALIZATION_STABLE_SEC = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_STABLE_SEC", "0.4"))
 QUEUE_START_MAX_GOAL_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_MAX_GOAL_DISTANCE", "1.20"))
 QUEUE_START_GOAL_DISTANCE_WARN_ONLY = _env_flag("ROBOT_QUEUE_START_GOAL_DISTANCE_WARN_ONLY", "true")
 QUEUE_STUCK_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_RECOVERY_ENABLED", "true")
@@ -157,6 +165,8 @@ SINGLE_NARROW_SAMPLE_STEP = float(os.environ.get("ROBOT_SINGLE_NARROW_SAMPLE_STE
 SINGLE_NARROW_MIN_SUBGOAL_SPACING = float(os.environ.get("ROBOT_SINGLE_NARROW_MIN_SUBGOAL_SPACING", "0.35"))
 SINGLE_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_TOLERANCE", "0.08"))
 SINGLE_FINAL_REFINE_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_DISTANCE", "0.05"))
+SINGLE_FINAL_ACCEPT_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_ACCEPT_DISTANCE", "0.10"))
+SINGLE_FINAL_YAW_ALIGN_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_ALIGN_DISTANCE", "0.12"))
 SINGLE_FINAL_REFINE_TIMEOUT = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_TIMEOUT", "70.0"))
 SINGLE_FINAL_STABLE_HOLD_SEC = float(os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
 SINGLE_FINAL_YAW_DEADBAND = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_DEADBAND", "0.03"))
@@ -228,8 +238,19 @@ HOME_DOCK_REFINE_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_REFINE_TIMEOUT"
 HOME_DOCK_DIRECT_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_TIMEOUT", "12.0"))
 HOME_DOCK_DIRECT_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MIN_SPEED", "0.035"))
 HOME_DOCK_DIRECT_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MAX_SPEED", "0.18"))
+HOME_DOCK_DIRECT_CONTROL_RADIUS = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_CONTROL_RADIUS", "1.20"))
+HOME_DOCK_BACK_IN_STANDOFF = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_STANDOFF", "0.45"))
+HOME_DOCK_BACK_IN_STANDOFF_TOLERANCE = float(
+    os.environ.get("ROBOT_HOME_DOCK_BACK_IN_STANDOFF_TOLERANCE", "0.05"))
+HOME_DOCK_BACK_IN_Y_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_TOLERANCE", "0.035"))
+HOME_DOCK_BACK_IN_Y_RETRIM_TOLERANCE = float(
+    os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_RETRIM_TOLERANCE", "0.050"))
+HOME_DOCK_BACK_IN_Y_DIRECT_STEP = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_DIRECT_STEP", "0.025"))
+HOME_DOCK_BACK_IN_Y_DIRECT_MAX = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_DIRECT_MAX", "0.35"))
+HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS = int(
+    os.environ.get("ROBOT_HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS", "25"))
 HOME_DOCK_APPROACH_ENABLED = _env_flag("ROBOT_HOME_DOCK_APPROACH_ENABLED", "true")
-HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "0.55"))
+HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "0.80"))
 HOME_DOCK_APPROACH_RETRIES = int(os.environ.get("ROBOT_HOME_DOCK_APPROACH_RETRIES", "2"))
 HOME_DOCK_APPROACH_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_TIMEOUT", "90.0"))
 HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "60.0"))
@@ -332,6 +353,9 @@ class NavigationServer:
         self.executor = MultiThreadedExecutor()
         self.executor.add_node(self.navigator)
         self.cmd_vel_pub = self.navigator.create_publisher(Twist, DIRECT_CMD_TOPIC, 10)
+        self.docking_collision_bypass_pub = self.navigator.create_publisher(
+            Bool, '/docking_collision_bypass', 10)
+        self._docking_collision_bypass_active = False
         logger.info("Direct finalize cmd_vel publisher uses %s", DIRECT_CMD_TOPIC)
         self._setup_motion_state_subscriptions()
         self._setup_scan_subscription()
@@ -362,6 +386,10 @@ class NavigationServer:
         self.queue_heading_min_segment = QUEUE_HEADING_MIN_SEGMENT
         self.queue_home_proximity_distance = QUEUE_HOME_PROXIMITY_DISTANCE
         self.queue_home_yaw_tolerance = QUEUE_HOME_YAW_TOLERANCE
+        self.queue_home_landing_tolerance = max(0.02, QUEUE_HOME_LANDING_TOLERANCE)
+        self.queue_home_landing_skip_yaw = QUEUE_HOME_LANDING_SKIP_YAW
+        self.queue_home_landing_skip_anchor = QUEUE_HOME_LANDING_SKIP_ANCHOR
+        self.queue_home_landing_skip_final_refine = QUEUE_HOME_LANDING_SKIP_FINAL_REFINE
         self.queue_departure_enabled = QUEUE_DEPARTURE_ENABLED
         self.queue_departure_distance = QUEUE_DEPARTURE_DISTANCE
         self.queue_departure_min_distance = QUEUE_DEPARTURE_MIN_DISTANCE
@@ -388,6 +416,9 @@ class NavigationServer:
         self.queue_segment_anchor_min_score = max(0.0, QUEUE_SEGMENT_ANCHOR_MIN_SCORE)
         self.queue_segment_anchor_stable_sec = max(0.0, QUEUE_SEGMENT_ANCHOR_STABLE_SEC)
         self.queue_segment_anchor_pose_timeout = max(0.5, QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT)
+        self.post_goal_self_localization_enabled = POST_GOAL_SELF_LOCALIZATION_ENABLED
+        self.post_goal_self_localization_timeout = max(0.5, POST_GOAL_SELF_LOCALIZATION_TIMEOUT)
+        self.post_goal_self_localization_stable_sec = max(0.0, POST_GOAL_SELF_LOCALIZATION_STABLE_SEC)
         self.queue_start_max_goal_distance = max(0.20, QUEUE_START_MAX_GOAL_DISTANCE)
         self.queue_start_goal_distance_warn_only = QUEUE_START_GOAL_DISTANCE_WARN_ONLY
         self.queue_stuck_recovery_enabled = QUEUE_STUCK_RECOVERY_ENABLED
@@ -438,6 +469,10 @@ class NavigationServer:
         self.single_narrow_min_subgoal_spacing = SINGLE_NARROW_MIN_SUBGOAL_SPACING
         self.single_final_yaw_tolerance = SINGLE_FINAL_YAW_TOLERANCE
         self.single_final_refine_distance = SINGLE_FINAL_REFINE_DISTANCE
+        self.single_final_accept_distance = max(
+            self.single_final_refine_distance, SINGLE_FINAL_ACCEPT_DISTANCE)
+        self.single_final_yaw_align_distance = max(
+            self.single_final_accept_distance, SINGLE_FINAL_YAW_ALIGN_DISTANCE)
         self.single_final_refine_timeout = SINGLE_FINAL_REFINE_TIMEOUT
         self.single_approach_bearing_enabled = SINGLE_APPROACH_BEARING_ENABLED
         self.single_final_use_nav2_spin = SINGLE_FINAL_USE_NAV2_SPIN
@@ -484,6 +519,16 @@ class NavigationServer:
         self.home_dock_direct_align_timeout = HOME_DOCK_DIRECT_ALIGN_TIMEOUT
         self.home_dock_direct_align_min_speed = HOME_DOCK_DIRECT_ALIGN_MIN_SPEED
         self.home_dock_direct_align_max_speed = HOME_DOCK_DIRECT_ALIGN_MAX_SPEED
+        self.home_dock_direct_control_radius = max(0.05, HOME_DOCK_DIRECT_CONTROL_RADIUS)
+        self.home_dock_back_in_standoff = max(0.05, HOME_DOCK_BACK_IN_STANDOFF)
+        self.home_dock_back_in_standoff_tolerance = max(0.01, HOME_DOCK_BACK_IN_STANDOFF_TOLERANCE)
+        self.home_dock_back_in_y_tolerance = max(0.005, HOME_DOCK_BACK_IN_Y_TOLERANCE)
+        self.home_dock_back_in_y_retrim_tolerance = max(
+            self.home_dock_back_in_y_tolerance,
+            HOME_DOCK_BACK_IN_Y_RETRIM_TOLERANCE)
+        self.home_dock_back_in_y_direct_step = max(0.005, HOME_DOCK_BACK_IN_Y_DIRECT_STEP)
+        self.home_dock_back_in_y_direct_max = max(0.02, HOME_DOCK_BACK_IN_Y_DIRECT_MAX)
+        self.home_dock_back_in_line_align_attempts = max(1, HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS)
         self.home_dock_approach_enabled = HOME_DOCK_APPROACH_ENABLED
         self.home_dock_approach_distance = HOME_DOCK_APPROACH_DISTANCE
         self.home_dock_approach_retries = max(0, HOME_DOCK_APPROACH_RETRIES)
@@ -1630,6 +1675,21 @@ class NavigationServer:
             "cmd_vel": {"linear_x": linear, "angular_z": angular},
         }
 
+    def _set_docking_collision_bypass(self, enabled, reason=""):
+        enabled = bool(enabled)
+        if self._docking_collision_bypass_active == enabled:
+            return
+        self._docking_collision_bypass_active = enabled
+        msg = Bool()
+        msg.data = enabled
+        for _ in range(3):
+            self.docking_collision_bypass_pub.publish(msg)
+            time.sleep(0.02)
+        logger.warning(
+            "docking_collision_bypass = %s%s",
+            str(enabled).lower(),
+            f" ({reason})" if reason else "")
+
     def _set_state(self, state: RobotState):
         if state == RobotState.ERROR:
             motion = self._get_motion_snapshot()
@@ -1892,9 +1952,82 @@ class NavigationServer:
             best, threshold)
         return False
 
-    def _maybe_anchor_queue_segment_pose(self, idx, total, target_x, target_y, target_theta, tag=None):
-        """Re-seed Cartographer at the tag pose after verified segment finalize."""
+    def _post_goal_self_localize_after_single_goal(self, target_x, target_y, target_theta):
+        """Re-seed Cartographer at a verified single-goal pose."""
+        if not self.post_goal_self_localization_enabled:
+            logger.info("Single goal self-localization skipped: disabled")
+            return True
+
+        target_x = float(target_x)
+        target_y = float(target_y)
+        target_theta = self._normalize_angle(float(target_theta))
+        try:
+            x_now, y_now, theta_now = self.navigator.getCurrentPose()
+            dist = self._distance_xy(x_now, y_now, target_x, target_y)
+            yaw = abs(self._normalize_angle(target_theta - theta_now))
+            accept_distance = getattr(
+                self, "single_final_accept_distance", self.single_final_refine_distance)
+            if (
+                dist > accept_distance or
+                yaw > self.single_final_yaw_tolerance
+            ):
+                logger.warning(
+                    "Single goal self-localization skipped before initialpose publish: "
+                    "current=(%.3f, %.3f, %.3f) target=(%.3f, %.3f, %.3f) "
+                    "error=(%.3f m, %.3f rad) tol=(%.3f m, %.3f rad)",
+                    x_now,
+                    y_now,
+                    theta_now,
+                    target_x,
+                    target_y,
+                    target_theta,
+                    dist,
+                    yaw,
+                    accept_distance,
+                    self.single_final_yaw_tolerance)
+                return False
+        except Exception as e:
+            logger.warning("Single goal self-localization skipped: failed to read current pose: %s", e)
+            return False
+
+        if not self._wait_initialpose_subscriber(timeout_sec=1.0):
+            logger.warning(
+                "Single goal self-localization skipped: initialpose subscriber unavailable")
+            return True
+
+        logger.info(
+            "Single goal self-localization starts: target=(%.3f, %.3f, %.3f)",
+            target_x, target_y, target_theta)
+        self.navigator.setInitialPoseByPoint(target_x, target_y, target_theta)
+        self._last_pose_health_sample = None
+        self._save_pose_to_file(
+            target_x, target_y, target_theta,
+            source="post_goal_self_localization:single")
+
+        if self._wait_pose_health_after_relocalization(
+                "single goal self-localization",
+                timeout_sec=self.post_goal_self_localization_timeout):
+            logger.info(
+                "Single goal self-localization applied: x=%.3f, y=%.3f, theta=%.3f",
+                target_x, target_y, target_theta)
+        else:
+            logger.warning(
+                "Single goal self-localization did not confirm within %.1fs; continuing",
+                self.post_goal_self_localization_timeout)
+        return True
+
+    def _post_goal_self_localize_after_queue_segment(
+            self, idx, total, target_x, target_y, target_theta, tag=None):
+        """Re-seed Cartographer at a verified queue segment target pose."""
+        if not self.post_goal_self_localization_enabled:
+            logger.info(
+                "Queue segment %d/%d self-localization skipped: disabled",
+                idx, total)
+            return True
         if not self.queue_segment_anchor_enabled:
+            logger.info(
+                "Queue segment %d/%d self-localization skipped: queue anchor disabled",
+                idx, total)
             return True
 
         tag_label = tag or f"segment_{idx}"
@@ -1902,25 +2035,35 @@ class NavigationServer:
             idx, total, target_x, target_y, target_theta, tag=tag)
         if verify_result != TaskResult.SUCCEEDED:
             logger.warning(
-                "Queue segment %d/%d %s anchor skipped: arrival verify failed before anchor",
+                "Queue segment %d/%d %s self-localization skipped: arrival verify failed",
                 idx, total, tag_label)
             return False
 
         log_snapshot = self._cartographer_log_snapshot()
         if not self._cartographer_match_score_ok(log_snapshot=log_snapshot):
             logger.warning(
-                "Queue segment %d/%d %s anchor skipped: Cartographer score below threshold",
+                "Queue segment %d/%d %s self-localization skipped: Cartographer score below threshold",
                 idx, total, tag_label)
             return True
 
         if not self._wait_initialpose_subscriber(timeout_sec=1.0):
             logger.warning(
-                "Queue segment %d/%d %s anchor skipped: initialpose subscriber unavailable",
+                "Queue segment %d/%d %s self-localization skipped: initialpose subscriber unavailable",
                 idx, total, tag_label)
             return True
 
+        target_x = float(target_x)
+        target_y = float(target_y)
+        target_theta = float(target_theta)
+        logger.info(
+            "Queue segment %d/%d %s self-localization starts: target=(%.3f, %.3f, %.3f)",
+            idx, total, tag_label, target_x, target_y, target_theta)
         self.navigator.setInitialPoseByPoint(
-            float(target_x), float(target_y), float(target_theta))
+            target_x, target_y, target_theta)
+        self._last_pose_health_sample = None
+        self._save_pose_to_file(
+            target_x, target_y, target_theta,
+            source=f"post_goal_self_localization:queue_segment_{idx}")
         deadline = time.time() + self.queue_segment_anchor_pose_timeout
         stable_since = None
         while time.time() < deadline:
@@ -1946,10 +2089,10 @@ class NavigationServer:
                     stable_since = time.time()
                 elif time.time() - stable_since >= self.queue_segment_anchor_stable_sec:
                     logger.info(
-                        "Queue segment %d/%d %s anchor applied: (%.2f, %.2f, %.2f) "
+                        "Queue segment %d/%d %s self-localization applied: (%.2f, %.2f, %.2f) "
                         "dist=%.3fm yaw=%.3frad hold=%.1fs",
                         idx, total, tag_label,
-                        float(target_x), float(target_y), float(target_theta),
+                        target_x, target_y, target_theta,
                         dist_now, yaw_now, self.queue_segment_anchor_stable_sec)
                     return True
             else:
@@ -1957,9 +2100,13 @@ class NavigationServer:
             time.sleep(0.12)
 
         logger.warning(
-            "Queue segment %d/%d %s anchor timed out after %.1fs; continuing without anchor lock",
+            "Queue segment %d/%d %s self-localization timed out after %.1fs; continuing",
             idx, total, tag_label, self.queue_segment_anchor_pose_timeout)
         return True
+
+    def _maybe_anchor_queue_segment_pose(self, idx, total, target_x, target_y, target_theta, tag=None):
+        return self._post_goal_self_localize_after_queue_segment(
+            idx, total, target_x, target_y, target_theta, tag=tag)
 
     def _recover_from_pose_drift(self, context):
         ok, reason = self._check_pose_health()

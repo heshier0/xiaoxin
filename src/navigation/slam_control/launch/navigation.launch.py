@@ -120,8 +120,8 @@ def generate_launch_description():
         description='log level')
     declare_cpu_affinity_cmd = DeclareLaunchArgument(
         'cpu_affinity',
-        default_value='1-4',
-        description='CPU affinity list for nav nodes, empty to disable taskset')
+        default_value='3',
+        description='CPU affinity list for nav nodes; CPU1-4 are high-performance cores on the robot.')
 
     # sim 模式下启动一个假的里程计节点
     simple_odom_node = Node(
@@ -213,6 +213,15 @@ def generate_launch_description():
         executable='auto_docking_node',
         name='auto_docking_node',
         prefix=['taskset -c ', cpu_affinity],
+        parameters=[{
+            'cmd_vel_topic': 'cmd_vel_pre_collision',
+            'dock_speed': 0.04,
+            'dock_distance': 0.75,
+            'dock_timeout': 25.0,
+            'dock_yaw_hold_gain': 0.35,
+            'dock_yaw_hold_max': 0.05,
+            'charge_confirm_required': 3,
+        }],
         output='screen',
     )
 

@@ -336,7 +336,8 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
 
   // 2. 设置一个阈值（例如：30cm以内允许倒车）
   double reversing_threshold = 0.3; 
-  bool current_allow_reversing = (path_length < reversing_threshold);
+  // bool current_allow_reversing = (path_length < reversing_threshold);
+  bool current_allow_reversing = allow_reversing_ && (path_length < reversing_threshold);
   RCLCPP_INFO(logger_, "path_length: %.2f, allow_reversing: %s", path_length, current_allow_reversing ? "TRUE" : "FALSE");
 
   // Find look ahead distance and point on path and publish
