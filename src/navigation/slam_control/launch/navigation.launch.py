@@ -216,8 +216,10 @@ def generate_launch_description():
         parameters=[{
             'cmd_vel_topic': 'cmd_vel_pre_collision',
             'dock_speed': 0.04,
-            'dock_distance': 0.75,
-            'dock_timeout': 25.0,
+            'dock_distance': 1.20,
+            'dock_distance_min': 1.20,
+            'dock_timeout': 45.0,
+            'dock_timeout_margin': 10.0,
             'dock_yaw_hold_gain': 0.35,
             'dock_yaw_hold_max': 0.05,
             'charge_confirm_required': 3,

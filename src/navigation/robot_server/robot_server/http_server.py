@@ -110,6 +110,12 @@ QUEUE_SEGMENT_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FI
 QUEUE_SEGMENT_FINAL_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_TIMEOUT", "40.0"))
 QUEUE_SEGMENT_FINAL_STABLE_HOLD = float(os.environ.get("ROBOT_QUEUE_SEGMENT_FINAL_STABLE_HOLD", "0.4"))
 QUEUE_SEGMENT_XY_FAIL_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_XY_FAIL_TOLERANCE", "0.80"))
+QUEUE_FINAL_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_QUEUE_FINAL_ALIGN_MIN_SPEED", "0.035"))
+QUEUE_FINAL_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_QUEUE_FINAL_ALIGN_MAX_SPEED", "0.16"))
+QUEUE_FINAL_DIRECT_YAW_GAIN = float(os.environ.get("ROBOT_QUEUE_FINAL_DIRECT_YAW_GAIN", "0.35"))
+QUEUE_FINAL_ALIGN_EXPECTED_SPEED = float(os.environ.get("ROBOT_QUEUE_FINAL_ALIGN_EXPECTED_SPEED", "0.12"))
+QUEUE_FINAL_ALIGN_TIMEOUT_MARGIN = float(os.environ.get("ROBOT_QUEUE_FINAL_ALIGN_TIMEOUT_MARGIN", "5.0"))
+QUEUE_FINAL_ALIGN_MAX_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_FINAL_ALIGN_MAX_TIMEOUT", "24.0"))
 QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY = _env_flag("ROBOT_QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY", "true")
 QUEUE_SEGMENT_ANCHOR_ENABLED = _env_flag("ROBOT_QUEUE_SEGMENT_ANCHOR_ENABLED", "true")
 QUEUE_SEGMENT_ANCHOR_MIN_SCORE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_MIN_SCORE", "80.0"))
@@ -414,6 +420,13 @@ class NavigationServer:
         self.queue_segment_final_stable_hold = max(0.0, QUEUE_SEGMENT_FINAL_STABLE_HOLD)
         self.queue_segment_xy_fail_tolerance = max(
             self.queue_segment_arrival_tolerance, QUEUE_SEGMENT_XY_FAIL_TOLERANCE)
+        self.queue_final_align_min_speed = max(0.0, QUEUE_FINAL_ALIGN_MIN_SPEED)
+        self.queue_final_align_max_speed = max(
+            self.queue_final_align_min_speed, QUEUE_FINAL_ALIGN_MAX_SPEED)
+        self.queue_final_direct_yaw_gain = max(0.01, QUEUE_FINAL_DIRECT_YAW_GAIN)
+        self.queue_final_align_expected_speed = max(0.01, QUEUE_FINAL_ALIGN_EXPECTED_SPEED)
+        self.queue_final_align_timeout_margin = max(0.0, QUEUE_FINAL_ALIGN_TIMEOUT_MARGIN)
+        self.queue_final_align_max_timeout = max(4.0, QUEUE_FINAL_ALIGN_MAX_TIMEOUT)
         self.queue_segment_nav_arrival_verify = QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY
         self.queue_segment_anchor_enabled = QUEUE_SEGMENT_ANCHOR_ENABLED
         self.queue_segment_anchor_min_score = max(0.0, QUEUE_SEGMENT_ANCHOR_MIN_SCORE)
@@ -1955,12 +1968,14 @@ class NavigationServer:
             best, threshold)
         return False
 
-    def _post_goal_self_localize_after_single_goal(self, target_x, target_y, target_theta):
+    def _post_goal_self_localize_after_single_goal(
+            self, target_x, target_y, target_theta, tag=None):
         """Re-seed Cartographer at a verified single-goal pose."""
         if not self.post_goal_self_localization_enabled:
             logger.info("Single goal self-localization skipped: disabled")
             return True
 
+        tag_label = tag or "single_goal"
         target_x = float(target_x)
         target_y = float(target_y)
         target_theta = self._normalize_angle(float(target_theta))
@@ -1999,20 +2014,20 @@ class NavigationServer:
             return True
 
         logger.info(
-            "Single goal self-localization starts: target=(%.3f, %.3f, %.3f)",
-            target_x, target_y, target_theta)
+            "Single goal %s self-localization starts: target=(%.3f, %.3f, %.3f)",
+            tag_label, target_x, target_y, target_theta)
         self.navigator.setInitialPoseByPoint(target_x, target_y, target_theta)
         self._last_pose_health_sample = None
         self._save_pose_to_file(
             target_x, target_y, target_theta,
-            source="post_goal_self_localization:single")
+            source=f"post_goal_self_localization:single:{tag_label}")
 
         if self._wait_pose_health_after_relocalization(
                 "single goal self-localization",
                 timeout_sec=self.post_goal_self_localization_timeout):
             logger.info(
-                "Single goal self-localization applied: x=%.3f, y=%.3f, theta=%.3f",
-                target_x, target_y, target_theta)
+                "Single goal %s self-localization applied: x=%.3f, y=%.3f, theta=%.3f",
+                tag_label, target_x, target_y, target_theta)
         else:
             logger.warning(
                 "Single goal self-localization did not confirm within %.1fs; continuing",

@@ -76,6 +76,8 @@ void RegulatedPurePursuitController::configure(
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".rotate_to_heading_angular_vel", rclcpp::ParameterValue(1.8));
   declare_parameter_if_not_declared(
+    node, plugin_name_ + ".max_angular_vel", rclcpp::ParameterValue(0.3));
+  declare_parameter_if_not_declared(
     node, plugin_name_ + ".transform_tolerance", rclcpp::ParameterValue(0.1));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".use_velocity_scaled_lookahead_dist",
@@ -120,7 +122,9 @@ void RegulatedPurePursuitController::configure(
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".rotate_to_goal_heading", rclcpp::ParameterValue(true));
   declare_parameter_if_not_declared(
-    node, plugin_name_ + ".rotate_to_heading_min_angle", rclcpp::ParameterValue(0.785));
+    node, plugin_name_ + ".rotate_to_heading_min_angle", rclcpp::ParameterValue(0.6));
+  declare_parameter_if_not_declared(
+    node, plugin_name_ + ".rotate_to_heading_exit_angle", rclcpp::ParameterValue(0.35));
   declare_parameter_if_not_declared(
     node, plugin_name_ + ".max_angular_accel", rclcpp::ParameterValue(3.2));
   declare_parameter_if_not_declared(
@@ -141,6 +145,7 @@ void RegulatedPurePursuitController::configure(
   node->get_parameter(
     plugin_name_ + ".rotate_to_heading_angular_vel",
     rotate_to_heading_angular_vel_);
+  node->get_parameter(plugin_name_ + ".max_angular_vel", max_angular_vel_);
   node->get_parameter(plugin_name_ + ".transform_tolerance", transform_tolerance);
   node->get_parameter(
     plugin_name_ + ".use_velocity_scaled_lookahead_dist",
@@ -189,6 +194,7 @@ void RegulatedPurePursuitController::configure(
   node->get_parameter(plugin_name_ + ".use_rotate_to_heading", use_rotate_to_heading_);
   node->get_parameter(plugin_name_ + ".rotate_to_goal_heading", rotate_to_goal_heading_);
   node->get_parameter(plugin_name_ + ".rotate_to_heading_min_angle", rotate_to_heading_min_angle_);
+  node->get_parameter(plugin_name_ + ".rotate_to_heading_exit_angle", rotate_to_heading_exit_angle_);
   node->get_parameter(plugin_name_ + ".max_angular_accel", max_angular_accel_);
   node->get_parameter(plugin_name_ + ".allow_reversing", allow_reversing_);
   node->get_parameter("controller_frequency", control_frequency);
@@ -403,6 +409,8 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
       angular_vel, -doorway_transit_max_angular_vel_, doorway_transit_max_angular_vel_);
   }
 
+  angular_vel = limitAngularVelocity(angular_vel);
+
   // A scan-validated doorway transit retains downstream front emergency stops, while
   // preventing the inflated door jambs from aborting an otherwise controlled crossing.
   if (use_collision_detection_ && isCollisionImminent(pose, linear_vel, angular_vel, carrot_dist)) {
@@ -449,6 +457,11 @@ bool RegulatedPurePursuitController::shouldRotateToPath(
 {
   // Whether we should rotate robot to rough path heading
   angle_to_path = atan2(carrot_pose.pose.position.y, carrot_pose.pose.position.x);
+
+  if (!use_rotate_to_heading_) {
+    in_path_rotation_mode_ = false;
+    return false;
+  }
   
   // If we're in goal rotation mode, don't switch to path rotation
   // unless we're significantly far from goal
@@ -462,7 +475,21 @@ bool RegulatedPurePursuitController::shouldRotateToPath(
     }
   }
   
-  return use_rotate_to_heading_ && fabs(angle_to_path) > rotate_to_heading_min_angle_;
+  const double abs_angle_to_path = fabs(angle_to_path);
+  if (in_path_rotation_mode_) {
+    if (abs_angle_to_path <= rotate_to_heading_exit_angle_) {
+      in_path_rotation_mode_ = false;
+      return false;
+    }
+    return true;
+  }
+
+  if (abs_angle_to_path > rotate_to_heading_min_angle_) {
+    in_path_rotation_mode_ = true;
+    return true;
+  }
+
+  return false;
 }
 
 bool RegulatedPurePursuitController::shouldRotateToGoalHeading(
@@ -505,6 +532,15 @@ void RegulatedPurePursuitController::rotateToHeading(
   if (fabs(angular_vel) > max_vel_to_stop) {
     angular_vel = sign * max_vel_to_stop;
   }
+
+  const double rotate_limit = std::min(
+    fabs(rotate_to_heading_angular_vel_), fabs(max_angular_vel_));
+  angular_vel = std::clamp(angular_vel, -rotate_limit, rotate_limit);
+}
+
+double RegulatedPurePursuitController::limitAngularVelocity(const double angular_vel) const
+{
+  return std::clamp(angular_vel, -fabs(max_angular_vel_), fabs(max_angular_vel_));
 }
 
 geometry_msgs::msg::Point RegulatedPurePursuitController::circleSegmentIntersection(
@@ -779,6 +815,7 @@ void RegulatedPurePursuitController::setPlan(const nav_msgs::msg::Path & path)
 {
   global_plan_ = path;
   in_goal_rotation_mode_ = false;  // Reset rotation mode when new plan arrives
+  in_path_rotation_mode_ = false;
 }
 
 void RegulatedPurePursuitController::setSpeedLimit(
@@ -959,6 +996,8 @@ RegulatedPurePursuitController::dynamicParametersCallback(
         lookahead_time_ = parameter.as_double();
       } else if (name == plugin_name_ + ".rotate_to_heading_angular_vel") {
         rotate_to_heading_angular_vel_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".max_angular_vel") {
+        max_angular_vel_ = parameter.as_double();
       } else if (name == plugin_name_ + ".min_approach_linear_velocity") {
         min_approach_linear_velocity_ = parameter.as_double();
       } else if (name == plugin_name_ + ".max_allowed_time_to_collision_up_to_carrot") {
@@ -982,6 +1021,8 @@ RegulatedPurePursuitController::dynamicParametersCallback(
         max_angular_accel_ = parameter.as_double();
       } else if (name == plugin_name_ + ".rotate_to_heading_min_angle") {
         rotate_to_heading_min_angle_ = parameter.as_double();
+      } else if (name == plugin_name_ + ".rotate_to_heading_exit_angle") {
+        rotate_to_heading_exit_angle_ = parameter.as_double();
       } else if (name == plugin_name_ + ".goal_rotation_mode_exit_tolerance_multiplier") {
         goal_rotation_mode_exit_tolerance_multiplier_ = parameter.as_double();
       }

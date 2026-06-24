@@ -92,6 +92,11 @@ public:
     return rotateToHeading(linear_vel, angular_vel, angle_to_path, curr_speed);
   }
 
+  double limitAngularVelocityWrapper(const double angular_vel)
+  {
+    return limitAngularVelocity(angular_vel);
+  }
+
   void applyConstraintsWrapper(
     const double & curvature, const geometry_msgs::msg::Twist & curr_speed,
     const double & pose_cost, const nav_msgs::msg::Path & path, double & linear_vel, double & sign)
@@ -417,9 +422,17 @@ TEST(RegulatedPurePursuitTest, rotateTests)
   carrot.pose.position.y = 0.25;
   EXPECT_EQ(ctrl->shouldRotateToPathWrapper(carrot, angle_to_path_rtn), false);
 
+  carrot.pose.position.x = 0.65;
+  carrot.pose.position.y = 0.26;
+  EXPECT_EQ(ctrl->shouldRotateToPathWrapper(carrot, angle_to_path_rtn), false);
+
   carrot.pose.position.x = 0.5;
   carrot.pose.position.y = 1.0;
   EXPECT_EQ(ctrl->shouldRotateToPathWrapper(carrot, angle_to_path_rtn), true);
+
+  carrot.pose.position.x = 0.5;
+  carrot.pose.position.y = 0.1;
+  EXPECT_EQ(ctrl->shouldRotateToPathWrapper(carrot, angle_to_path_rtn), false);
 
   // shouldRotateToGoalHeading
   carrot.pose.position.x = 0.0;
@@ -444,13 +457,13 @@ TEST(RegulatedPurePursuitTest, rotateTests)
   // basic full speed at a speed
   ctrl->rotateToHeadingWrapper(lin_v, ang_v, angle_to_path, curr_speed);
   EXPECT_EQ(lin_v, 0.0);
-  EXPECT_EQ(ang_v, 1.6);  // hit slow down limit
+  EXPECT_EQ(ang_v, 0.3);  // hard capped rotation output
 
   // negative direction
   angle_to_path = -0.4;
   curr_speed.angular.z = -1.75;
   ctrl->rotateToHeadingWrapper(lin_v, ang_v, angle_to_path, curr_speed);
-  EXPECT_EQ(ang_v, -1.6);  // hit slow down limit
+  EXPECT_EQ(ang_v, -0.3);  // hard capped rotation output
 
   // kinematic clamping, no speed, some speed accelerating, some speed decelerating
   angle_to_path = 0.4;
@@ -460,12 +473,15 @@ TEST(RegulatedPurePursuitTest, rotateTests)
 
   curr_speed.angular.z = 1.0;
   ctrl->rotateToHeadingWrapper(lin_v, ang_v, angle_to_path, curr_speed);
-  EXPECT_NEAR(ang_v, 1.16, 0.01);
+  EXPECT_NEAR(ang_v, 0.3, 0.01);
 
   angle_to_path = -0.4;
   curr_speed.angular.z = 1.0;
   ctrl->rotateToHeadingWrapper(lin_v, ang_v, angle_to_path, curr_speed);
-  EXPECT_NEAR(ang_v, 0.84, 0.01);
+  EXPECT_NEAR(ang_v, 0.3, 0.01);
+
+  EXPECT_DOUBLE_EQ(ctrl->limitAngularVelocityWrapper(0.7), 0.3);
+  EXPECT_DOUBLE_EQ(ctrl->limitAngularVelocityWrapper(-0.7), -0.3);
 }
 
 TEST(RegulatedPurePursuitTest, applyConstraints)
@@ -592,6 +608,7 @@ TEST(RegulatedPurePursuitTest, testDynamicParameter)
       rclcpp::Parameter("test.min_lookahead_dist", 6.0),
       rclcpp::Parameter("test.lookahead_time", 1.8),
       rclcpp::Parameter("test.rotate_to_heading_angular_vel", 18.0),
+      rclcpp::Parameter("test.max_angular_vel", 0.3),
       rclcpp::Parameter("test.min_approach_linear_velocity", 1.0),
       rclcpp::Parameter("test.max_allowed_time_to_collision_up_to_carrot", 2.0),
       rclcpp::Parameter("test.cost_scaling_dist", 2.0),
@@ -600,6 +617,7 @@ TEST(RegulatedPurePursuitTest, testDynamicParameter)
       rclcpp::Parameter("test.transform_tolerance", 30.0),
       rclcpp::Parameter("test.max_angular_accel", 3.0),
       rclcpp::Parameter("test.rotate_to_heading_min_angle", 0.7),
+      rclcpp::Parameter("test.rotate_to_heading_exit_angle", 0.4),
       rclcpp::Parameter("test.regulated_linear_scaling_min_speed", 4.0),
       rclcpp::Parameter("test.use_velocity_scaled_lookahead_dist", false),
       rclcpp::Parameter("test.use_regulated_linear_velocity_scaling", false),
@@ -618,6 +636,7 @@ TEST(RegulatedPurePursuitTest, testDynamicParameter)
   EXPECT_EQ(node->get_parameter("test.min_lookahead_dist").as_double(), 6.0);
   EXPECT_EQ(node->get_parameter("test.lookahead_time").as_double(), 1.8);
   EXPECT_EQ(node->get_parameter("test.rotate_to_heading_angular_vel").as_double(), 18.0);
+  EXPECT_EQ(node->get_parameter("test.max_angular_vel").as_double(), 0.3);
   EXPECT_EQ(node->get_parameter("test.min_approach_linear_velocity").as_double(), 1.0);
   EXPECT_EQ(
     node->get_parameter(
@@ -628,6 +647,7 @@ TEST(RegulatedPurePursuitTest, testDynamicParameter)
   EXPECT_EQ(node->get_parameter("test.transform_tolerance").as_double(), 30.0);
   EXPECT_EQ(node->get_parameter("test.max_angular_accel").as_double(), 3.0);
   EXPECT_EQ(node->get_parameter("test.rotate_to_heading_min_angle").as_double(), 0.7);
+  EXPECT_EQ(node->get_parameter("test.rotate_to_heading_exit_angle").as_double(), 0.4);
   EXPECT_EQ(node->get_parameter("test.regulated_linear_scaling_min_speed").as_double(), 4.0);
   EXPECT_EQ(node->get_parameter("test.use_velocity_scaled_lookahead_dist").as_bool(), false);
   EXPECT_EQ(node->get_parameter("test.use_regulated_linear_velocity_scaling").as_bool(), false);

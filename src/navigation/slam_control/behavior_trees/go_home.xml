@@ -18,7 +18,7 @@
         </RateController>
 
         <RecoveryNode number_of_retries="2" name="GoHomeFollowPath">
-          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="precise_goal_checker"/>
+          <FollowPath path="{path}" controller_id="GoHomeFollowPath" goal_checker_id="position_goal_checker"/>
           <Sequence name="GoHomeControllerRecovery">
             <ClearEntireCostmap name="ClearLocalCostmap-GoHomeController" service_name="local_costmap/clear_entirely_local_costmap"/>
             <ClearEntireCostmap name="ClearGlobalCostmap-GoHomeController" service_name="global_costmap/clear_entirely_global_costmap"/>

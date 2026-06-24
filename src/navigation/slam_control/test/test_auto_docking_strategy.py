@@ -68,6 +68,29 @@ def test_docking_yaw_hold_clamps_angular_correction():
     assert node._docking_yaw_hold_angular(1.00) == pytest_approx(-0.05)
 
 
+def test_dock_distance_uses_contact_safety_floor():
+    node = make_node()
+    node.dock_distance = 0.75
+    node.dock_distance_min = 1.20
+
+    assert node._effective_dock_distance() == pytest_approx(1.20)
+
+    node.dock_distance = 1.35
+
+    assert node._effective_dock_distance() == pytest_approx(1.35)
+
+
+def test_dock_timeout_covers_effective_reverse_distance():
+    node = make_node()
+    node.dock_speed = 0.04
+    node.dock_distance = 0.75
+    node.dock_distance_min = 1.20
+    node.dock_timeout = 25.0
+    node.dock_timeout_margin = 10.0
+
+    assert node._effective_dock_timeout() == pytest_approx(40.0)
+
+
 def pytest_approx(value):
     import pytest
 

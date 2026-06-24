@@ -20,6 +20,8 @@ CHARGE_LATCH_FILE = os.environ.get(
     "ROBOT_CHARGE_LATCH_FILE",
     charge_latch_json_path(),
 )
+MIN_CONTACT_DOCK_DISTANCE = 1.20
+DOCK_TIMEOUT_MARGIN_SEC = 10.0
 
 class DockingState(Enum):
     IDLE = "IDLE"
@@ -36,6 +38,7 @@ class AutoDockingNode(Node):
         
         # --- Parameters ---
         self.declare_parameter('dock_distance', 0.75)
+        self.declare_parameter('dock_distance_min', MIN_CONTACT_DOCK_DISTANCE)
         self.declare_parameter('leave_speed', 0.1)
         self.declare_parameter('leave_distance', 0.45)
         self.declare_parameter('leave_timeout', 6.0)
@@ -46,11 +49,13 @@ class AutoDockingNode(Node):
         self.declare_parameter('rotate_max_speed', 0.28)
         self.declare_parameter('dock_speed', 0.04)
         self.declare_parameter('dock_timeout', 25.0)
+        self.declare_parameter('dock_timeout_margin', DOCK_TIMEOUT_MARGIN_SEC)
         self.declare_parameter('dock_yaw_hold_gain', 0.35)
         self.declare_parameter('dock_yaw_hold_max', 0.05)
         self.declare_parameter('charge_confirm_required', 3)
         self.declare_parameter('cmd_vel_topic', '/cmd_vel_pre_collision')
         self.dock_distance = self.get_parameter('dock_distance').value
+        self.dock_distance_min = self.get_parameter('dock_distance_min').value
         self.leave_speed = self.get_parameter('leave_speed').value
         self.leave_distance = self.get_parameter('leave_distance').value
         self.leave_timeout = self.get_parameter('leave_timeout').value
@@ -61,6 +66,7 @@ class AutoDockingNode(Node):
         self.rotate_max_speed = self.get_parameter('rotate_max_speed').value
         self.dock_speed = self.get_parameter('dock_speed').value
         self.dock_timeout = self.get_parameter('dock_timeout').value
+        self.dock_timeout_margin = self.get_parameter('dock_timeout_margin').value
         self.dock_yaw_hold_gain = self.get_parameter('dock_yaw_hold_gain').value
         self.dock_yaw_hold_max = self.get_parameter('dock_yaw_hold_max').value
         self.charge_confirm_required = self.get_parameter('charge_confirm_required').value
@@ -105,7 +111,9 @@ class AutoDockingNode(Node):
         # Main Loop (10Hz)
         self.create_timer(0.1, self._control_loop)
         self.get_logger().info(
-            f"Auto Docking Node Refactored & Ready. charge_connected_latch={self.is_connected}")
+            f"Auto Docking Node Refactored & Ready. charge_connected_latch={self.is_connected}, "
+            f"dock_distance={self._effective_dock_distance():.2f}m, "
+            f"dock_timeout={self._effective_dock_timeout():.1f}s")
 
     # --- Callbacks ---
 
@@ -242,6 +250,18 @@ class AutoDockingNode(Node):
         limit = abs(float(self.dock_yaw_hold_max))
         return self._clamp(angular, -limit, limit)
 
+    def _effective_dock_distance(self):
+        configured_distance = max(0.0, float(self.dock_distance))
+        contact_floor = max(0.0, float(self.dock_distance_min))
+        return max(configured_distance, contact_floor)
+
+    def _effective_dock_timeout(self):
+        configured_timeout = max(0.0, float(self.dock_timeout))
+        speed = max(0.01, abs(float(self.dock_speed)))
+        margin = max(0.0, float(self.dock_timeout_margin))
+        distance_timeout = self._effective_dock_distance() / speed + margin
+        return max(configured_timeout, distance_timeout)
+
     # --- State Behaviors ---
 
     def _handle_approaching(self):
@@ -283,6 +303,8 @@ class AutoDockingNode(Node):
 
     def _handle_docking(self):
         elapsed = (self.get_clock().now() - self.state_start_time).nanoseconds / 1e9
+        dock_distance_limit = self._effective_dock_distance()
+        dock_timeout_limit = self._effective_dock_timeout()
 
         if self._charge_confirmed(self.is_connected):
             self.get_logger().info(
@@ -313,14 +335,15 @@ class AutoDockingNode(Node):
             dy = self.robot_pose.position.y - self.dock_start_xy[1]
             distance_moved = math.hypot(dx, dy)
 
-        if distance_moved >= self.dock_distance:
+        if distance_moved >= dock_distance_limit:
             self.get_logger().warn(
                 f"Dock distance reached without charge connection: "
-                f"{distance_moved:.2f} m >= {self.dock_distance:.2f} m")
+                f"{distance_moved:.2f} m >= {dock_distance_limit:.2f} m")
             self._stop_robot()
             self._transition_to(DockingState.FAILED)
-        elif elapsed > self.dock_timeout:
-            self.get_logger().warn("Docking timeout reached.")
+        elif elapsed > dock_timeout_limit:
+            self.get_logger().warn(
+                f"Docking timeout reached: {elapsed:.1f}s >= {dock_timeout_limit:.1f}s")
             self._stop_robot()
             self._transition_to(DockingState.FAILED)
         else:
@@ -332,7 +355,8 @@ class AutoDockingNode(Node):
             self.cmd_vel_pub.publish(cmd)
             self.get_logger().info(
                 f"cmd: {cmd.linear.x:.2f} {cmd.angular.z:.2f}, "
-                f"dock_dist: {distance_moved:.2f}/{self.dock_distance:.2f}")
+                f"dock_dist: {distance_moved:.2f}/{dock_distance_limit:.2f}, "
+                f"dock_time: {elapsed:.1f}/{dock_timeout_limit:.1f}s")
 
     def _handle_leaving(self):
         elapsed = (self.get_clock().now() - self.state_start_time).nanoseconds / 1e9

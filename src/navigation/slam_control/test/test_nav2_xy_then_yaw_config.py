@@ -57,6 +57,7 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     position_checker = params["position_goal_checker"]
     follow_path = params["FollowPath"]
 
+    assert params["controller_plugins"] == ["FollowPath", "GoHomeFollowPath"]
     assert position_checker["xy_goal_tolerance"] == 0.14
     assert position_checker["yaw_goal_tolerance"] == 3.14
     assert follow_path["plugin"] == (
@@ -79,6 +80,21 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     assert follow_path["rotate_to_heading_min_angle"] == 0.35
     assert follow_path["rotate_to_heading_angular_vel"] == 0.20
     assert follow_path["max_angular_accel"] == 0.50
+
+
+def test_go_home_uses_task_managed_heading_before_rpp():
+    params = _controller_params()
+    regular = params["FollowPath"]
+    go_home = params["GoHomeFollowPath"]
+    go_home_follow_path = _follow_path_nodes("go_home.xml")[0]
+
+    assert go_home_follow_path.attrib["controller_id"] == "GoHomeFollowPath"
+    assert go_home_follow_path.attrib["goal_checker_id"] == "position_goal_checker"
+    assert go_home["plugin"] == regular["plugin"]
+    assert go_home["desired_linear_vel"] == regular["desired_linear_vel"]
+    assert go_home["use_collision_detection"] is True
+    assert go_home["use_rotate_to_heading"] is False
+    assert regular["use_rotate_to_heading"] is True
 
 
 def test_rpp_can_disable_terminal_goal_rotation_independently():

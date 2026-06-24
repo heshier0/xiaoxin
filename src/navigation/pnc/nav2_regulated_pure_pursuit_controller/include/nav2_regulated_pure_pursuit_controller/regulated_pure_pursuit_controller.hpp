@@ -178,6 +178,13 @@ protected:
     const double & angle_to_path, const geometry_msgs::msg::Twist & curr_speed);
 
   /**
+   * @brief Clamp angular velocity to the controller output limit
+   * @param angular_vel angular velocity command
+   * @return limited angular velocity command
+   */
+  double limitAngularVelocity(const double angular_vel) const;
+
+  /**
    * @brief Whether collision is imminent
    * @param robot_pose Pose of robot
    * @param carrot_pose Pose of carrot
@@ -308,7 +315,9 @@ protected:
   bool use_rotate_to_heading_;
   bool rotate_to_goal_heading_;
   double max_angular_accel_;
+  double max_angular_vel_{0.3};
   double rotate_to_heading_min_angle_;
+  double rotate_to_heading_exit_angle_{0.35};
   double goal_dist_tol_;
   bool allow_reversing_;
   double max_robot_pose_search_dist_;
@@ -330,6 +339,7 @@ protected:
 
   // State tracking for rotation mode to prevent oscillation near goal
   bool in_goal_rotation_mode_ = false;
+  bool in_path_rotation_mode_ = false;
   double goal_rotation_mode_exit_tolerance_multiplier_ = 1.5;  // Hysteresis factor
 };
 

@@ -36,7 +36,7 @@
 
 - `rclcpp::spin()`：ROS 2 主线程（默认单线程执行回调/定时器）。
 - `udp::UdpTransport::recv_loop()`：独立接收线程，收到 UDP 包后回调 `RobotNode::on_udp_packet()`。
-- `unix_socket::UnixSocketServer::run()`：独立线程，接收 Unix DGRAM 消息后回调 `RobotNode::on_unix_socket_data()`。
+- `unix_socket::UnixSocketServer::run()`：独立线程，接收 Unix DGRAM 消息后回调 -`RobotNode::on_unix_socket_data()`。
 - `hand_motion::HandMotionQueue`：左右手各一个工作线程（默认 50Hz），输出插值后的目标姿态。
 
 各模块内部通过 `std::mutex` 做状态保护（如头部步进状态、电池状态、灵巧手状态等）。

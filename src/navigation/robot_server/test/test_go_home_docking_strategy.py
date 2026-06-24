@@ -1,7 +1,9 @@
 import math
 import sys
 import types
+import xml.etree.ElementTree as ET
 from enum import Enum
+from pathlib import Path
 
 if "geometry_msgs.msg" not in sys.modules:
     geometry_msgs = types.ModuleType("geometry_msgs")
@@ -77,6 +79,10 @@ class FakeServer:
         self.home_dock_approach_retries = 0
         self.home_dock_approach_timeout = 1.0
         self.home_dock_final_timeout = 1.0
+        self.home_dock_yaw_tolerance = 0.10
+        self.home_dock_direct_align_timeout = 1.0
+        self.home_dock_direct_align_min_speed = 0.035
+        self.home_dock_direct_align_max_speed = 0.18
         self.home_dock_direct_control_radius = 1.20
         self.home_dock_back_in_standoff = 0.45
         self.home_dock_back_in_y_tolerance = 0.035
@@ -100,6 +106,13 @@ class FakeServer:
         self.queue_segment_final_yaw_tolerance = 0.08
         self.queue_segment_final_timeout = 1.0
         self.queue_segment_final_stable_hold = 0.0
+        self.queue_segment_xy_fail_tolerance = 0.80
+        self.queue_final_align_min_speed = 0.035
+        self.queue_final_align_max_speed = 0.16
+        self.queue_final_direct_yaw_gain = 0.35
+        self.queue_final_align_expected_speed = 0.12
+        self.queue_final_align_timeout_margin = 5.0
+        self.queue_final_align_max_timeout = 24.0
         self.queue_segment_anchor_enabled = True
         self.post_goal_refine_enabled = True
         self.single_approach_bearing_enabled = False
@@ -113,6 +126,7 @@ class FakeServer:
         self.state = RobotState.NAVIGATING
         self.finished = []
         self.single_self_localization_calls = []
+        self.single_self_localization_tag = None
         self.queue_self_localization_calls = []
         self.manual_relocalization_updates = []
         self.single_final_refine_distance = 0.05
@@ -176,8 +190,10 @@ class FakeServer:
     def _set_navigation_phase(self, phase):
         self.navigation_phase = phase
 
-    def _post_goal_self_localize_after_single_goal(self, target_x, target_y, target_theta):
+    def _post_goal_self_localize_after_single_goal(
+            self, target_x, target_y, target_theta, tag=None):
         self.single_self_localization_calls.append((target_x, target_y, target_theta))
+        self.single_self_localization_tag = tag
         return True
 
     def _post_goal_self_localize_after_queue_segment(
@@ -226,22 +242,123 @@ def test_back_in_frame_uses_tag0_local_axes_and_yaw_plus_pi():
     assert yaw_error == pytest_approx(0.0)
 
 
-def test_prepare_home_docking_pose_skips_nav2_inside_direct_zone(monkeypatch):
+def test_prepare_home_docking_pose_uses_nav2_before_direct_align_inside_direct_zone(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
-    called = {"align": 0}
+    called = {"align": 0, "heading": 0}
 
     def align_from_any_pose(pose):
         called["align"] += 1
         return True
 
+    def align_heading(*_args, **_kwargs):
+        called["heading"] += 1
+        return True
+
     monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", align_from_any_pose)
+    monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
 
     result = manager._prepare_home_docking_pose({"x": 0.25, "y": 0.08, "theta": math.pi})
 
     assert result == TaskResult.SUCCEEDED
     assert manager.navigator.cancel_count == 1
-    assert manager.navigator.goals == []
+    assert len(manager.navigator.goals) == 1
+    args, kwargs = manager.navigator.goals[0]
+    assert kwargs["behavior_tree"] == "go_home.xml"
+    assert args[0] == pytest_approx(1.05)
+    assert args[1] == pytest_approx(0.08)
+    assert called["heading"] == 1
     assert called["align"] == 1
+
+
+def test_go_home_virtual_approach_uses_travel_bearing_not_dock_yaw(monkeypatch):
+    manager = make_manager((-1.60, -1.61, 0.0))
+    tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    called = {"align": 0, "heading": []}
+
+    def align_from_any_pose(pose):
+        called["align"] += 1
+        return True
+
+    def align_heading(target_theta, *_args, **_kwargs):
+        called["heading"].append(target_theta)
+        return True
+
+    monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", align_from_any_pose)
+    monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+
+    result = manager._prepare_home_docking_pose(tag0)
+
+    assert result == TaskResult.SUCCEEDED
+    assert called["align"] == 1
+    assert len(manager.navigator.goals) == 1
+    args, kwargs = manager.navigator.goals[0]
+    assert kwargs["behavior_tree"] == "go_home.xml"
+    assert args[0] == pytest_approx(1.05)
+    assert args[1] == pytest_approx(0.08)
+    expected_yaw = math.atan2(0.08 - (-1.61), 1.05 - (-1.60))
+    assert args[2] == pytest_approx(expected_yaw)
+    assert abs(args[2] - math.pi) > 1.0
+    assert called["heading"] == [pytest_approx(expected_yaw)]
+
+
+def test_go_home_pre_heading_timeout_continues_to_nav2_handoff(monkeypatch):
+    manager = make_manager((0.10, -0.52, 2.16))
+    tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    called = {"align": 0, "heading": 0}
+
+    def align_heading(*_args, **_kwargs):
+        called["heading"] += 1
+        return False
+
+    def align_from_any_pose(pose):
+        called["align"] += 1
+        return True
+
+    monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+    monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", align_from_any_pose)
+
+    result = manager._prepare_home_docking_pose(tag0)
+
+    assert result == TaskResult.SUCCEEDED
+    assert called["heading"] == 1
+    assert called["align"] == 1
+    assert len(manager.navigator.goals) == 1
+
+
+def test_go_home_pre_heading_timeout_scales_with_initial_yaw_error(monkeypatch):
+    manager = make_manager((0.10, -0.52, 2.16))
+    manager.server.home_dock_direct_align_timeout = 1.0
+    tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    calls = []
+
+    def align_heading(target, tolerance, timeout, min_speed, max_speed, label, gain=0.8):
+        calls.append({
+            "target": target,
+            "timeout": timeout,
+            "max_speed": max_speed,
+            "label": label,
+        })
+        return True
+
+    monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+    monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", lambda _pose: True)
+
+    result = manager._prepare_home_docking_pose(tag0)
+
+    assert result == TaskResult.SUCCEEDED
+    assert len(calls) == 1
+    assert calls[0]["label"] == "Go-home approach heading"
+    assert calls[0]["timeout"] > 12.0
+
+
+def test_go_home_behavior_tree_uses_position_goal_checker_for_staging():
+    navigation_src = Path(__file__).resolve().parents[2]
+    tree_path = navigation_src / "slam_control" / "behavior_trees" / "go_home.xml"
+    root = ET.parse(tree_path).getroot()
+    follow_path = root.find(".//FollowPath")
+
+    assert follow_path is not None
+    assert follow_path.attrib["goal_checker_id"] == "position_goal_checker"
 
 
 def test_docking_direct_cmd_uses_raw_cmd_vel_when_bypass_is_active():
@@ -356,6 +473,23 @@ def test_single_success_triggers_post_goal_self_localization(monkeypatch):
     assert manager.server.finished[-1] == (TaskResult.SUCCEEDED, "SINGLE")
 
 
+def test_single_tag_success_passes_tag_to_post_goal_self_localization(monkeypatch):
+    manager = make_manager((1.0, 2.0, 0.3))
+
+    monkeypatch.setattr(
+        manager,
+        "_finalize_single_goal_pose",
+        lambda *args: TaskResult.SUCCEEDED)
+
+    manager.run_navigation_task(
+        "SINGLE",
+        {"x": 1.0, "y": 2.0, "theta": 0.3, "tag": "tag_4"})
+
+    assert manager.server.single_self_localization_calls == [(1.0, 2.0, 0.3)]
+    assert manager.server.single_self_localization_tag == "tag_4"
+    assert manager.server.finished[-1] == (TaskResult.SUCCEEDED, "SINGLE")
+
+
 def test_single_finalize_rejects_nav2_success_when_yaw_is_outside_tolerance(monkeypatch):
     manager = make_manager((0.06, 0.0, 2.0))
     now = {"value": 0.0}
@@ -404,6 +538,55 @@ def test_single_finalize_aligns_yaw_when_close_but_not_strict_xy(monkeypatch):
     assert result == TaskResult.SUCCEEDED
     assert calls["align"] == 1
     assert manager.navigator.goals == []
+
+
+def test_queue_finalize_uses_dynamic_fast_yaw_alignment_for_large_error(monkeypatch):
+    manager = make_manager((0.03, 0.0, 2.06))
+    manager.server.queue_segment_arrival_tolerance = 0.25
+    manager.server.queue_segment_xy_fail_tolerance = 0.80
+    manager.server.queue_segment_final_yaw_tolerance = 0.12
+    manager.server.queue_segment_final_timeout = 40.0
+    manager.server.queue_segment_final_stable_hold = 0.0
+    manager.server.queue_final_align_min_speed = 0.035
+    manager.server.queue_final_align_max_speed = 0.16
+    manager.server.queue_final_direct_yaw_gain = 0.35
+    manager.server.queue_final_align_expected_speed = 0.12
+    manager.server.queue_final_align_timeout_margin = 5.0
+    manager.server.queue_final_align_max_timeout = 24.0
+    now = {"value": 0.0}
+    calls = []
+
+    def align_yaw(target, tolerance, timeout, min_speed, max_speed, label, gain=0.8):
+        calls.append({
+            "target": target,
+            "tolerance": tolerance,
+            "timeout": timeout,
+            "min_speed": min_speed,
+            "max_speed": max_speed,
+            "label": label,
+            "gain": gain,
+        })
+        manager.server.navigator.pose = (0.03, 0.0, 0.02)
+        return True
+
+    monkeypatch.setattr(manager, "_direct_align_yaw", align_yaw)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.time",
+        lambda: now["value"])
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep",
+        lambda duration: now.update(value=now["value"] + float(duration)))
+
+    result = manager._finalize_queue_segment_pose_impl(
+        3, 9, 0.0, 0.0, 0.0, tag="tag_4")
+
+    assert result == TaskResult.SUCCEEDED
+    assert len(calls) == 1
+    assert calls[0]["timeout"] > 17.0
+    assert calls[0]["min_speed"] == pytest_approx(0.035)
+    assert calls[0]["max_speed"] == pytest_approx(0.16)
+    assert calls[0]["gain"] == pytest_approx(0.35)
+    assert "tag_4" in calls[0]["label"]
 
 
 def test_single_self_localization_is_blocked_when_final_yaw_is_outside_tolerance(monkeypatch):

@@ -208,7 +208,8 @@ class NavigationTaskManager:
                     localized = server._post_goal_self_localize_after_single_goal(
                         float(data['x']),
                         float(data['y']),
-                        goal_theta)
+                        goal_theta,
+                        tag=data.get('tag'))
                     if not localized:
                         if server._get_state() == self.RobotState.CANCELLING:
                             nav_result = self.TaskResult.CANCELED
@@ -1045,6 +1046,30 @@ class NavigationTaskManager:
                 approach_x, approach_y, target_theta, distance)
         return approach_x, approach_y, target_theta
 
+    def _home_dock_approach_nav_yaw(self, approach_x, approach_y, fallback_theta):
+        try:
+            current_x, current_y, _ = self.navigator.getCurrentPose()
+        except Exception:
+            return self._normalize_angle(float(fallback_theta))
+
+        dx = float(approach_x) - float(current_x)
+        dy = float(approach_y) - float(current_y)
+        if dx * dx + dy * dy < 1e-10:
+            return self._normalize_angle(float(fallback_theta))
+        return math.atan2(dy, dx)
+
+    def _go_home_approach_heading_timeout(self, approach_nav_yaw):
+        base_timeout = float(self.home_dock_direct_align_timeout)
+        try:
+            _, _, current_theta = self.navigator.getCurrentPose()
+        except Exception:
+            return base_timeout
+
+        yaw_error = abs(self._normalize_angle(float(approach_nav_yaw) - float(current_theta)))
+        expected_speed = max(0.01, float(self.home_dock_direct_align_max_speed))
+        dynamic_timeout = yaw_error / expected_speed + 6.0
+        return max(base_timeout, min(45.0, dynamic_timeout))
+
     def _prepare_home_docking_pose(self, pose):
         target_x = float(pose['x'])
         target_y = float(pose['y'])
@@ -1053,10 +1078,11 @@ class NavigationTaskManager:
         attempts = self.home_dock_approach_retries + 1 if self.home_dock_approach_enabled else 1
 
         dist_to_tag = self._go_home_dist_to_tag(pose)
-        if dist_to_tag <= self.home_dock_direct_control_radius:
+        if (not self.home_dock_approach_enabled and
+                dist_to_tag <= self.home_dock_direct_control_radius):
             logger.info(
                 "Go-home enters direct docking zone: dist=%.3f <= %.3f; "
-                "Nav2 will not be used near charger",
+                "Nav2 approach is disabled, so direct docking align takes over",
                 dist_to_tag,
                 self.home_dock_direct_control_radius)
             self._ensure_nav2_idle("go_home_direct_zone", timeout_sec=3.0)
@@ -1073,14 +1099,31 @@ class NavigationTaskManager:
                 return self.TaskResult.CANCELED
 
             if self.home_dock_approach_enabled:
+                approach_nav_yaw = self._home_dock_approach_nav_yaw(
+                    approach_x, approach_y, approach_theta)
+                approach_heading_timeout = self._go_home_approach_heading_timeout(
+                    approach_nav_yaw)
+                if not self._direct_align_yaw(
+                        approach_nav_yaw,
+                        self.home_dock_yaw_tolerance,
+                        approach_heading_timeout,
+                        self.home_dock_direct_align_min_speed,
+                        self.home_dock_direct_align_max_speed,
+                        "Go-home approach heading"):
+                    if self._get_state() == self.RobotState.CANCELLING:
+                        return self.TaskResult.CANCELED
+                    logger.warning(
+                        "Go-home approach heading alignment was not verified before Nav2 "
+                        "handoff; continuing with planned approach instead of ending go-home.")
                 logger.info(
                     "Go-home docking approach %d/%d: virtual approach=(%.2f, %.2f, %.2f), "
-                    "target=(%.2f, %.2f, %.2f)",
+                    "nav_yaw=%.3f, target=(%.2f, %.2f, %.2f)",
                     attempt, attempts,
                     approach_x, approach_y, approach_theta,
+                    approach_nav_yaw,
                     target_x, target_y, target_theta)
                 if not self.navigator.goToPoseByPoint(
-                        approach_x, approach_y, approach_theta,
+                        approach_x, approach_y, approach_nav_yaw,
                         behavior_tree=self.go_home_behavior_tree):
                     logger.error("Go-home virtual approach goal was rejected by Nav2.")
                     return self.TaskResult.FAILED
@@ -1509,6 +1552,30 @@ class NavigationTaskManager:
             if self._nav_task_active.is_set():
                 self._set_navigation_phase("nav2")
 
+    def _queue_yaw_align_timeout(self, yaw_error):
+        expected_speed = max(0.01, float(self.queue_final_align_expected_speed))
+        margin = max(0.0, float(self.queue_final_align_timeout_margin))
+        max_timeout = max(4.0, float(self.queue_final_align_max_timeout))
+        return min(max_timeout, max(4.0, abs(float(yaw_error)) / expected_speed + margin))
+
+    def _align_queue_segment_yaw(self, idx, total, tag_label, target_theta, yaw_error):
+        timeout_sec = self._queue_yaw_align_timeout(yaw_error)
+        logger.info(
+            "Queue segment %d/%d %s yaw dynamic alignment: "
+            "yaw=%.3f rad timeout=%.1fs min=%.3f max=%.3f gain=%.2f",
+            idx, total, tag_label, abs(float(yaw_error)), timeout_sec,
+            self.queue_final_align_min_speed,
+            self.queue_final_align_max_speed,
+            self.queue_final_direct_yaw_gain)
+        return self._direct_align_yaw(
+            float(target_theta),
+            self.queue_segment_final_yaw_tolerance,
+            timeout_sec,
+            self.queue_final_align_min_speed,
+            self.queue_final_align_max_speed,
+            f"Queue segment {idx}/{total} {tag_label} yaw",
+            gain=self.queue_final_direct_yaw_gain)
+
     def _finalize_queue_segment_pose_impl(self, idx, total, target_x, target_y, target_theta, tag=None):
         tag_label = tag or f"segment_{idx}"
         deadline = time.time() + self.queue_segment_final_timeout
@@ -1550,14 +1617,8 @@ class NavigationTaskManager:
                 continue
 
             if in_xy and yaw_now > self.queue_segment_final_yaw_tolerance:
-                aligned = self._direct_align_yaw(
-                    float(target_theta),
-                    self.queue_segment_final_yaw_tolerance,
-                    min(10.0, max(4.0, yaw_now / 0.05 + 3.0)),
-                    self.single_final_align_min_speed,
-                    self.single_final_align_max_speed,
-                    f"Queue segment {idx}/{total} {tag_label} yaw",
-                    gain=self.single_final_direct_yaw_gain)
+                aligned = self._align_queue_segment_yaw(
+                    idx, total, tag_label, target_theta, yaw_now)
                 x_check, y_check, theta_check = self.navigator.getCurrentPose()
                 dist_check = self._distance_xy(
                     float(x_check), float(y_check), float(target_x), float(target_y))
@@ -1608,17 +1669,8 @@ class NavigationTaskManager:
                 time.sleep(0.15)
                 continue
 
-            align_budget = min(
-                18.0,
-                max(4.0, deadline - time.time(), yaw_now / 0.05 + 4.0))
-            self._direct_align_yaw(
-                float(target_theta),
-                self.queue_segment_final_yaw_tolerance,
-                align_budget,
-                self.single_final_align_min_speed,
-                self.single_final_align_max_speed,
-                f"Queue segment {idx}/{total} {tag_label} yaw",
-                gain=self.single_final_direct_yaw_gain)
+            self._align_queue_segment_yaw(
+                idx, total, tag_label, target_theta, yaw_now)
             time.sleep(0.12)
 
         x_end, y_end, t_end = self.navigator.getCurrentPose()
