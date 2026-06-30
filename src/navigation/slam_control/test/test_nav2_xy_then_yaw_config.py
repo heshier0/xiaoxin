@@ -1,3 +1,4 @@
+import ast
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -7,10 +8,20 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BT_DIR = REPO_ROOT / "src/navigation/slam_control/behavior_trees"
 PARAMS_FILE = REPO_ROOT / "src/navigation/slam_control/params/nav2_params_origin.yaml"
+DEPTH_PARAMS_FILE = (
+    REPO_ROOT / "src/navigation/slam_control/params/nav2_params_depth_obstacles.yaml"
+)
+NAVIGATION_LAUNCH_FILE = (
+    REPO_ROOT / "src/navigation/slam_control/launch/navigation.launch.py"
+)
 HTTP_SERVER_FILE = REPO_ROOT / "src/navigation/robot_server/robot_server/http_server.py"
+DEPTH_CHECK_SCRIPT = REPO_ROOT / "tools/check_depth_obstacle_pipeline.sh"
 RPP_CONTROLLER_FILE = (
     REPO_ROOT
     / "src/navigation/pnc/nav2_regulated_pure_pursuit_controller/src/regulated_pure_pursuit_controller.cpp"
+)
+CONTROLLER_SERVER_FILE = (
+    REPO_ROOT / "src/navigation/pnc/nav2_controller/src/controller_server.cpp"
 )
 
 
@@ -18,6 +29,11 @@ def _controller_params():
     with PARAMS_FILE.open("r", encoding="utf-8") as stream:
         data = yaml.safe_load(stream)
     return data["controller_server"]["ros__parameters"]
+
+
+def _nav2_params():
+    with PARAMS_FILE.open("r", encoding="utf-8") as stream:
+        return yaml.safe_load(stream)
 
 
 def _follow_path_nodes(bt_name):
@@ -57,7 +73,7 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     position_checker = params["position_goal_checker"]
     follow_path = params["FollowPath"]
 
-    assert params["controller_plugins"] == ["FollowPath", "GoHomeFollowPath"]
+    assert params["controller_plugins"] == ["FollowPath"]
     assert position_checker["xy_goal_tolerance"] == 0.14
     assert position_checker["yaw_goal_tolerance"] == 3.14
     assert follow_path["plugin"] == (
@@ -82,19 +98,101 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     assert follow_path["max_angular_accel"] == 0.50
 
 
-def test_go_home_uses_task_managed_heading_before_rpp():
+def test_go_home_reuses_the_single_rpp_controller():
     params = _controller_params()
-    regular = params["FollowPath"]
-    go_home = params["GoHomeFollowPath"]
     go_home_follow_path = _follow_path_nodes("go_home.xml")[0]
 
-    assert go_home_follow_path.attrib["controller_id"] == "GoHomeFollowPath"
+    assert go_home_follow_path.attrib["controller_id"] == "FollowPath"
     assert go_home_follow_path.attrib["goal_checker_id"] == "position_goal_checker"
-    assert go_home["plugin"] == regular["plugin"]
-    assert go_home["desired_linear_vel"] == regular["desired_linear_vel"]
-    assert go_home["use_collision_detection"] is True
-    assert go_home["use_rotate_to_heading"] is False
-    assert regular["use_rotate_to_heading"] is True
+    assert "GoHomeFollowPath" not in params
+
+
+def test_default_local_costmap_does_not_require_depth_points():
+    params = _nav2_params()
+    local = params["local_costmap"]["local_costmap"]["ros__parameters"]
+    global_params = params["global_costmap"]["global_costmap"]["ros__parameters"]
+
+    assert local["plugins"] == ["obstacle_layer", "inflation_layer"]
+    assert local["depth_voxel_layer"]["enabled"] is False
+    assert "depth_voxel_layer" not in global_params["plugins"]
+
+
+def test_opt_in_depth_costmap_is_non_blocking():
+    with DEPTH_PARAMS_FILE.open("r", encoding="utf-8") as stream:
+        params = yaml.safe_load(stream)
+    local = params["local_costmap"]["local_costmap"]["ros__parameters"]
+
+    assert local["plugins"] == [
+        "obstacle_layer",
+        "depth_voxel_layer",
+        "inflation_layer",
+    ]
+    depth = local["depth_voxel_layer"]
+    assert depth["plugin"] == "nav2_costmap_2d::VoxelLayer"
+    assert depth["observation_sources"] == "depth_points"
+    assert depth["depth_points"]["topic"] == "/depth_obstacles/points"
+    assert depth["depth_points"]["data_type"] == "PointCloud2"
+    assert depth["depth_points"]["marking"] is True
+    assert depth["depth_points"]["clearing"] is True
+    assert depth["depth_points"]["expected_update_rate"] == 0.0
+
+
+def test_navigation_launch_uses_depth_params_only_when_explicitly_enabled():
+    text = NAVIGATION_LAUNCH_FILE.read_text(encoding="utf-8")
+
+    assert "_env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'true')" in text
+    assert "nav2_params_origin.yaml" in text
+    assert "nav2_params_depth_obstacles.yaml" in text
+
+
+def test_depth_pipeline_health_check_covers_topic_tf_and_costmap():
+    text = DEPTH_CHECK_SCRIPT.read_text(encoding="utf-8")
+
+    assert DEPTH_CHECK_SCRIPT.stat().st_mode & 0o111
+    assert "ros2 topic list -t" in text
+    assert "ros2 topic hz /depth_obstacles/points" in text
+    assert "tf2_echo base_link camera_lower_depth_optical_frame" in text
+    assert "ros2 param get /local_costmap/local_costmap plugins" in text
+
+
+def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
+    tree = ast.parse(HTTP_SERVER_FILE.read_text(encoding="utf-8"))
+    topics = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "NAVIGATION_DEBUG_BAG_TOPICS"
+            for target in node.targets
+        ):
+            topics = ast.literal_eval(node.value)
+            break
+
+    assert topics == [
+        "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw", "/scan",
+        "/cmd_vel_nav", "/cmd_vel_pre_collision", "/cmd_vel_collision", "/cmd_vel",
+        "/local_costmap/costmap", "/local_costmap/published_footprint",
+        "/global_costmap/costmap", "/global_costmap/published_footprint", "/plan",
+        "/task_goal", "/map", "/depth_obstacles/points",
+        "/depth_obstacle_filter/status", "/bypass_events",
+        "/parameter_events",
+    ]
+
+
+def test_rpp_collision_warning_is_throttled():
+    text = RPP_CONTROLLER_FILE.read_text(encoding="utf-8")
+
+    assert (
+        'RCLCPP_WARN_THROTTLE(\n'
+        '        logger_, *clock_, 1000,\n'
+        '        "RegulatedPurePursuitController detected collision ahead!'
+    ) in text
+
+
+def test_controller_server_does_not_override_nav2_for_ordinary_obstacles():
+    text = CONTROLLER_SERVER_FILE.read_text(encoding="utf-8")
+    branch = text.split("if (generic_realtime_avoidance_only_) {", 1)[1]
+    branch = branch.split("scene_mode_ = SCENE_OPEN;", 1)[0]
+
+    assert "publishZeroVelocity()" not in branch
 
 
 def test_rpp_can_disable_terminal_goal_rotation_independently():

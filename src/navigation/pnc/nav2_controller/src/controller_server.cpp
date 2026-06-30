@@ -1288,17 +1288,8 @@ void ControllerServer::computeAndPublishVelocity()
     const bool side_close = left_close || right_close;
 
     if (generic_realtime_avoidance_only_) {
-      if (close_obstacle_in_path) {
-        RCLCPP_WARN_THROTTLE(
-          get_logger(), *this->get_clock(), 1000,
-          "Realtime avoidance stop: close obstacle on path. dist=%.2f thresh=%.2f x_base=%.2f y_base=%.2f",
-          close_obstacle_dist, close_obstacle_thresh, close_obstacle_x_base, close_obstacle_y_base);
-        publishZeroVelocity();
-        return;
-      }
-
-      // Disable scene-specific doorway/corridor/wall-follow state machines and keep
-      // a pure global-path tracking + realtime obstacle stop behavior.
+      // Obstacle avoidance belongs to the controller and local costmap. The
+      // downstream collision monitor remains the final slowdown/stop layer.
       scene_mode_ = SCENE_OPEN;
       scene_progress_pose_valid_ = false;
       doorway_centerline_mode_active_ = false;

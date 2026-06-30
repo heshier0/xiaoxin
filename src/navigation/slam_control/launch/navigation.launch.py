@@ -28,9 +28,24 @@ from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import RewrittenYaml
 
 
+def _env_flag(name, default='false'):
+    return os.environ.get(name, default).strip().lower() in {
+        '1', 'true', 'yes', 'on'}
+
+
 def generate_launch_description():
     # Get the launch directory
     bringup_dir = get_package_share_directory('slam_control')
+    use_depth_obstacles = _env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'true')
+    require_depth_obstacles = _env_flag(
+        'ROBOT_REQUIRE_DEPTH_OBSTACLES', 'true')
+    if require_depth_obstacles and not use_depth_obstacles:
+        raise RuntimeError(
+            'ROBOT_REQUIRE_DEPTH_OBSTACLES=true requires ROBOT_USE_DEPTH_OBSTACLES=true')
+    default_params_name = (
+        'nav2_params_depth_obstacles.yaml'
+        if use_depth_obstacles else 'nav2_params_origin.yaml'
+    )
 
     namespace = LaunchConfiguration('namespace')
     use_sim_time = LaunchConfiguration('use_sim_time')
@@ -100,7 +115,7 @@ def generate_launch_description():
 
     declare_params_file_cmd = DeclareLaunchArgument(
         'params_file',
-        default_value=os.path.join(bringup_dir, 'params', 'nav2_params_origin.yaml'),
+        default_value=os.path.join(bringup_dir, 'params', default_params_name),
         description='Full path to the ROS2 parameters file to use for all launched nodes')
 
     declare_autostart_cmd = DeclareLaunchArgument(

@@ -1,0 +1,132 @@
+import ast
+from pathlib import Path
+import sys
+import types
+
+
+if 'geometry_msgs.msg' not in sys.modules:
+    geometry_msgs = types.ModuleType('geometry_msgs')
+    geometry_msgs.msg = types.ModuleType('geometry_msgs.msg')
+    geometry_msgs.msg.PoseStamped = type('PoseStamped', (), {})
+    geometry_msgs.msg.Twist = type('Twist', (), {})
+    sys.modules['geometry_msgs'] = geometry_msgs
+    sys.modules['geometry_msgs.msg'] = geometry_msgs.msg
+
+from robot_server import navigation_task_manager
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+HTTP_SERVER = (
+    REPO_ROOT / 'src/navigation/robot_server/robot_server/http_server.py'
+)
+
+
+def _ready(required, status, age):
+    predicate = getattr(
+        navigation_task_manager, 'depth_obstacle_status_ready', None)
+    assert callable(predicate), 'depth_obstacle_status_ready is missing'
+    return predicate(required, status, age)
+
+
+def _error(required, status, age):
+    predicate = getattr(
+        navigation_task_manager, 'depth_obstacle_status_error', None)
+    assert callable(predicate), 'depth_obstacle_status_error is missing'
+    return predicate(required, status, age)
+
+
+def test_default_mode_can_run_without_depth_status():
+    assert _ready(False, None, float('inf')) is True
+
+
+def test_required_mode_rejects_missing_unhealthy_or_stale_depth():
+    assert _ready(True, None, 0.0) is False
+    assert _ready(True, {'healthy': False}, 0.0) is False
+    assert _ready(True, {'pipeline_ready': False}, 0.0) is False
+    assert _ready(True, {'healthy': True}, 10.1) is False
+    assert _ready(True, {'pipeline_ready': True}, 10.1) is False
+
+
+def test_required_mode_accepts_fresh_healthy_depth_with_zero_output_points():
+    status = {
+        'pipeline_ready': True,
+        'healthy': True,
+        'output_points': 0,
+        'front_corridor_points': 0,
+        'closest_x': None,
+    }
+    assert _ready(True, status, 0.5) is True
+    assert _ready(True, status, 4.5) is True
+    assert _error(True, status, 0.5) is None
+
+
+def test_required_mode_accepts_fresh_healthy_depth():
+    status = {
+        'healthy': True,
+        'front_corridor_points': 0,
+        'closest_x': None,
+    }
+    assert _ready(True, status, 0.5) is True
+    assert _ready(True, status, 4.5) is True
+
+
+def test_required_mode_reports_false_obstacle_in_clear_scene_gate():
+    corridor = {
+        'healthy': True,
+        'front_corridor_points': 4,
+        'closest_x': 1.0,
+    }
+    too_close = {
+        'healthy': True,
+        'front_corridor_points': 0,
+        'closest_x': 0.7,
+    }
+
+    assert _error(True, corridor, 0.5) == 'depth_false_obstacle'
+    assert _error(True, too_close, 0.5) == 'depth_false_obstacle'
+
+
+def test_all_navigation_handlers_use_depth_required_gate():
+    text = HTTP_SERVER.read_text(encoding='utf-8')
+    for handler, next_handler in (
+        ('_handle_navigate_to_pose', '_handle_follow_waypoints'),
+        ('_handle_follow_waypoints', '_handle_go_home'),
+        ('_handle_go_home', '_handle_check_reachability'),
+    ):
+        body = text.split(f'def {handler}', 1)[1].split(f'def {next_handler}', 1)[0]
+        assert '_depth_required_navigation_error()' in body
+
+
+def test_robot_server_defaults_to_required_depth_without_external_startup_env():
+    text = HTTP_SERVER.read_text(encoding='utf-8')
+
+    assert 'REQUIRE_DEPTH_OBSTACLES", "true"' in text
+    assert 'RECORD_RAW_DEPTH_POINTS", "false"' in text
+
+
+def test_raw_depth_debug_topics_are_configurable():
+    tree = ast.parse(HTTP_SERVER.read_text(encoding='utf-8'))
+    assignments = {
+        target.id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+        and target.id == 'RAW_DEPTH_DEBUG_BAG_TOPICS'
+    }
+
+    assert assignments['RAW_DEPTH_DEBUG_BAG_TOPICS'] == [
+        '/camera_lower/camera_lower/depth/color/points',
+        '/camera_lower/camera_lower/depth/points',
+        '/camera_lower/camera_lower/points',
+    ]
+    assert '/depth_obstacle_filter/status' in HTTP_SERVER.read_text(
+        encoding='utf-8').split('RAW_DEPTH_DEBUG_BAG_TOPICS', 1)[0]
+
+
+def test_http_gate_returns_distinct_false_obstacle_error():
+    text = HTTP_SERVER.read_text(encoding='utf-8')
+
+    assert "'error': 'depth_false_obstacle'" in text
+    assert "'depth_status':" in text
+    assert "/depth_obstacle_status" in text

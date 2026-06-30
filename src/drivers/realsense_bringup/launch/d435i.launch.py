@@ -166,6 +166,27 @@ def _realsense_include(camera_cfg, usb_port_override=None, serial_no=None):
         'pointcloud.enable': _bool_str(rs.get('pointcloud.enable', False)),
     }
 
+    for key in (
+        'enable_depth',
+        'enable_color',
+        'enable_infra1',
+        'enable_infra2',
+        'pointcloud.ordered_pc',
+        'pointcloud.allow_no_texture_points',
+    ):
+        if key in rs:
+            launch_arguments[key] = _bool_str(rs[key])
+
+    if rs.get('config_file'):
+        config_file = rs['config_file']
+        if not os.path.isabs(config_file):
+            config_file = os.path.join(
+                get_package_share_directory('realsense_bringup'),
+                'config',
+                config_file,
+            )
+        launch_arguments['config_file'] = config_file
+
     if serial_no:
         launch_arguments['serial_no'] = f"_{serial_no}"
     if 'unite_imu_method' in rs:
@@ -174,10 +195,32 @@ def _realsense_include(camera_cfg, usb_port_override=None, serial_no=None):
         launch_arguments['enable_sync'] = 'true'
     if rs.get('global_time_enabled'):
         launch_arguments['global_time_enabled'] = 'true'
+    if 'rotation_filter.enable' in rs:
+        launch_arguments['rotation_filter.enable'] = _bool_str(
+            rs['rotation_filter.enable'])
+    if 'rotation_filter.rotation' in rs:
+        launch_arguments['rotation_filter.rotation'] = str(
+            rs['rotation_filter.rotation'])
 
     return IncludeLaunchDescription(
         PythonLaunchDescriptionSource(rs_launch),
         launch_arguments=launch_arguments.items(),
+    )
+
+
+def _depth_obstacle_filter_parameters(camera_cfg):
+    params = dict(camera_cfg['depth_obstacle_filter'])
+    params.pop('enabled', None)
+    return params
+
+
+def _depth_obstacle_filter(camera_cfg):
+    return Node(
+        package='realsense_bringup',
+        executable='depth_obstacle_filter',
+        name='depth_obstacle_filter',
+        output='screen',
+        parameters=[_depth_obstacle_filter_parameters(camera_cfg)],
     )
 
 
@@ -234,6 +277,9 @@ def _launch_setup(context, *args, **kwargs):
             )
         ))
         camera_actions = [_realsense_include(cfg, serial_no=serial_no)]
+        depth_filter = cfg.get('depth_obstacle_filter', {})
+        if depth_filter.get('enabled', False):
+            camera_actions.append(_depth_obstacle_filter(cfg))
         if index == 0 or len(selected) == 1:
             actions.extend(camera_actions)
         else:

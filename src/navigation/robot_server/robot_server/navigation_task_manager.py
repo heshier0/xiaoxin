@@ -1,5 +1,6 @@
 import logging
 import math
+import os
 import threading
 import time
 
@@ -7,6 +8,53 @@ from geometry_msgs.msg import PoseStamped, Twist
 
 
 logger = logging.getLogger("NavigationTaskManager")
+
+DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"))
+
+
+def depth_obstacle_status_error(
+        required, status, status_age,
+        max_age=DEPTH_STATUS_MAX_AGE,
+        max_front_corridor_points=3, min_closest_x=0.8,
+        require_clear_on_start=True):
+    if not required:
+        return None
+
+    if not isinstance(status, dict):
+        return 'depth_obstacles_not_ready'
+
+    if 'pipeline_ready' in status:
+        if status.get('pipeline_ready') is not True:
+            return 'depth_obstacles_not_ready'
+    elif status.get('healthy') is not True:
+        return 'depth_obstacles_not_ready'
+
+    if not (0.0 <= status_age <= max_age):
+        return 'depth_obstacles_not_ready'
+
+    output_points = status.get('output_points')
+    if isinstance(output_points, (int, float)) and output_points == 0:
+        return None
+
+    if not require_clear_on_start:
+        return None
+
+    front_points = status.get('front_corridor_points', 0)
+    closest_x = status.get('closest_x')
+
+    if isinstance(front_points, (int, float)) and (
+            front_points > max_front_corridor_points):
+        return 'depth_false_obstacle'
+
+    if isinstance(closest_x, (int, float)) and closest_x < min_closest_x:
+        return 'depth_false_obstacle'
+
+    return None
+
+
+def depth_obstacle_status_ready(required, status, status_age, max_age=DEPTH_STATUS_MAX_AGE):
+    return depth_obstacle_status_error(
+        required, status, status_age, max_age=max_age) is None
 
 
 class NavigationTaskManager:

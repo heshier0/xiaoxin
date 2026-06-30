@@ -421,7 +421,9 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
         logger_, *clock_, 1000,
         "Doorway transit retained despite projected side-frame collision %.2f m ahead", carrot_dist);
     } else {
-      RCLCPP_WARN(logger_, "RegulatedPurePursuitController detected collision ahead! %.2f m away", carrot_dist);
+      RCLCPP_WARN_THROTTLE(
+        logger_, *clock_, 1000,
+        "RegulatedPurePursuitController detected collision ahead! %.2f m away", carrot_dist);
       throw nav2_core::PlannerException("RegulatedPurePursuitController detected collision ahead!");
     }
   }

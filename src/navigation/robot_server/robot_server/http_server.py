@@ -30,7 +30,10 @@ from action_msgs.msg import GoalStatus, GoalStatusArray
 from ament_index_python.packages import get_package_share_directory
 
 from robot_server.robot_navigator import BasicNavigator, TaskResult
-from robot_server.navigation_task_manager import NavigationTaskManager
+from robot_server.navigation_task_manager import (
+    NavigationTaskManager,
+    depth_obstacle_status_error,
+)
 from robot_server.slam_process_manager import SlamProcessManager
 from robot_server.static_map_checker import StaticMapReachabilityChecker
 
@@ -54,6 +57,20 @@ MAP_BASE_DIR = _MAP if _MAP.endswith(os.sep) else _MAP + os.sep
 BAG_BASE_DIR = bag_dir()
 LOG_BASE_DIR = log_dir()
 MAX_BAG_KEEP = 10  # 最多保留的录制文件数量
+NAVIGATION_DEBUG_BAG_TOPICS = [
+    "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw", "/scan",
+    "/cmd_vel_nav", "/cmd_vel_pre_collision", "/cmd_vel_collision", "/cmd_vel",
+    "/local_costmap/costmap", "/local_costmap/published_footprint",
+    "/global_costmap/costmap", "/global_costmap/published_footprint", "/plan",
+    "/task_goal", "/map", "/depth_obstacles/points",
+    "/depth_obstacle_filter/status", "/bypass_events",
+    "/parameter_events",
+]
+RAW_DEPTH_DEBUG_BAG_TOPICS = [
+    "/camera_lower/camera_lower/depth/color/points",
+    "/camera_lower/camera_lower/depth/points",
+    "/camera_lower/camera_lower/points",
+]
 _STATE = state_dir()
 POSE_SAVE_FILE = os.path.join(_STATE, "last_known_pose.json")
 RELOCALIZATION_LOCK_FILE = os.path.join(_STATE, "manual_relocalization_required.lock")
@@ -79,6 +96,17 @@ def _default_go_home_behavior_tree():
 
 def _env_flag(name, default='false'):
     return os.environ.get(name, default).strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+REQUIRE_DEPTH_OBSTACLES = _env_flag("ROBOT_REQUIRE_DEPTH_OBSTACLES", "true")
+RECORD_RAW_DEPTH_POINTS = _env_flag("ROBOT_RECORD_RAW_DEPTH_POINTS", "false")
+DEPTH_SANITY_FRONT_CORRIDOR_MAX_POINTS = int(os.environ.get(
+    "ROBOT_DEPTH_SANITY_FRONT_CORRIDOR_MAX_POINTS", "3"))
+DEPTH_SANITY_CLOSEST_X_MIN = float(os.environ.get(
+    "ROBOT_DEPTH_SANITY_CLOSEST_X_MIN", "0.80"))
+DEPTH_SANITY_REQUIRE_CLEAR_ON_START = _env_flag(
+    "ROBOT_DEPTH_SANITY_REQUIRE_CLEAR_ON_START", "true")
+DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"))
 
 QUEUE_START_SKIP_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_SKIP_DISTANCE", "0.60"))
 QUEUE_HEADING_MIN_SEGMENT = float(os.environ.get("ROBOT_QUEUE_HEADING_MIN_SEGMENT", "0.10"))
@@ -347,6 +375,11 @@ class NavigationServer:
         self._scan_lock = threading.Lock()
         self._last_scan = None
         self._last_scan_time = 0.0
+        self.require_depth_obstacles = REQUIRE_DEPTH_OBSTACLES
+        self._depth_status_lock = threading.Lock()
+        self._depth_status = None
+        self._depth_status_time = 0.0
+        self._depth_pipeline_ready = None
 
         # 静态地图可达性检测器
         self.static_map_checker = StaticMapReachabilityChecker()
@@ -363,6 +396,11 @@ class NavigationServer:
         self.raw_cmd_vel_pub = self.navigator.create_publisher(Twist, DOCK_DIRECT_CMD_TOPIC, 10)
         self.docking_collision_bypass_pub = self.navigator.create_publisher(
             Bool, '/docking_collision_bypass', 10)
+        self.depth_status_sub = self.navigator.create_subscription(
+            String,
+            '/depth_obstacle_filter/status',
+            self._depth_status_callback,
+            10)
         self._docking_collision_bypass_active = False
         logger.info("Direct finalize cmd_vel publisher uses %s", DIRECT_CMD_TOPIC)
         logger.info("Go-home dock direct cmd_vel publisher uses %s", DOCK_DIRECT_CMD_TOPIC)
@@ -1461,6 +1499,127 @@ class NavigationServer:
         )
         logger.info("Subscribed to /scan for stuck recovery side-clearance decisions")
 
+    def _depth_status_callback(self, msg):
+        try:
+            status = json.loads(msg.data)
+            if not isinstance(status, dict):
+                raise ValueError("depth status must be a JSON object")
+        except (TypeError, ValueError, json.JSONDecodeError) as error:
+            logger.warning("Invalid depth obstacle status: %s", error)
+            return
+
+        pipeline_ready = None
+        if 'pipeline_ready' in status:
+            pipeline_ready = status.get('pipeline_ready') is True
+        elif 'healthy' in status:
+            pipeline_ready = status.get('healthy') is True
+
+        with self._depth_status_lock:
+            previous_ready = self._depth_pipeline_ready
+            self._depth_status = status
+            self._depth_status_time = time.monotonic()
+            self._depth_pipeline_ready = pipeline_ready
+
+        if pipeline_ready is not None and pipeline_ready != previous_ready:
+            if pipeline_ready:
+                logger.info("DEPTH_STATUS_TRANSITION ready=false->true reason=pipeline_ready")
+            else:
+                reason = "pipeline_not_ready"
+                if isinstance(status, dict):
+                    if status.get('input_ready') is False:
+                        reason = "input_not_ready"
+                    elif status.get('output_ready') is False:
+                        reason = "output_not_ready"
+                    elif status.get('tf_ready') is False:
+                        reason = "tf_not_ready"
+                logger.warning(
+                    "DEPTH_STATUS_TRANSITION ready=true->false reason=%s", reason)
+
+    def _depth_status_snapshot(self):
+        with self._depth_status_lock:
+            status = (
+                dict(self._depth_status) if isinstance(self._depth_status, dict)
+                else None)
+            status_time = self._depth_status_time
+        status_age = (
+            time.monotonic() - status_time
+            if status_time > 0.0 else float('inf')
+        )
+        return status, status_age
+
+    def _depth_status_detail(self, error_code):
+        status, status_age = self._depth_status_snapshot()
+        detail = {
+            'error': error_code,
+            'status_age': round(status_age, 3) if math.isfinite(status_age) else None,
+            'require_depth_obstacles': self.require_depth_obstacles,
+        }
+        if not isinstance(status, dict):
+            detail['reason'] = 'missing'
+            return detail
+
+        for key in (
+            'pipeline_ready', 'healthy', 'input_ready', 'output_ready', 'tf_ready',
+            'clear_scene_ok', 'obstacle_detected', 'front_obstacle_detected',
+            'input_hz', 'output_hz', 'last_input_age', 'last_output_age',
+            'output_points', 'front_corridor_points', 'closest_x', 'active_topic',
+        ):
+            if key in status:
+                detail[key] = status.get(key)
+
+        if error_code == 'depth_obstacles_not_ready':
+            if status_age > DEPTH_STATUS_MAX_AGE:
+                detail['reason'] = 'stale'
+            elif status.get('pipeline_ready') is False or status.get('healthy') is False:
+                detail['reason'] = 'pipeline_not_ready'
+            else:
+                detail['reason'] = 'not_ready'
+        elif error_code == 'depth_false_obstacle':
+            detail['reason'] = 'false_obstacle'
+        return detail
+
+    def _is_depth_obstacle_ready(self):
+        return self._depth_obstacle_error() is None
+
+    def _depth_obstacle_error(self):
+        status, status_age = self._depth_status_snapshot()
+        return depth_obstacle_status_error(
+            self.require_depth_obstacles,
+            status,
+            status_age,
+            max_age=DEPTH_STATUS_MAX_AGE,
+            max_front_corridor_points=(
+                DEPTH_SANITY_FRONT_CORRIDOR_MAX_POINTS),
+            min_closest_x=DEPTH_SANITY_CLOSEST_X_MIN,
+            require_clear_on_start=DEPTH_SANITY_REQUIRE_CLEAR_ON_START,
+        )
+
+    def _depth_required_navigation_error(self):
+        error = self._depth_obstacle_error()
+        if error is None:
+            return None
+        depth_status = self._depth_status_detail(error)
+        if error == 'depth_false_obstacle':
+            logger.error("DEPTH_FALSE_OBSTACLE reject navigation request")
+            return jsonify({
+                'accepted': False,
+                'error': 'depth_false_obstacle',
+                'message': (
+                    'Depth obstacle filter reports obstacles in front '
+                    'corridor in clear-scene sanity gate'),
+                'depth_status': depth_status,
+            }), 503
+        logger.error(
+            "DEPTH_REQUIRED_NOT_READY reject navigation request reason=%s age=%s",
+            depth_status.get('reason'),
+            depth_status.get('status_age'))
+        return jsonify({
+            'accepted': False,
+            'error': 'depth_obstacles_not_ready',
+            'message': '/depth_obstacle_filter/status pipeline is required but not ready',
+            'depth_status': depth_status,
+        }), 503
+
     def _scan_callback(self, msg):
         with self._scan_lock:
             self._last_scan = msg
@@ -1599,9 +1758,10 @@ class NavigationServer:
             cmd = ["ros2", "bag", "record", "-o", bag_path] + topics
         else:
             # 录制核心话题，避免录制所有话题导致磁盘溢出
-            cmd = ["ros2", "bag", "record", "-o", bag_path,
-                   "/scan", "/tf", "/tf_static", "/cmd_vel", "/map", "/odom",
-                   "/wheel_odom", "/foot_state", "/imu/data_raw", "/plan", "/task_goal"]
+            default_topics = list(NAVIGATION_DEBUG_BAG_TOPICS)
+            if RECORD_RAW_DEPTH_POINTS:
+                default_topics.extend(RAW_DEPTH_DEBUG_BAG_TOPICS)
+            cmd = ["ros2", "bag", "record", "-o", bag_path] + default_topics
         
         try:
             logger.info(f"Starting bag recording: {bag_name} with topics: {topics if topics else 'default'}")
@@ -2556,6 +2716,7 @@ class NavigationServer:
         self.app.add_url_rule('/go_home', view_func=self._handle_go_home, methods=['POST'])
         # 状态查询
         self.app.add_url_rule('/nav_state', view_func=self._handle_get_nav_state, methods=['GET'])
+        self.app.add_url_rule('/depth_obstacle_status', view_func=self._handle_get_depth_obstacle_status, methods=['GET'])
         self.app.add_url_rule('/current_pose', view_func=self._handle_get_current_pose, methods=['GET'])
         # 建图与地图管理
         self.app.add_url_rule('/start_mapping', view_func=self._handle_start_mapping, methods=['POST'])
@@ -2639,6 +2800,24 @@ class NavigationServer:
             'last_queue_summary': self._get_last_queue_summary(),
         }), 200
 
+    def _handle_get_depth_obstacle_status(self):
+        status, status_age = self._depth_status_snapshot()
+        gate_error = self._depth_obstacle_error()
+        detail = self._depth_status_detail(gate_error or 'ready')
+        if gate_error is None:
+            detail['state'] = 'ready'
+        elif gate_error == 'depth_false_obstacle':
+            detail['state'] = 'false_obstacle'
+        elif detail.get('reason') == 'stale':
+            detail['state'] = 'stale'
+        else:
+            detail['state'] = 'not_ready'
+        detail['status_age'] = round(status_age, 3) if math.isfinite(status_age) else None
+        detail['gate_error'] = gate_error
+        if isinstance(status, dict):
+            detail['status'] = status
+        return jsonify(detail), 200
+
     def _handle_get_current_pose(self):
         try:
            if not self.navigator.tf_buffer.can_transform(
@@ -2682,6 +2861,9 @@ class NavigationServer:
     def _handle_navigate_to_pose(self):
         if not self._navigation_request_allowed():
             return jsonify({'error': 'Robot is busy'}), 409
+        depth_error = self._depth_required_navigation_error()
+        if depth_error:
+            return depth_error
         if not self._enforce_pose_health_or_lock("navigate_to_pose precheck"):
             return jsonify({'error': 'Robot localization is not ready'}), 409
         data = request.get_json() or {}
@@ -2694,6 +2876,9 @@ class NavigationServer:
     def _handle_follow_waypoints(self):
         if not self._navigation_request_allowed():
             return jsonify({'error': 'Robot is busy'}), 409
+        depth_error = self._depth_required_navigation_error()
+        if depth_error:
+            return depth_error
         if not self._enforce_pose_health_or_lock("follow_waypoints precheck"):
             return jsonify({'error': 'Robot localization is not ready'}), 409
         data = request.get_json() or {}
@@ -2722,6 +2907,9 @@ class NavigationServer:
     def _handle_go_home(self):
         if not self._navigation_request_allowed():
             return jsonify({'error': 'Robot is busy'}), 409
+        depth_error = self._depth_required_navigation_error()
+        if depth_error:
+            return depth_error
         if not self._enforce_pose_health_or_lock("go_home precheck"):
             return jsonify({'error': 'Robot localization is not ready'}), 409
         data = request.get_json() or {}

@@ -13,8 +13,8 @@ cameras:
       xyz: [0.121, 0.0, 1.015]
       rpy: [0.0, 0.349, 0.0]
     realsense:
-      depth_module.depth_profile: "640x480x10"
-      rgb_camera.color_profile: "640x480x10"
+      depth_module.depth_profile: "640x480x6"
+      rgb_camera.color_profile: "640x480x6"
       align_depth.enable: true
       enable_gyro: false
       enable_accel: false
@@ -27,15 +27,53 @@ cameras:
     tf:
       parent: base_link
       child: camera_lower_link
-      xyz: [0.342, 0.0, 0.076]
-      rpy: [0.0, 0.349, 0.0]
+      xyz: [0.3388, 0.0, 0.07734]
+      rpy: [0.0, 0.3491, 0.0]
     realsense:
-      depth_module.depth_profile: "640x480x10"
-      rgb_camera.color_profile: "640x480x10"
-      align_depth.enable: true
+      depth_module.depth_profile: "424x240x15"
+      rgb_camera.color_profile: "640x480x15"
+      align_depth.enable: false
+      enable_depth: true
+      enable_color: true
+      enable_infra1: false
+      enable_infra2: false
       enable_gyro: true
       enable_accel: true
       unite_imu_method: "2"
       enable_sync: true
       global_time_enabled: true
-      pointcloud.enable: false
+      pointcloud.enable: true
+      pointcloud.ordered_pc: false
+      pointcloud.allow_no_texture_points: true
+      config_file: realsense_lower_pointcloud.yaml
+      rotation_filter.enable: true
+      rotation_filter.rotation: 180.0
+    # D435i depth feeds Nav2 local_costmap depth_voxel_layer via /depth_obstacles/points.
+    # This is perception-only; FollowPath still uses RPP (not a depth-aware controller).
+    depth_obstacle_filter:
+      enabled: true
+      status_publish_hz: 1.0
+      input_topic_candidates:
+        - /camera_lower/camera_lower/depth/color/points
+        - /camera_lower/camera_lower/depth/points
+        - /camera_lower/camera_lower/points
+      output_topic: /depth_obstacles/points
+      target_frame: base_link
+      min_x: 0.50
+      max_x: 2.20
+      min_y: -1.00
+      max_y: 1.00
+      min_z: 0.15
+      max_z: 1.2
+      voxel_size: 0.05
+      max_rate_hz: 8.0
+      input_stride: 4
+      max_input_points_per_frame: 25000
+      debug_log_period_sec: 5.0
+      self_mask_max_x: 0.50
+      self_mask_half_width: 0.38
+      self_mask_max_z: 0.40
+      cluster_leaf: 0.12
+      min_cluster_raw_points: 30
+      min_cluster_voxels: 3
+      transform_timeout: 0.1

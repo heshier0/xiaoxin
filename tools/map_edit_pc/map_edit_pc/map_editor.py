@@ -99,14 +99,15 @@ class MapEditor(QMainWindow):
     signal_show_warning = pyqtSignal(str, str)  # (title, message)
     signal_show_critical = pyqtSignal(str, str)  # (title, message)
     signal_show_info = pyqtSignal(str, str)  # (title, message)
+    signal_depth_status = pyqtSignal(str, str, str)  # (text, style, tooltip)
     
     def __init__(self, ip=None):
         super().__init__()
-        self.setWindowTitle("地图编辑器 PC 版（V7.0.0）")
+        self.setWindowTitle(f"地图编辑器 PC 版（V{MAP_EDIT_PC_VERSION}）")
         self.setGeometry(0, 0, 1000, 700)
 
-        # 启动: python -m map_edit_pc [机器人IP]
-        # 或 export MAP_EDIT_ROBOT_IP=<IP>
+        # PC: python -m map_edit_pc [机器人IP]  或 export MAP_EDIT_ROBOT_IP=<IP>
+        # ROS2: ros2 run map_edit map_edit_node -- <机器人IP>
         self.default_ip = ip if ip else pc_config.default_robot_ip()
         self.rosbridge_port = pc_config.rosbridge_port()
         self.map_topic_name = "/map"
@@ -156,6 +157,7 @@ class MapEditor(QMainWindow):
         self.signal_show_warning.connect(self._on_show_warning)
         self.signal_show_critical.connect(self._on_show_critical)
         self.signal_show_info.connect(self._on_show_info)
+        self.signal_depth_status.connect(self._on_depth_status)
 
         # 新增：定时器用于轮询导航状态
         self.status_timer = QTimer()
@@ -181,6 +183,9 @@ class MapEditor(QMainWindow):
         # 导航状态缓存：轮询失败时保持上次成功结果，避免误报「无法连接服务器」
         self._nav_status_cache = ("就绪", "color: #5cb85c;")
         self._nav_api_timeout = 2.0
+        self._depth_status_cache = ("Depth: --", "color: #64748b;")
+        self._depth_popup_suppress_until = 0.0
+        self._last_depth_popup_error = None
 
         # 定时轮询机器人位置（通过 HTTP /current_pose），不依赖 rosbridge 话题订阅
         # 500ms 一次，保证启动后自动出现位置，不受 Cartographer 启动时序影响
@@ -210,7 +215,7 @@ class MapEditor(QMainWindow):
         QTimer.singleShot(500, self.show_help)
 
     def _try_load_default_map_from_disk(self):
-        """从 map_edit_pc/maps 加载 .yaml/.pgm（默认 /home/user/map_edit_pc/maps）。
+        """从 map_dir 加载 .yaml/.pgm 作为底图。
 
         界面栅格优先来自 rosbridge 的 /map；若定位未启动，仍可从本地目录显示底图。
         """
@@ -227,7 +232,7 @@ class MapEditor(QMainWindow):
                 hint = f' 无法列出 maps 目录 {base}: {e}'
             print(
                 f'[map_edit_pc] 未找到默认地图 {yaml_path}；'
-                f'请设置 MAP_EDIT_DEFAULT_MAP=<无后缀名> 或菜单「切换地图」。{hint}',
+                f'请设置 MAP_EDIT_DEFAULT_MAP / ROBOT_DEFAULT_MAP_STEM 或菜单「切换地图」。{hint}',
             )
             return
         try:
@@ -893,6 +898,15 @@ class MapEditor(QMainWindow):
         status_box.addWidget(self.nav_status_label)
         status_box.addStretch()
         bottom_layout.addLayout(status_box)
+
+        depth_box = QHBoxLayout()
+        depth_box.addWidget(QLabel("Depth:"))
+        self.depth_status_label = QLabel("Depth: --")
+        self.depth_status_label.setStyleSheet("color: #64748b; font-weight: bold;")
+        self.depth_status_label.setToolTip("深度相机 pipeline 健康状态（点击导航前参考）")
+        depth_box.addWidget(self.depth_status_label)
+        depth_box.addStretch()
+        bottom_layout.addLayout(depth_box)
         
         bottom_group.setLayout(bottom_layout)
         control_layout.addWidget(bottom_group)
@@ -977,8 +991,100 @@ class MapEditor(QMainWindow):
         self.nav_status_label.setText(text)
         self.nav_status_label.setStyleSheet(style)
 
+    @pyqtSlot(str, str, str)
+    def _on_depth_status(self, text, style, tooltip):
+        self._apply_depth_status(text, style, tooltip or None)
+
+    def _format_depth_status_display(self, payload):
+        state = payload.get('state', 'unknown')
+        status_age = payload.get('status_age')
+        age_text = f"{status_age:.1f}s" if isinstance(status_age, (int, float)) else "--"
+        if state == 'ready':
+            return (f"Depth: Ready ({age_text})", "color: #16a34a; font-weight: bold;")
+        if state == 'false_obstacle':
+            return ("Depth: False Obstacle", "color: #ea580c; font-weight: bold;")
+        if state == 'stale':
+            return (f"Depth: Stale ({age_text})", "color: #dc2626; font-weight: bold;")
+        return (f"Depth: Not Ready ({age_text})", "color: #dc2626; font-weight: bold;")
+
+    def _apply_depth_status(self, text, style, tooltip=None):
+        self._depth_status_cache = (text, style)
+        self.depth_status_label.setText(text)
+        self.depth_status_label.setStyleSheet(style)
+        if tooltip:
+            self.depth_status_label.setToolTip(tooltip)
+
+    def poll_depth_status(self):
+        try:
+            resp = requests.get(
+                f"{self.api_base_url}/depth_obstacle_status",
+                timeout=self._nav_api_timeout,
+            )
+            if resp.status_code != 200:
+                return
+            payload = resp.json()
+            text, style = self._format_depth_status_display(payload)
+            detail_bits = []
+            for key in (
+                'pipeline_ready', 'input_hz', 'output_hz', 'output_points',
+                'front_corridor_points', 'reason',
+            ):
+                if key in payload:
+                    detail_bits.append(f"{key}={payload[key]}")
+            tooltip = " | ".join(detail_bits) if detail_bits else None
+            self._apply_depth_status(text, style, tooltip)
+        except Exception:
+            pass
+
+    def _handle_navigation_api_failure(self, res, action_label):
+        error_info = res.get('error', '未知错误') if res else '无法连接服务器'
+        self.signal_status_message.emit(f"{action_label}失败: {error_info}")
+
+        depth_errors = {'depth_obstacles_not_ready', 'depth_false_obstacle'}
+        if isinstance(res, dict) and res.get('error') in depth_errors:
+            depth_status = res.get('depth_status') or {}
+            if res.get('error') == 'depth_false_obstacle':
+                ui_state = 'false_obstacle'
+            elif depth_status.get('reason') == 'stale':
+                ui_state = 'stale'
+            else:
+                ui_state = 'not_ready'
+            text, style = self._format_depth_status_display({
+                'state': ui_state,
+                'status_age': depth_status.get('status_age'),
+            })
+            detail_bits = [
+                f"{key}={depth_status[key]}"
+                for key in (
+                    'reason', 'status_age', 'pipeline_ready', 'input_hz',
+                    'output_hz', 'output_points', 'front_corridor_points',
+                )
+                if key in depth_status
+            ]
+            self.signal_depth_status.emit(
+                text, style, " | ".join(detail_bits) if detail_bits else "")
+
+            now = time.time()
+            error_code = res.get('error')
+            if (
+                error_code != self._last_depth_popup_error or
+                now >= self._depth_popup_suppress_until
+            ):
+                self._last_depth_popup_error = error_code
+                self._depth_popup_suppress_until = now + 30.0
+                detail = "\n".join(detail_bits) if detail_bits else error_info
+                self.signal_show_critical.emit(
+                    "深度状态",
+                    f"{action_label}被拒绝：{error_info}\n\n{detail}\n\n"
+                    "右上角 Depth 状态栏会持续显示；30 秒内不会重复弹窗。",
+                )
+            return
+
+        self.signal_show_critical.emit("错误", f"{action_label}失败: {error_info}")
+
     def poll_navigation_state(self):
         """从服务器获取当前导航状态；失败时保留上次成功状态。"""
+        self.poll_depth_status()
         try:
             resp = requests.get(
                 f"{self.api_base_url}/nav_state",
@@ -1068,9 +1174,7 @@ class MapEditor(QMainWindow):
                 self.signal_status_message.emit(f"导航已启动：前往 {point.tag}")
                 self.signal_nav_status.emit(f"前往 {point.tag}")
             else:
-                error_info = res_nav.get('error', '未知错误') if res_nav else '无法连接服务器'
-                self.signal_status_message.emit(f"导航启动失败: {error_info}")
-                self.signal_show_critical.emit("错误", f"导航请求失败: {error_info}")
+                self._handle_navigation_api_failure(res_nav, "导航请求")
 
         # 使用线程避免阻塞UI
         Thread(target=do_navigation, daemon=True).start()
@@ -1135,9 +1239,7 @@ class MapEditor(QMainWindow):
                 self.signal_status_message.emit(f"已发送返航充电({home_tag})请求")
                 self.signal_nav_status.emit(f"返航至 {home_tag}")
             else:
-                error_info = res.get('error', '未知错误') if res else '无法连接服务器'
-                self.signal_status_message.emit(f"返航启动失败: {error_info}")
-                self.signal_show_critical.emit("错误", f"返航请求失败: {error_info}")
+                self._handle_navigation_api_failure(res, "返航请求")
 
         Thread(target=do_home_nav, daemon=True).start()
 
@@ -1181,8 +1283,7 @@ class MapEditor(QMainWindow):
                 self.signal_nav_status.emit("执行中: 多点任务")
                 self.signal_status_message.emit(f"多点导航已启动")
             else:
-                error_msg = res.get('error', '未知错误') if res else '服务器无响应'
-                self.signal_show_critical.emit("发布失败", f"多点导航任务启动失败: {error_msg}")
+                self._handle_navigation_api_failure(res, "多点导航")
 
         # 使用线程异步执行，避免界面卡死
         Thread(target=do_batch_nav, daemon=True).start()
@@ -1305,7 +1406,6 @@ class MapEditor(QMainWindow):
             res = self.call_api('/change_map', data={'map_name': self.file_name})
             if res and res.get('error'):
                 QMessageBox.critical(self, "切换地图失败", f"{res.get('error')}")
-            self.load_points(file_path.replace('.yaml', '.json'))
     
     def update_map_display(self):
         """仅触发重绘，不修改原始地图，保留缩放状态"""
@@ -1344,10 +1444,13 @@ class MapEditor(QMainWindow):
             "</ul>"
             "<b>4. 连接与地图文件:</b>"
             "<ul>"
-            "   <li>PC 版<b>无需安装 ROS2</b>，通过 HTTP（端口 <b>2333</b>）与 rosbridge WebSocket（端口 <b>9091</b>）连接机器人。</li>"
-            "   <li>在顶部「机器人连接」输入 IP 后点击「连接」；或启动时执行：<code>python -m map_edit_pc 192.168.42.1</code>，也可设置环境变量 <b>MAP_EDIT_ROBOT_IP</b>。</li>"
-            "   <li>界面地图优先来自 rosbridge 的 <b>/map</b>；同时从本地 <b>/home/user/map_edit_pc/maps</b>（可用 <b>MAP_EDIT_MAP_DIR</b> 覆盖）加载默认地图 yaml/pgm 作为底图。</li>"
-            "   <li>可从机器人同步地图到 PC：<code>./sync_maps_from_robot.sh</code></li>"
+            "   <li>通过 HTTP（端口 <b>2333</b>）与 rosbridge WebSocket（端口 <b>9091</b>）连接机器人；PC 版<b>无需安装 ROS2</b>。</li>"
+            "   <li>在顶部「机器人连接」输入 IP 后点击「连接」；PC 启动：<code>python -m map_edit_pc 192.168.42.1</code>；"
+            "机器人本机：<code>ros2 run map_edit map_edit_node</code>；远程：<code>ros2 run map_edit map_edit_node -- &lt;IP&gt;</code>。"
+            "环境变量：<b>MAP_EDIT_ROBOT_IP</b> / <b>MAP_EDIT_ROSBRIDGE_HOST</b>。</li>"
+            "   <li>界面地图优先来自 rosbridge 的 <b>/map</b>；同时从本地地图目录加载默认 yaml/pgm 作为底图"
+            "（PC 默认 <b>MAP_EDIT_HOME/maps</b>，机器人默认 <b>ROBOT_MAP_DIR</b> 或 ~/robot_xiaoxin_ws/maps）。</li>"
+            "   <li>PC 可从机器人同步地图：<code>./sync_maps_from_robot.sh</code></li>"
             "</ul>"
             "<b>5. 其他说明:</b>"
             "<ul>"
@@ -1575,7 +1678,7 @@ class MapEditor(QMainWindow):
             pass
         event.accept()
 
-def main():
+def main(args=None):
     app = QApplication(sys.argv)
 
     target_ip = None

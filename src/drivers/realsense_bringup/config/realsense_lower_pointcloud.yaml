@@ -1,0 +1,5 @@
+# RealSense 4.56.4 on the robot exposes its optimized pointcloud filter under
+# pointcloud__neon_.* while rs_launch.py still accepts pointcloud.* arguments.
+pointcloud__neon_.enable: true
+pointcloud__neon_.ordered_pc: false
+pointcloud__neon_.allow_no_texture_points: true

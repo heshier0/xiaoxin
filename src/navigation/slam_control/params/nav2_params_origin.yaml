@@ -77,7 +77,7 @@ bt_navigator_navigate_to_pose_rclcpp_node:
 controller_server:
   ros__parameters:
     use_sim_time: False                    # 是否使用仿真时钟
-    controller_frequency: 10.0             # 控制器主循环频率（Hz）
+    controller_frequency: 15.0             # RPP 轻量单控制器主循环频率（Hz）
     min_x_velocity_threshold: 0.001      # 判定 x 向速度非零的最小阈值（m/s）
     min_y_velocity_threshold: 0.5          # 判定 y 向速度非零的最小阈值（全向底盘用，差速设为较大值）
     min_theta_velocity_threshold: 0.001    # 判定角速度非零的最小阈值（rad/s）
@@ -123,7 +123,7 @@ controller_server:
     generic_realtime_avoidance_only: true  # 正确拼写：仅使用通用实时避障
     progress_checker_plugin: "progress_checker"      # 进度检查器插件名
     goal_checker_plugins: ["general_goal_checker", "position_goal_checker", "precise_goal_checker"]  # 目标检查器插件列表
-    controller_plugins: ["FollowPath", "GoHomeFollowPath"]     # 路径跟踪控制器插件列表
+    controller_plugins: ["FollowPath"]     # 普通导航与返航共用唯一 RPP 控制器
 
     # 进度检查器：检测机器人是否在超时内沿路径有实质移动
     progress_checker:
@@ -198,45 +198,6 @@ controller_server:
       max_angular_accel: 0.50
       #goal_rotation_mode_exit_tolerance_multiplier: 1.8  # 退出终点旋转模式的容差倍数
 
-    # 返航到 tag0 staging 点：先朝路径/tag0 方向转正，再沿路径前进到附近
-    GoHomeFollowPath:
-      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
-
-      desired_linear_vel: 0.20
-      lookahead_dist: 0.85
-      min_lookahead_dist: 0.60
-      max_lookahead_dist: 1.20
-      lookahead_time: 3.5
-      transform_tolerance: 0.30
-      use_velocity_scaled_lookahead_dist: true
-      use_interpolation: true
-
-      min_approach_linear_velocity: 0.050
-      approach_velocity_scaling_dist: 0.35
-
-      max_allowed_time_to_collision_up_to_carrot: 1.0
-      use_collision_detection: true
-
-      doorway_transit_active: false
-      doorway_transit_max_linear_vel: 0.10
-      doorway_transit_max_angular_vel: 0.10
-
-      use_regulated_linear_velocity_scaling: true
-      use_cost_regulated_linear_velocity_scaling: true
-      regulated_linear_scaling_min_radius: 0.45
-      regulated_linear_scaling_min_speed: 0.080
-
-      cost_scaling_dist: 0.35
-      cost_scaling_gain: 1.0
-      inflation_cost_scaling_factor: 3.0
-
-      allow_reversing: false
-      use_rotate_to_heading: false
-      rotate_to_goal_heading: false
-      rotate_to_heading_min_angle: 0.35
-      rotate_to_heading_angular_vel: 0.20
-      max_angular_accel: 0.50
-
 local_costmap:
   local_costmap:
     ros__parameters:
@@ -256,7 +217,7 @@ local_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint 多边形（米）
       footprint_padding: 0.01              # footprint 外扩安全边距（米）
       
-      plugins: ["obstacle_layer", "inflation_layer"]  # 代价地图图层插件列表
+      plugins: ["obstacle_layer", "inflation_layer"]
       
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"  # 膨胀层插件
@@ -280,6 +241,30 @@ local_costmap:
           obstacle_min_range: 0.05           # 障碍物标记最小距离（米）
           observation_persistence: 0.25     # 观测数据保留时间（秒）
           expected_update_rate: 0.20
+      depth_voxel_layer:
+        plugin: "nav2_costmap_2d::VoxelLayer"
+        enabled: False
+        publish_voxel_map: False
+        footprint_clearing_enabled: True
+        origin_z: 0.0
+        z_resolution: 0.05
+        z_voxels: 16
+        max_obstacle_height: 1.2
+        mark_threshold: 1
+        observation_sources: depth_points
+        depth_points:
+          topic: /depth_obstacles/points
+          data_type: "PointCloud2"
+          marking: True
+          clearing: True
+          obstacle_min_range: 0.15
+          obstacle_max_range: 2.5
+          raytrace_min_range: 0.0
+          raytrace_max_range: 3.0
+          min_obstacle_height: 0.05
+          max_obstacle_height: 1.2
+          expected_update_rate: 0.15
+          observation_persistence: 0.2
       #always_send_full_costmap: False      # 是否每次发布完整代价地图（false 可省带宽）
 
 global_costmap:

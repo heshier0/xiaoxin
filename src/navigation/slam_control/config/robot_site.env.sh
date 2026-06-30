@@ -16,6 +16,9 @@ fi
 # : "${ROBOT_DEFAULT_MAP_PATH:=/data/maps/building1}"
 : "${ROBOT_LOG_DIR:=${HOME}/ros_log}"
 : "${ROBOT_STATE_DIR:=${ROBOT_XIAOXIN_WS}/robot_state}"
+: "${ROBOT_USE_DEPTH_OBSTACLES:=true}"
+: "${ROBOT_REQUIRE_DEPTH_OBSTACLES:=true}"
+: "${ROBOT_RECORD_RAW_DEPTH_POINTS:=false}"
 
 # 默认不 source 其它 install（仅 /opt/ros + 本 workspace）
 : "${ROBOT_UNDERLAY_SETUPS:=}"
@@ -24,6 +27,7 @@ fi
 # : "${CARTO_DEBUG_SAVE_STITCHED_GRID:=/tmp}"
 
 export ROBOT_XIAOXIN_WS ROBOT_MAP_DIR ROBOT_DEFAULT_MAP_STEM ROBOT_LOG_DIR ROBOT_STATE_DIR ROBOT_UNDERLAY_SETUPS
+export ROBOT_USE_DEPTH_OBSTACLES ROBOT_REQUIRE_DEPTH_OBSTACLES ROBOT_RECORD_RAW_DEPTH_POINTS
 
 _LOCAL_OVERRIDE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/robot_site.local.env.sh"
 if [ -f "${_LOCAL_OVERRIDE}" ]; then
