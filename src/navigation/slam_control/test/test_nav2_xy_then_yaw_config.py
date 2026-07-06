@@ -68,6 +68,34 @@ def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
         )
 
 
+def test_regular_navigation_uses_early_bidirectional_spin_recovery():
+    for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
+        with params_file.open("r", encoding="utf-8") as stream:
+            params = yaml.safe_load(stream)
+        assert params["controller_server"]["ros__parameters"]["failure_tolerance"] == 2.0
+
+    for bt_name in ("single.xml", "multiple.xml"):
+        tree = ET.parse(BT_DIR / bt_name)
+        recovery = tree.find(".//Sequence[@name='ControllerRecovery']")
+        assert recovery is not None
+        assert recovery.find("./BackUp") is None
+
+        spin_fallback = recovery.find("./Fallback[@name='EarlySmallSpin']")
+        assert spin_fallback is not None
+        assert [node.attrib.get("spin_dist") for node in spin_fallback.findall("./Spin")] == [
+            "0.20",
+            "-0.20",
+        ]
+
+        children = list(recovery)
+        spin_index = children.index(spin_fallback)
+        assert children[spin_index + 1].tag == "ClearEntireCostmap"
+        assert children[spin_index + 1].attrib["service_name"] == (
+            "local_costmap/clear_entirely_local_costmap"
+        )
+        assert tree.find(".//RoundRobin[@name='RecoveryActions']/BackUp") is not None
+
+
 def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     params = _controller_params()
     position_checker = params["position_goal_checker"]

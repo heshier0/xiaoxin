@@ -25,6 +25,7 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('angular_epsilon', 0.03)
         self.declare_parameter('blocked_linear_epsilon', 0.01)
         self.declare_parameter('blocked_angular_ratio', 0.25)
+        self.declare_parameter('collision_cmd_timeout', 0.6)
         self.declare_parameter('scan_timeout', 0.35)
         self.declare_parameter('min_valid_range', 0.05)
         self.declare_parameter('prediction_time', 0.8)
@@ -45,6 +46,8 @@ class RotationSafetyFilter(Node):
         self.angular_epsilon = float(self.get_parameter('angular_epsilon').value)
         self.blocked_linear_epsilon = float(self.get_parameter('blocked_linear_epsilon').value)
         self.blocked_angular_ratio = float(self.get_parameter('blocked_angular_ratio').value)
+        self.collision_cmd_timeout = max(
+            0.05, float(self.get_parameter('collision_cmd_timeout').value))
         self.scan_timeout = float(self.get_parameter('scan_timeout').value)
         self.min_valid_range = max(0.0, float(self.get_parameter('min_valid_range').value))
         self.prediction_time = float(self.get_parameter('prediction_time').value)
@@ -65,6 +68,8 @@ class RotationSafetyFilter(Node):
 
         self._lock = threading.Lock()
         self._last_raw_cmd = Twist()
+        self._last_collision_cmd = None
+        self._last_collision_time = 0.0
         self._last_scan = None
         self._last_scan_time = 0.0
         self._last_release_log = 0.0
@@ -88,8 +93,20 @@ class RotationSafetyFilter(Node):
             % (raw_topic, collision_topic, output_topic, scan_topic, docking_bypass_topic))
 
     def _raw_cmd_cb(self, msg):
+        now = time.monotonic()
         with self._lock:
             self._last_raw_cmd = msg
+            collision_cmd = self._last_collision_cmd
+            collision_age = now - self._last_collision_time
+            scan = self._last_scan
+            scan_age = now - self._last_scan_time
+            docking_bypass = self._docking_bypass
+
+        if collision_cmd is None or collision_age <= self.collision_cmd_timeout:
+            return
+        if not self._should_consider_release(msg, collision_cmd):
+            return
+        self._process_collision_cmd(msg, collision_cmd, scan, scan_age, docking_bypass)
 
     def _scan_cb(self, msg):
         with self._lock:
@@ -104,12 +121,20 @@ class RotationSafetyFilter(Node):
             self.get_logger().warn('docking_collision_bypass = %s' % str(bool(msg.data)).lower())
 
     def _collision_cmd_cb(self, collision_cmd):
+        now = time.monotonic()
         with self._lock:
+            self._last_collision_cmd = collision_cmd
+            self._last_collision_time = now
             raw_cmd = self._last_raw_cmd
             scan = self._last_scan
-            scan_age = time.monotonic() - self._last_scan_time
+            scan_age = now - self._last_scan_time
             docking_bypass = self._docking_bypass
 
+        self._process_collision_cmd(
+            raw_cmd, collision_cmd, scan, scan_age, docking_bypass)
+
+    def _process_collision_cmd(
+            self, raw_cmd, collision_cmd, scan, scan_age, docking_bypass):
         if docking_bypass and self._is_docking_bypass_command(raw_cmd):
             self._pub.publish(raw_cmd)
             self._log_throttled(

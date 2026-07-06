@@ -28,6 +28,7 @@ from robot_server.navigation_task_manager import NavigationTaskManager
 class RobotState(Enum):
     IDLE = "IDLE"
     NAVIGATING = "NAVIGATING"
+    DOCKING = "DOCKING"
     CHARGING = "CHARGING"
     LEAVING_CHARGER = "LEAVE_CHARGER"
     CANCELLING = "CANCELLING"
@@ -418,6 +419,83 @@ def test_appended_tag0_is_marked_as_home_landing():
     assert waypoints[-1]["skip_yaw_finalize"] is True
     assert waypoints[-1]["skip_anchor"] is True
     assert waypoints[-1]["skip_final_refine"] is True
+
+
+def test_queue_success_continues_into_go_home_docking(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    home_landing = {
+        "x": 0.25,
+        "y": 0.08,
+        "theta": math.pi,
+        "tag": "__home_landing__",
+        "home_landing": True,
+        "skip_final_refine": True,
+    }
+    docking_calls = []
+
+    monkeypatch.setattr(manager, "_prepare_queue_waypoints", lambda _data: [home_landing])
+    monkeypatch.setattr(
+        manager, "_run_queue_waypoints_sequentially", lambda _waypoints: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_maybe_refine_queue_final_waypoint", lambda _waypoint: None)
+    monkeypatch.setattr(
+        manager,
+        "_complete_go_home_docking",
+        lambda pose: docking_calls.append(pose) or TaskResult.SUCCEEDED,
+        raising=False)
+
+    manager.run_navigation_task(
+        "WAYPOINTS",
+        {"waypoints": [home_landing], "home_pose": home_pose})
+
+    assert docking_calls == [home_pose]
+    assert manager.server.finished[-1] == (TaskResult.SUCCEEDED, "WAYPOINTS")
+
+
+def test_queue_failure_does_not_start_go_home_docking(monkeypatch):
+    manager = make_manager((1.0, 0.0, 0.0))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    waypoint = {"x": 1.0, "y": 0.0, "theta": 0.0, "tag": "tag_1"}
+    docking_calls = []
+
+    monkeypatch.setattr(manager, "_prepare_queue_waypoints", lambda _data: [waypoint])
+    monkeypatch.setattr(
+        manager, "_run_queue_waypoints_sequentially", lambda _waypoints: TaskResult.FAILED)
+    monkeypatch.setattr(
+        manager,
+        "_complete_go_home_docking",
+        lambda pose: docking_calls.append(pose) or TaskResult.SUCCEEDED,
+        raising=False)
+
+    manager.run_navigation_task(
+        "WAYPOINTS",
+        {"waypoints": [waypoint], "home_pose": home_pose})
+
+    assert docking_calls == []
+    assert manager.server.finished[-1] == (TaskResult.FAILED, "WAYPOINTS")
+
+
+def test_complete_go_home_docking_waits_for_charging(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    docking_calls = []
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: docking_calls.append("start") or True,
+        get_status=lambda: "CHARGING",
+    )
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    result = manager._complete_go_home_docking(home_pose)
+
+    assert result == TaskResult.SUCCEEDED
+    assert docking_calls == ["start"]
+    assert manager.server.state == RobotState.CHARGING
+    assert manager.server.docking_bypass is False
 
 
 def test_home_landing_finalize_accepts_xy_without_yaw_alignment():

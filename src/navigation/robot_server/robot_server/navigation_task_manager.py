@@ -275,6 +275,19 @@ class NavigationTaskManager:
             ):
                 self._maybe_refine_queue_final_waypoint(final_queue_waypoint)
 
+            if (
+                mode != 'SINGLE' and
+                nav_result == self.TaskResult.SUCCEEDED and
+                final_queue_waypoint is not None and
+                self._is_home_landing_waypoint(
+                    1, 1, waypoint=final_queue_waypoint) and
+                isinstance(data, dict) and
+                isinstance(data.get('home_pose'), dict) and
+                server._get_state() != self.RobotState.CANCELLING
+            ):
+                logger.info("Queue home landing reached; continuing into automatic charging.")
+                nav_result = self._complete_go_home_docking(data['home_pose'])
+
             if nav_result == self.TaskResult.FAILED and server._get_state() != self.RobotState.CANCELLING:
                 server._set_manual_relocalization_required(
                     False,
@@ -295,8 +308,6 @@ class NavigationTaskManager:
 
     def run_go_home_task(self, pose: dict):
         server = self.server
-        RobotState = self.RobotState
-        TaskResult = self.TaskResult
 
         self.active.set()
         try:
@@ -305,51 +316,58 @@ class NavigationTaskManager:
                 server._set_state(self.RobotState.IDLE)
                 return
 
-            nav_result = self._prepare_home_docking_pose(pose)
-            if nav_result == self.TaskResult.CANCELED:
+            result = self._complete_go_home_docking(pose)
+            if result == self.TaskResult.CANCELED:
                 return
-
-            if nav_result == self.TaskResult.SUCCEEDED and not server.docking_client:
-                logger.error("Docking client is unavailable after go-home navigation.")
-                server._set_state(self.RobotState.IDLE)
-                return
-
-            if nav_result == self.TaskResult.SUCCEEDED and server.docking_client:
-                server._set_state(self.RobotState.DOCKING)
-                if not self._verify_home_back_in_ready(pose):
-                    logger.error("Go-home back-in pose changed before docking; refusing to reverse.")
-                    server._set_state(self.RobotState.IDLE)
-                    return
-                server._set_docking_collision_bypass(True, "go_home_dock_backin")
-                if not server.docking_client.start_docking_aligned():
-                    logger.error("Failed to call /start_docking_aligned service.")
-                    server._set_state(self.RobotState.IDLE)
-                    return
-                t0 = time.time()
-                while time.time() - t0 < 60.0:
-                    ds = server.docking_client.get_status()
-                    if ds == "CHARGING":
-                        server._set_state(self.RobotState.CHARGING)
-                        return
-                    elif ds == "FAILED":
-                        logger.error("Docking failed after go-home pose alignment.")
-                        server._set_state(self.RobotState.IDLE)
-                        return
-                    time.sleep(1.0)
-                logger.error("Docking did not reach CHARGING within timeout.")
-                server._set_state(self.RobotState.IDLE)
-            elif nav_result != self.TaskResult.SUCCEEDED:
-                logger.error("Go-home navigation failed: %s", nav_result)
+            if result != self.TaskResult.SUCCEEDED:
                 server._set_state(self.RobotState.IDLE)
         except Exception as e:
             logger.exception("GoHome task error: %s", e)
             server._set_state(self.RobotState.IDLE)
         finally:
-            server._set_docking_collision_bypass(False, "go_home_finished")
             self.active.clear()
             server._stop_bag_record()
             if server._get_internal_state_value() != self.RobotState.CHARGING.value:
                 server._sync_idle_or_charging_state()
+
+    def _complete_go_home_docking(self, pose):
+        server = self.server
+        try:
+            nav_result = self._prepare_home_docking_pose(pose)
+            if nav_result == self.TaskResult.CANCELED:
+                return nav_result
+            if nav_result != self.TaskResult.SUCCEEDED:
+                logger.error("Go-home navigation failed: %s", nav_result)
+                return nav_result
+            if not server.docking_client:
+                logger.error("Docking client is unavailable after go-home navigation.")
+                return self.TaskResult.FAILED
+
+            server._set_state(self.RobotState.DOCKING)
+            if not self._verify_home_back_in_ready(pose):
+                logger.error("Go-home back-in pose changed before docking; refusing to reverse.")
+                return self.TaskResult.FAILED
+
+            server._set_docking_collision_bypass(True, "go_home_dock_backin")
+            if not server.docking_client.start_docking_aligned():
+                logger.error("Failed to call /start_docking_aligned service.")
+                return self.TaskResult.FAILED
+
+            t0 = time.time()
+            while time.time() - t0 < 60.0:
+                docking_status = server.docking_client.get_status()
+                if docking_status == "CHARGING":
+                    server._set_state(self.RobotState.CHARGING)
+                    return self.TaskResult.SUCCEEDED
+                if docking_status == "FAILED":
+                    logger.error("Docking failed after go-home pose alignment.")
+                    return self.TaskResult.FAILED
+                time.sleep(1.0)
+
+            logger.error("Docking did not reach CHARGING within timeout.")
+            return self.TaskResult.FAILED
+        finally:
+            server._set_docking_collision_bypass(False, "go_home_finished")
 
     def _prepare_queue_waypoints(self, queue_request):
         if isinstance(queue_request, dict):

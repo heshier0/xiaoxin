@@ -13,18 +13,29 @@ def home_dir() -> str:
 
 
 def map_dir() -> str:
-    """本地地图目录，默认 <MAP_EDIT_HOME>/maps，即 /home/user/map_edit_pc/maps。"""
+    """本地地图目录。"""
     raw = os.environ.get("MAP_EDIT_MAP_DIR", "").strip()
     if raw:
         return os.path.realpath(os.path.expanduser(raw))
     legacy = os.environ.get("ROBOT_MAP_DIR", "").strip()
     if legacy:
         return os.path.realpath(os.path.expanduser(legacy))
+    ws = os.environ.get(
+        "ROBOT_XIAOXIN_WS",
+        os.path.join(os.path.expanduser("~"), "robot_xiaoxin_ws"),
+    )
+    maps_in_ws = os.path.realpath(os.path.join(ws, "maps"))
+    if os.path.isdir(maps_in_ws):
+        return maps_in_ws
     return os.path.realpath(os.path.join(home_dir(), "maps"))
 
 
 def default_map_stem() -> str:
-    return os.environ.get("MAP_EDIT_DEFAULT_MAP", os.environ.get("ROBOT_DEFAULT_MAP_STEM", "myfloor3"))
+    for key in ("MAP_EDIT_DEFAULT_MAP", "ROBOT_DEFAULT_MAP_STEM"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    return "myfloor3"
 
 
 def default_robot_ip() -> str:

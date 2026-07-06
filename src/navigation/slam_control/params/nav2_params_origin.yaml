@@ -81,7 +81,7 @@ controller_server:
     min_x_velocity_threshold: 0.001      # 判定 x 向速度非零的最小阈值（m/s）
     min_y_velocity_threshold: 0.5          # 判定 y 向速度非零的最小阈值（全向底盘用，差速设为较大值）
     min_theta_velocity_threshold: 0.001    # 判定角速度非零的最小阈值（rad/s）
-    failure_tolerance: 4.0               # 控制器连续失败容忍时间（秒）后触发恢复
+    failure_tolerance: 2.0               # 控制器连续失败 2 秒后尽早触发旋转恢复
     odom_topic: /odom                      # 里程计话题
 
     # 过门场景由 doorway transit 接管接近/离开连续性；关闭分段目标，避免在门框内插入停转对准点
@@ -215,7 +215,7 @@ local_costmap:
       resolution: 0.05                     # 栅格分辨率（米/格）
       
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint 多边形（米）
-      footprint_padding: 0.01              # footprint 外扩安全边距（米）
+      footprint_padding: 0.055             # 每侧外扩 5.5cm，覆盖手臂尺寸、测量和定位误差
       
       plugins: ["obstacle_layer", "inflation_layer"]
       
@@ -282,7 +282,7 @@ global_costmap:
      
       # 与局部 footprint 一致，避免全局规划在门框处过度贴边
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint
-      footprint_padding: 0.01              # footprint 外扩边距（米）
+      footprint_padding: 0.055             # 与局部及旋转安全外廓一致
  
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]  # 图层插件列表
      
