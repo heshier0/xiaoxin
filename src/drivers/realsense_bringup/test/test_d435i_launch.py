@@ -57,6 +57,20 @@ def test_resolve_camera_serials_reports_missing_configured_port():
         module._resolve_camera_serials(cameras, {'8-1.4': '243722073472'})
 
 
+def test_resolve_camera_serials_allows_missing_configured_port():
+    module = _load_launch_module()
+    cameras = {
+        'upper': {'usb_port_id': '8-1.2'},
+        'lower': {'usb_port_id': '8-1.4'},
+    }
+
+    assert module._resolve_camera_serials(
+        cameras,
+        {'8-1.4': '243722073472'},
+        allow_missing=True,
+    ) == {'lower': '243722073472'}
+
+
 def test_lower_camera_enables_depth_and_color_pointcloud():
     config_path = PACKAGE_ROOT / 'config' / 'camera_config.yaml'
     with config_path.open('r', encoding='utf-8') as stream:

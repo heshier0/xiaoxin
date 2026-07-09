@@ -123,7 +123,7 @@ def _scan_realsense_devices():
     return _parse_rs_enumerate_devices(result.stdout)
 
 
-def _resolve_camera_serials(cameras, port_to_serial):
+def _resolve_camera_serials(cameras, port_to_serial, allow_missing=False):
     serials = {}
     connected_ports = ', '.join(sorted(port_to_serial)) or '<none>'
 
@@ -131,6 +131,8 @@ def _resolve_camera_serials(cameras, port_to_serial):
         usb_port_id = _normalize_usb_port_id(cfg['usb_port_id'])
         serial_no = port_to_serial.get(usb_port_id)
         if not serial_no:
+            if allow_missing:
+                continue
             raise RuntimeError(
                 f"{role} expected USB port {usb_port_id}, but connected "
                 f"RealSense USB ports are: {connected_ports}"
@@ -264,10 +266,29 @@ def _launch_setup(context, *args, **kwargs):
             cfg['usb_port_id'] = usb_port_override
         selected_cameras[role] = cfg
 
-    serials = _resolve_camera_serials(selected_cameras, _scan_realsense_devices())
+    port_to_serial = _scan_realsense_devices()
+    serials = _resolve_camera_serials(
+        selected_cameras,
+        port_to_serial,
+        allow_missing=len(selected) > 1,
+    )
+    if not serials:
+        connected_ports = ', '.join(sorted(port_to_serial)) or '<none>'
+        raise RuntimeError(
+            f"No selected RealSense camera is connected; detected USB ports: "
+            f"{connected_ports}"
+        )
 
     actions = []
-    for index, role in enumerate(selected):
+    for role in selected:
+        if role not in serials:
+            actions.append(LogInfo(msg=(
+                f"WARNING: skipping {role}; expected USB port "
+                f"{selected_cameras[role]['usb_port_id']} is not connected"
+            )))
+
+    resolved = [role for role in selected if role in serials]
+    for index, role in enumerate(resolved):
         cfg = selected_cameras[role]
         serial_no = serials[role]
         actions.append(LogInfo(
@@ -280,7 +301,7 @@ def _launch_setup(context, *args, **kwargs):
         depth_filter = cfg.get('depth_obstacle_filter', {})
         if depth_filter.get('enabled', False):
             camera_actions.append(_depth_obstacle_filter(cfg))
-        if index == 0 or len(selected) == 1:
+        if index == 0:
             actions.extend(camera_actions)
         else:
             actions.append(TimerAction(

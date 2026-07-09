@@ -405,7 +405,7 @@ def test_close_to_dock_facing_tag0_backs_away_before_turning(monkeypatch):
     assert "escape" in calls[0][3]
 
 
-def test_appended_tag0_is_marked_as_home_landing():
+def test_home_pose_is_not_appended_as_queue_waypoint():
     manager = make_manager((0.0, 0.0, 0.0))
 
     waypoints = manager._prepare_queue_waypoints({
@@ -413,28 +413,17 @@ def test_appended_tag0_is_marked_as_home_landing():
         "home_pose": {"x": 0.25, "y": 0.08, "theta": math.pi},
     })
 
-    assert waypoints[-1]["tag"] == "__home_landing__"
-    assert waypoints[-1]["dock_tag"] == "tag_0"
-    assert waypoints[-1]["home_landing"] is True
-    assert waypoints[-1]["skip_yaw_finalize"] is True
-    assert waypoints[-1]["skip_anchor"] is True
-    assert waypoints[-1]["skip_final_refine"] is True
+    assert len(waypoints) == 1
+    assert waypoints[-1]["tag"] == "tag_1"
 
 
-def test_queue_success_continues_into_go_home_docking(monkeypatch):
-    manager = make_manager((0.25, 0.08, math.pi))
+def test_queue_success_continues_directly_into_go_home_docking(monkeypatch):
+    manager = make_manager((1.0, 0.0, 0.0))
     home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
-    home_landing = {
-        "x": 0.25,
-        "y": 0.08,
-        "theta": math.pi,
-        "tag": "__home_landing__",
-        "home_landing": True,
-        "skip_final_refine": True,
-    }
+    waypoint = {"x": 1.0, "y": 0.0, "theta": 0.0, "tag": "tag_1"}
     docking_calls = []
 
-    monkeypatch.setattr(manager, "_prepare_queue_waypoints", lambda _data: [home_landing])
+    monkeypatch.setattr(manager, "_prepare_queue_waypoints", lambda _data: [waypoint])
     monkeypatch.setattr(
         manager, "_run_queue_waypoints_sequentially", lambda _waypoints: TaskResult.SUCCEEDED)
     monkeypatch.setattr(manager, "_maybe_refine_queue_final_waypoint", lambda _waypoint: None)
@@ -446,7 +435,7 @@ def test_queue_success_continues_into_go_home_docking(monkeypatch):
 
     manager.run_navigation_task(
         "WAYPOINTS",
-        {"waypoints": [home_landing], "home_pose": home_pose})
+        {"waypoints": [waypoint], "home_pose": home_pose})
 
     assert docking_calls == [home_pose]
     assert manager.server.finished[-1] == (TaskResult.SUCCEEDED, "WAYPOINTS")

@@ -190,10 +190,10 @@ class NavigationTaskManager:
                     logger.info("Queue navigation skipped because all waypoints are already within %.2f m of the current pose.",
                                 server.queue_start_skip_distance)
                     nav_result = self.TaskResult.SUCCEEDED
-                    return
-                final_queue_waypoint = prepared_waypoints[-1]
-                final_queue_goal = self._queue_goal_tuple(final_queue_waypoint)
-                nav_result = self._run_queue_waypoints_sequentially(prepared_waypoints)
+                else:
+                    final_queue_waypoint = prepared_waypoints[-1]
+                    final_queue_goal = self._queue_goal_tuple(final_queue_waypoint)
+                    nav_result = self._run_queue_waypoints_sequentially(prepared_waypoints)
 
             if (
                 mode == 'SINGLE' and
@@ -278,14 +278,11 @@ class NavigationTaskManager:
             if (
                 mode != 'SINGLE' and
                 nav_result == self.TaskResult.SUCCEEDED and
-                final_queue_waypoint is not None and
-                self._is_home_landing_waypoint(
-                    1, 1, waypoint=final_queue_waypoint) and
                 isinstance(data, dict) and
                 isinstance(data.get('home_pose'), dict) and
                 server._get_state() != self.RobotState.CANCELLING
             ):
-                logger.info("Queue home landing reached; continuing into automatic charging.")
+                logger.info("Queue navigation finished; continuing directly into automatic charging.")
                 nav_result = self._complete_go_home_docking(data['home_pose'])
 
             if nav_result == self.TaskResult.FAILED and server._get_state() != self.RobotState.CANCELLING:
@@ -501,26 +498,6 @@ class NavigationTaskManager:
                 )
         elif near_home:
             logger.info("Queue departure waypoint disabled near home; starting directly toward first real waypoint.")
-
-        if home_x is not None:
-            final_waypoint = prepared[-1]
-            if self._distance_xy(final_waypoint['x'], final_waypoint['y'], home_x, home_y) > self.queue_departure_min_distance:
-                prepared.append({
-                    'x': home_x,
-                    'y': home_y,
-                    'theta': home_theta if home_theta is not None else final_waypoint['theta'],
-                    'tag': '__home_landing__',
-                    'dock_tag': 'tag_0',
-                    'home_landing': True,
-                    'skip_yaw_finalize': self.queue_home_landing_skip_yaw,
-                    'skip_anchor': self.queue_home_landing_skip_anchor,
-                    'skip_final_refine': self.queue_home_landing_skip_final_refine,
-                })
-                logger.info(
-                    "Appended home landing pose as final queue destination: "
-                    "home=(%.2f, %.2f, %.2f), total_goals=%d",
-                    home_x, home_y, home_theta if home_theta is not None else 0.0, len(prepared)
-                )
 
         # Each tag's stored yaw is part of its task pose and completion check.
         # Route heading may guide travel, but must not replace that required yaw.

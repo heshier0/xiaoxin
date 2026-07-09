@@ -529,29 +529,29 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
             state->joints[joint_idx].speeds = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT]);
             state->update_flags[joint_idx] |= 0x02;
             
-            // 负载：索引 18-26
-            state->joints[joint_idx].loads = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 2]);
-            state->update_flags[joint_idx] |= 0x04;
+            // // 负载：索引 18-26
+            // state->joints[joint_idx].loads = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 2]);
+            // state->update_flags[joint_idx] |= 0x04;
             
-            // 电压：索引 27-35
-            state->joints[joint_idx].voltages = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 3]);
-            state->update_flags[joint_idx] |= 0x08;
+            // // 电压：索引 27-35
+            // state->joints[joint_idx].voltages = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 3]);
+            // state->update_flags[joint_idx] |= 0x08;
             
-            // 温度：索引 36-44
-            state->joints[joint_idx].temperatures = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 4]);
-            state->update_flags[joint_idx] |= 0x10;
+            // // 温度：索引 36-44
+            // state->joints[joint_idx].temperatures = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 4]);
+            // state->update_flags[joint_idx] |= 0x10;
             
-            // 错误标志：索引 45-53
-            state->joints[joint_idx].error_flags = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 5]);
-            state->update_flags[joint_idx] |= 0x20;
+            // // 错误标志：索引 45-53
+            // state->joints[joint_idx].error_flags = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 5]);
+            // state->update_flags[joint_idx] |= 0x20;
             
-            // 移动标志：索引 54-62
-            state->joints[joint_idx].move_flags = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 6]);
-            state->update_flags[joint_idx] |= 0x40;
+            // // 移动标志：索引 54-62
+            // state->joints[joint_idx].move_flags = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 6]);
+            // state->update_flags[joint_idx] |= 0x40;
             
-            // 电流：索引 63-71
-            state->joints[joint_idx].currents = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 7]);
-            state->update_flags[joint_idx] |= 0x80;
+            // // 电流：索引 63-71
+            // state->joints[joint_idx].currents = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 7]);
+            // state->update_flags[joint_idx] |= 0x80;
         }
 
         // 更新时间戳

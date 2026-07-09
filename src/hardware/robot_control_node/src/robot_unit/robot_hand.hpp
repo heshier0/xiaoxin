@@ -19,7 +19,8 @@ public:
     // 数据格式：先所有关节的位置，再所有关节的速度，以此类推
     // 9个关节，每个关节8个参数
     static constexpr int JOINT_COUNT = 9;
-    static constexpr int PARAM_COUNT = 8;  // 位置、速度、负载、电压、温度、错误标志、移动标志、电流
+    // static constexpr int PARAM_COUNT = 8;  // 位置、速度、负载、电压、温度、错误标志、移动标志、电流、压力
+    static constexpr int PARAM_COUNT = 2;  // 位置、速度
     static constexpr int TOTAL_REGS = JOINT_COUNT * PARAM_COUNT;
 
     enum {
@@ -60,8 +61,8 @@ public:
 
         bool complete() {
             for (size_t i = 0; i < HAND_JOINTS_COUNT; ++i) {
-                // if ((update_flags[i] & 0x1FF) != 0x1FF) return false;
-                if ((update_flags[i] & 0xFF) != 0xFF) return false;
+                // if ((update_flags[i] & 0xFF) != 0xFF) return false;
+                if ((update_flags[i] & 0x03) != 0x03) return false;
             }
             return true;
         }

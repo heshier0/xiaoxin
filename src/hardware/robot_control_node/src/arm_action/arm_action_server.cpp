@@ -1,4 +1,6 @@
 #include "arm_action_server.hpp"
+#include "arm_topic_command.hpp"
+#include "nlohmann/json.hpp"
 #include <thread>
 #include <chrono>
 #include <algorithm>
@@ -6,6 +8,11 @@
 ArmActionServer::ArmActionServer(rclcpp::Node& node, std::shared_ptr<unit::RobotArm> arm)
     : node_(node), arm_(std::move(arm))
 {
+}
+
+ArmActionServer::~ArmActionServer()
+{
+    stop_cmd();
 }
 
 void ArmActionServer::start()
@@ -19,6 +26,7 @@ void ArmActionServer::start()
         std::bind(&ArmActionServer::handle_goal, this, std::placeholders::_1, std::placeholders::_2),
         std::bind(&ArmActionServer::handle_cancel, this, std::placeholders::_1),
         std::bind(&ArmActionServer::handle_accepted, this, std::placeholders::_1));
+    setup_cmd_topics();
 }
 
 rclcpp_action::GoalResponse ArmActionServer::handle_goal(
@@ -36,6 +44,13 @@ rclcpp_action::GoalResponse ArmActionServer::handle_goal(
     }
     if (goal->cycles == 0 || goal->period_sec <= 0.0f) {
         RCLCPP_WARN(node_.get_logger(), "ArmActionServer: cycles or period invalid");
+        return rclcpp_action::GoalResponse::REJECT;
+    }
+    const std::array<int, 4> angles = {
+        goal->lift_angle, goal->extend_angle, goal->roll_angle, goal->elbow_angle};
+    std::string error;
+    if (!validate_arm_angles(goal->arm_side, angles, error)) {
+        RCLCPP_WARN(node_.get_logger(), "ArmActionServer: %s", error.c_str());
         return rclcpp_action::GoalResponse::REJECT;
     }
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -111,4 +126,106 @@ void ArmActionServer::execute(const std::shared_ptr<GoalHandleArmAction> goal_ha
     result->success = true;
     result->message = "ok";
     goal_handle->succeed(result);
+}
+
+void ArmActionServer::setup_cmd_topics()
+{
+    cmd_feedback_pub_ = node_.create_publisher<std_msgs::msg::String>(
+        "arm_action_cmd/feedback", 10);
+    cmd_result_pub_ = node_.create_publisher<std_msgs::msg::String>(
+        "arm_action_cmd/result", 10);
+    cmd_sub_ = node_.create_subscription<std_msgs::msg::String>(
+        "arm_action_cmd/goal", 10,
+        std::bind(&ArmActionServer::on_cmd, this, std::placeholders::_1));
+}
+
+void ArmActionServer::stop_cmd()
+{
+    ++cmd_seq_;
+    cmd_cv_.notify_all();
+    std::lock_guard<std::mutex> lock(cmd_thread_mutex_);
+    if (cmd_thread_.joinable()) cmd_thread_.join();
+}
+
+bool ArmActionServer::wait_or_preempted(
+    std::chrono::duration<double> duration, uint64_t seq)
+{
+    std::unique_lock<std::mutex> lock(cmd_wait_mutex_);
+    return cmd_cv_.wait_for(lock, duration, [this, seq] {
+        return cmd_seq_.load() != seq || !rclcpp::ok();
+    });
+}
+
+void ArmActionServer::publish_cmd_result(
+    bool success, uint64_t seq, const std::string& message)
+{
+    nlohmann::json result;
+    result["success"] = success;
+    result["seq"] = seq;
+    result["message"] = message;
+    std_msgs::msg::String msg;
+    msg.data = result.dump();
+    cmd_result_pub_->publish(msg);
+}
+
+void ArmActionServer::on_cmd(const std_msgs::msg::String::SharedPtr msg)
+{
+    ArmTopicCommand command;
+    std::string error;
+    if (!parse_arm_topic_command(msg->data, command, error)) {
+        publish_cmd_result(false, cmd_seq_.load(), error);
+        return;
+    }
+
+    stop_cmd();
+    const uint64_t seq = cmd_seq_.load();
+    if (command.mode == ArmCommandMode::CANCEL) {
+        publish_cmd_result(true, seq, "canceled");
+        return;
+    }
+    if (command.mode == ArmCommandMode::POSE) {
+        arm_->set_angles(command.arm_side,
+                         std::vector<int>(command.angles.begin(), command.angles.end()));
+        publish_cmd_result(true, seq, "ok");
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(cmd_thread_mutex_);
+    cmd_thread_ = std::thread(
+        &ArmActionServer::execute_cmd_wave, this, command.arm_side,
+        command.angles, command.cycles, command.period_sec, seq);
+}
+
+void ArmActionServer::execute_cmd_wave(
+    int arm_side, std::array<int, 4> angles,
+    uint8_t cycles, float period_sec, uint64_t seq)
+{
+    std::vector<int> pose = {angles[0], angles[1], angles[2], 0};
+    arm_->set_angles(arm_side, pose);
+    if (wait_or_preempted(std::chrono::milliseconds(200), seq)) return;
+
+    const auto half_period = std::chrono::duration<double>(period_sec * 0.5);
+    for (uint8_t i = 0; i < cycles; ++i) {
+        pose[3] = angles[3];
+        arm_->set_angles(arm_side, pose);
+        if (wait_or_preempted(half_period, seq)) return;
+
+        pose[3] = 0;
+        arm_->set_angles(arm_side, pose);
+        if (wait_or_preempted(half_period, seq)) return;
+
+        nlohmann::json feedback;
+        feedback["seq"] = seq;
+        feedback["arm_side"] = arm_side;
+        feedback["mode"] = "wave";
+        feedback["progress"] = float(i + 1) / float(cycles);
+        feedback["cycle_index"] = i + 1;
+        feedback["cycle_total"] = cycles;
+        std_msgs::msg::String msg;
+        msg.data = feedback.dump();
+        cmd_feedback_pub_->publish(msg);
+    }
+
+    arm_->set_angles(arm_side, {0, 0, 0, 0});
+    publish_cmd_result(true, seq, "ok");
 }

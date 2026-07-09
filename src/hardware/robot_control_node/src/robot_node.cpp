@@ -489,10 +489,10 @@ RobotNode::RobotNode() : Node("robot_controller") {
                 arm_side_name(side), state.current_pos[0], ticks_to_rad(state.current_pos[0]));    
         });
 
-	arm_->enable_arm_state_reporting(unit::LEFT_ARM, 1);
+    arm_->enable_arm_state_reporting(unit::LEFT_ARM, 1);
     arm_->enable_arm_state_reporting(unit::RIGHT_ARM, 1);
-    // arm_action_srv_ = std::make_unique<ArmActionServer>(*this, arm_);
-    // arm_action_srv_->start();
+    arm_action_srv_ = std::make_unique<ArmActionServer>(*this, arm_);
+    arm_action_srv_->start();
     
     //
     hand_ = std::make_shared<unit::RobotHand>(udp_);
