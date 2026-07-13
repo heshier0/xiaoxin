@@ -93,7 +93,6 @@ public:
     void wave_back(int hand_side, uint32_t speed);
     //人形机器人
     void welcome_pose();
-    void control_rotate_wrist(int hand_side, uint32_t speed);
     void control_hand_with_positions(int hand_side, const std::vector<uint16_t>& positions, uint32_t speed);
 
     // 打开手寄存器数据自动上报

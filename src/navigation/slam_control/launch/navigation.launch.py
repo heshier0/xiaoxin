@@ -55,7 +55,13 @@ def generate_launch_description():
     use_respawn = LaunchConfiguration('use_respawn')
     log_level = LaunchConfiguration('log_level')
     sim = LaunchConfiguration('sim')
-    cpu_affinity = LaunchConfiguration('cpu_affinity')
+    nav2_cpu_affinity = LaunchConfiguration('nav2_cpu_affinity')
+    collision_monitor_cpu_affinity = LaunchConfiguration(
+        'collision_monitor_cpu_affinity')
+    rotation_safety_cpu_affinity = LaunchConfiguration(
+        'rotation_safety_cpu_affinity')
+    auto_docking_cpu_affinity = LaunchConfiguration(
+        'auto_docking_cpu_affinity')
 
     lifecycle_nodes = ['controller_server',
                     #    'map_server',
@@ -133,10 +139,22 @@ def generate_launch_description():
     declare_log_level_cmd = DeclareLaunchArgument(
         'log_level', default_value='info',
         description='log level')
-    declare_cpu_affinity_cmd = DeclareLaunchArgument(
-        'cpu_affinity',
+    declare_nav2_cpu_affinity_cmd = DeclareLaunchArgument(
+        'nav2_cpu_affinity',
+        default_value='1-2',
+        description='CPU affinity for the multithreaded Nav2 component container.')
+    declare_collision_monitor_cpu_affinity_cmd = DeclareLaunchArgument(
+        'collision_monitor_cpu_affinity',
         default_value='3',
-        description='CPU affinity list for nav nodes; CPU1-4 are high-performance cores on the robot.')
+        description='CPU affinity for collision_monitor.')
+    declare_rotation_safety_cpu_affinity_cmd = DeclareLaunchArgument(
+        'rotation_safety_cpu_affinity',
+        default_value='4',
+        description='CPU affinity for rotation_safety_filter.')
+    declare_auto_docking_cpu_affinity_cmd = DeclareLaunchArgument(
+        'auto_docking_cpu_affinity',
+        default_value='4',
+        description='CPU affinity for the mostly idle auto_docking_node.')
 
     # sim 模式下启动一个假的里程计节点
     simple_odom_node = Node(
@@ -152,7 +170,7 @@ def generate_launch_description():
         name='nav2_container',
         package='rclcpp_components',
         executable='component_container_isolated',
-        prefix=['taskset -c ', cpu_affinity],
+        prefix=['taskset -c ', nav2_cpu_affinity],
         parameters=[configured_params, {'autostart': autostart}],
         arguments=['--ros-args', '--log-level', log_level],
         remappings=remappings,
@@ -227,7 +245,7 @@ def generate_launch_description():
         package='slam_control',
         executable='auto_docking_node',
         name='auto_docking_node',
-        prefix=['taskset -c ', cpu_affinity],
+        prefix=['taskset -c ', auto_docking_cpu_affinity],
         parameters=[{
             'cmd_vel_topic': 'cmd_vel_pre_collision',
             'dock_speed': 0.04,
@@ -246,7 +264,7 @@ def generate_launch_description():
         package='nav2_collision_monitor',
         executable='collision_monitor',
         name='collision_monitor',
-        prefix=['taskset -c ', cpu_affinity],
+        prefix=['taskset -c ', collision_monitor_cpu_affinity],
         parameters=[configured_params],
         output='screen',
     )
@@ -255,7 +273,7 @@ def generate_launch_description():
         package='slam_control',
         executable='rotation_safety_filter',
         name='rotation_safety_filter',
-        prefix=['taskset -c ', cpu_affinity],
+        prefix=['taskset -c ', rotation_safety_cpu_affinity],
         parameters=[{
             'raw_cmd_topic': 'cmd_vel_pre_collision',
             'collision_cmd_topic': 'cmd_vel_collision',
@@ -283,7 +301,10 @@ def generate_launch_description():
     ld.add_action(declare_use_composition_cmd)
     ld.add_action(declare_use_respawn_cmd)
     ld.add_action(declare_log_level_cmd)
-    ld.add_action(declare_cpu_affinity_cmd)
+    ld.add_action(declare_nav2_cpu_affinity_cmd)
+    ld.add_action(declare_collision_monitor_cpu_affinity_cmd)
+    ld.add_action(declare_rotation_safety_cpu_affinity_cmd)
+    ld.add_action(declare_auto_docking_cpu_affinity_cmd)
     ld.add_action(declare_sim_cmd)
 
     ld.add_action(auto_docking_node)

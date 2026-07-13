@@ -13,10 +13,10 @@ constexpr double kPalmMinRad = 1.57;
 constexpr double kPalmMaxRad = -1.57;
 constexpr uint16_t kPalmMinRaw = 700;
 constexpr uint16_t kPalmMaxRaw = 1500;
-constexpr double kRotateWristMinRad = -1.57;
-constexpr double kRotateWristMaxRad = 1.57;
+constexpr double kRotateWristMinRad = -kPi;
+constexpr double kRotateWristMaxRad = kPi;
 constexpr int16_t kRotateWristMinRaw = 500;
-constexpr int16_t kRotateWristMaxRaw = 3500;
+constexpr int16_t kRotateWristMaxRaw = 3800;
 constexpr uint16_t kHandCommandSpeed = 2000;
 
 int rad_to_deg(double rad) {
@@ -275,11 +275,11 @@ bool MoveItFollowJointServer::send_rotate_wrist_target(int16_t rotate_wrist_targ
     // 使用固定的手掌位置，不使用缓存（避免单片机反馈错误影响）
     std::vector<uint16_t> positions;
     if (hand_side() == unit::LEFT_HAND) {
-        // 左手固定位置：700 700 700 700 700 1100 2000 2000 500
-        positions = {700, 700, 700, 700, 700, 1100, 2000, 2000, 500};
+        // 左手固定位置：ROTATE_WRIST 2150 = 0°
+        positions = {700, 700, 700, 700, 700, 1100, 2000, 2000, 2150};
     } else {
-        // 右手固定位置：3400 700 700 3400 3400 1100 2000 2000 500
-        positions = {3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 500};
+        // 右手固定位置：ROTATE_WRIST 2150 = 0°
+        positions = {3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 2150};
     }
     
     std::vector<uint16_t> speeds(unit::HAND_JOINTS_COUNT, kHandCommandSpeed);

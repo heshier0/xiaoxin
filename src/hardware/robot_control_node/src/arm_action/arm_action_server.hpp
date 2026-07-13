@@ -19,13 +19,15 @@ public:
     using ArmAction = robot_control_node::action::ArmAction;
     using GoalHandleArmAction = rclcpp_action::ServerGoalHandle<ArmAction>;
 
-    ArmActionServer(rclcpp::Node& node, std::shared_ptr<unit::RobotArm> arm);
+    ArmActionServer(rclcpp::Node& node, std::shared_ptr<unit::RobotArm> arm,
+                    std::shared_ptr<unit::RobotHand> hand);
     ~ArmActionServer();
    
     void start();
 private:
     rclcpp::Node& node_;
     std::shared_ptr<unit::RobotArm> arm_;
+    std::shared_ptr<unit::RobotHand> hand_;
     rclcpp_action::Server<ArmAction>::SharedPtr action_server_;
 
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr cmd_sub_;
@@ -52,7 +54,9 @@ private:
     void on_cmd(const std_msgs::msg::String::SharedPtr msg);
     void stop_cmd();
     bool wait_or_preempted(std::chrono::duration<double> duration, uint64_t seq);
+    void set_rotate_wrist(int arm_side, uint16_t rotate_wrist);
     void execute_cmd_wave(int arm_side, std::array<int, 4> angles,
+                          bool has_rotate_wrist, uint16_t rotate_wrist,
                           uint8_t cycles, float period_sec, uint64_t seq);
     void publish_cmd_result(bool success, uint64_t seq, const std::string& message);
 };

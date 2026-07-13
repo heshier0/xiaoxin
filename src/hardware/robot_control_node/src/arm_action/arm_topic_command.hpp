@@ -13,6 +13,8 @@ struct ArmTopicCommand {
     ArmCommandMode mode{ArmCommandMode::CANCEL};
     int arm_side{0};
     std::array<int, 4> angles{};
+    bool has_rotate_wrist{false};
+    uint16_t rotate_wrist{0};
     uint8_t cycles{0};
     float period_sec{0.0f};
 };
@@ -21,6 +23,10 @@ inline constexpr int ARM_ANGLE_LIMITS[2][4][2] = {
     {{-44, 134}, {0, 89}, {-89, 89}, {-89, 0}},
     {{-134, 44}, {-89, 0}, {-89, 89}, {0, 89}},
 };
+inline constexpr int ROTATE_WRIST_MIN_DEG = -180;
+inline constexpr int ROTATE_WRIST_MAX_DEG = 180;
+inline constexpr int ROTATE_WRIST_MIN_RAW = 500;
+inline constexpr int ROTATE_WRIST_MAX_RAW = 3800;
 
 inline bool validate_arm_angles(
     int arm_side, const std::array<int, 4>& angles, std::string& error) {
@@ -38,6 +44,22 @@ inline bool validate_arm_angles(
         }
     }
     return true;
+}
+
+inline bool validate_rotate_wrist_deg(int rotate_wrist_deg, std::string& error) {
+    if (rotate_wrist_deg < ROTATE_WRIST_MIN_DEG || rotate_wrist_deg > ROTATE_WRIST_MAX_DEG) {
+        error = "rotate_wrist must be " + std::to_string(ROTATE_WRIST_MIN_DEG) +
+                ".." + std::to_string(ROTATE_WRIST_MAX_DEG) + " degrees";
+        return false;
+    }
+    return true;
+}
+
+inline uint16_t rotate_wrist_deg_to_raw(int rotate_wrist_deg) {
+    const double ratio = static_cast<double>(rotate_wrist_deg - ROTATE_WRIST_MIN_DEG) /
+                         static_cast<double>(ROTATE_WRIST_MAX_DEG - ROTATE_WRIST_MIN_DEG);
+    return static_cast<uint16_t>(std::lround(
+        ROTATE_WRIST_MIN_RAW + ratio * (ROTATE_WRIST_MAX_RAW - ROTATE_WRIST_MIN_RAW)));
 }
 
 inline bool parse_arm_topic_command(
@@ -70,16 +92,27 @@ inline bool parse_arm_topic_command(
         if (mode == "pose") {
             command.mode = ArmCommandMode::POSE;
             if (!j.contains("angles") || !j.at("angles").is_array() ||
-                j.at("angles").size() != command.angles.size()) {
-                error = "angles must be an array of 4 integers";
+                (j.at("angles").size() != command.angles.size() &&
+                 j.at("angles").size() != command.angles.size() + 1)) {
+                error = "angles must be an array of 4 or 5 integers";
                 return false;
             }
             for (size_t i = 0; i < command.angles.size(); ++i) {
                 if (!j.at("angles")[i].is_number_integer()) {
-                    error = "angles must be an array of 4 integers";
+                    error = "angles must be an array of 4 or 5 integers";
                     return false;
                 }
                 command.angles[i] = j.at("angles")[i].get<int>();
+            }
+            if (j.at("angles").size() == command.angles.size() + 1) {
+                if (!j.at("angles")[4].is_number_integer()) {
+                    error = "angles must be an array of 4 or 5 integers";
+                    return false;
+                }
+                const int rotate_wrist = j.at("angles")[4].get<int>();
+                if (!validate_rotate_wrist_deg(rotate_wrist, error)) return false;
+                command.has_rotate_wrist = true;
+                command.rotate_wrist = rotate_wrist_deg_to_raw(rotate_wrist);
             }
             return validate_arm_angles(command.arm_side, command.angles, error);
         }
@@ -99,6 +132,16 @@ inline bool parse_arm_topic_command(
             command.angles[i] = j.at(fields[i]).get<int>();
         }
         if (!validate_arm_angles(command.arm_side, command.angles, error)) return false;
+        if (j.contains("rotate_wrist")) {
+            if (!j.at("rotate_wrist").is_number_integer()) {
+                error = "rotate_wrist must be an integer";
+                return false;
+            }
+            const int rotate_wrist = j.at("rotate_wrist").get<int>();
+            if (!validate_rotate_wrist_deg(rotate_wrist, error)) return false;
+            command.has_rotate_wrist = true;
+            command.rotate_wrist = rotate_wrist_deg_to_raw(rotate_wrist);
+        }
         if (!j.contains("cycles") || !j.at("cycles").is_number_integer()) {
             error = "missing integer field: cycles";
             return false;

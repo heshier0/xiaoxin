@@ -368,10 +368,10 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
         std::vector<uint16_t> pos(HAND_JOINTS_COUNT, 0);
         std::vector<uint16_t> speeds(HAND_JOINTS_COUNT, speed);
         if (hand_side == LEFT_HAND) {
-            pos = std::vector<uint16_t>{700, 700, 700, 700, 700, 1100, 2000, 2000, 500};
+            pos = std::vector<uint16_t>{700, 700, 700, 700, 700, 1100, 2000, 2000, 2150};
         } else if (hand_side == RIGHT_HAND) {
-            //pos = std::vector<uint16_t>{3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 500};
-            pos = std::vector<uint16_t>{3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 500};
+            //pos = std::vector<uint16_t>{3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 2150};
+            pos = std::vector<uint16_t>{3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 2150};
         }
         set_joint_targets(hand_side, pos, speeds);
         return;
@@ -381,9 +381,9 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
         std::vector<uint16_t> pos(HAND_JOINTS_COUNT, 0);
         std::vector<uint16_t> speeds(HAND_JOINTS_COUNT, speed);
         if (hand_side == LEFT_HAND) {
-            pos = std::vector<uint16_t>{2000, 2800, 3400, 3000, 2200, 1100, 2000, 2000, 500};
+            pos = std::vector<uint16_t>{2000, 2800, 3400, 3000, 2200, 1100, 2000, 2000, 2150};
         } else if (hand_side == RIGHT_HAND) {
-            pos = std::vector<uint16_t>{2400, 2800, 3400, 1100, 1900, 1100, 2000, 2000, 500};
+            pos = std::vector<uint16_t>{2400, 2800, 3400, 1100, 1900, 1100, 2000, 2000, 2150};
         }
         set_joint_targets(hand_side, pos, speeds);
         return;
@@ -393,9 +393,9 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
         std::vector<uint16_t> pos(HAND_JOINTS_COUNT, 0);
         std::vector<uint16_t> speeds(HAND_JOINTS_COUNT, speed);
         if (hand_side == LEFT_HAND) {
-            pos = std::vector<uint16_t>{2000, 2800, 700, 700, 2200, 1100, 2000, 2000, 500};
+            pos = std::vector<uint16_t>{2000, 2800, 700, 700, 2200, 1100, 2000, 2000, 2150};
         } else if (hand_side == RIGHT_HAND) {
-            pos = std::vector<uint16_t>{2400, 2800, 700, 3400, 1900, 1100, 2000, 2000, 500};
+            pos = std::vector<uint16_t>{2400, 2800, 700, 3400, 1900, 1100, 2000, 2000, 2150};
         }
          set_joint_targets(hand_side, pos, speeds);
         return;
@@ -405,9 +405,9 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
         std::vector<uint16_t> pos(HAND_JOINTS_COUNT, 0);
         std::vector<uint16_t> speeds(HAND_JOINTS_COUNT, speed);
         if (hand_side == LEFT_HAND) {
-            pos = std::vector<uint16_t>{700, 700, 700, 3000, 2200, 1100, 2000, 2000, 500};
+            pos = std::vector<uint16_t>{700, 700, 700, 3000, 2200, 1100, 2000, 2000, 2150};
         } else if (hand_side == RIGHT_HAND) {
-            pos = std::vector<uint16_t>{3400, 700, 700, 1100, 1900, 1100, 2000, 2000, 500};
+            pos = std::vector<uint16_t>{3400, 700, 700, 1100, 1900, 1100, 2000, 2000, 2150};
         }
         set_joint_targets(hand_side, pos, speeds);
     }
@@ -423,18 +423,6 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
                 std::this_thread::sleep_for(std::chrono::milliseconds(350));
             } 
         }).detach();
-    }
-
-    void RobotHand::control_rotate_wrist(int hand_side, uint32_t speed) {
-        std::vector<uint16_t> pos(HAND_JOINTS_COUNT, 0);
-        std::vector<uint16_t> speeds(HAND_JOINTS_COUNT, speed);
-        if (hand_side == LEFT_HAND) {
-            pos = std::vector<uint16_t>{700, 700, 700, 700, 700, 1100, 2000, 2000, 500};
-        } else if (hand_side == RIGHT_HAND) {
-            pos = std::vector<uint16_t>{3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 500};
-        }
-        set_joint_targets(hand_side, pos, speeds);
-        return;
     }
 
     void RobotHand::control_hand_with_positions(int hand_side, const std::vector<uint16_t>& positions, uint32_t speed) {

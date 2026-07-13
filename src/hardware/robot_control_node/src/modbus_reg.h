@@ -433,28 +433,27 @@ enum UpgradeRegister {
 #define RIGHT_ARM_MOTOR_PUSH_ENABLE      0x017F      // 右臂电机定时推送数据使能
 
 // 左手 (地址1) (0x200 - 0x247)
-#define RIGHT_HAND_ACTUAL_POS           0x0200      // 实际位置
-#define RIGHT_HAND_ACTUAL_SPEED        0x0201      // 实际速度
-#define RIGHT_HAND_LOAD                   0x0202      // 负载
-#define RIGHT_HAND_VOLTAGE               0x0203      // 电压
-#define RIGHT_HAND_TEMPERATURE            0x0204      // 温度
-#define RIGHT_HAND_ERROR_MESSAGE          0x0205      // 报错消息
-#define RIGHT_HAND_MOVING_FLAG            0x0206      // 移动标志 1=正在移动 0=停止
-#define RIGHT_HAND_CURRENT                0x0207      // 电流
+#define LEFT_HAND_ACTUAL_POS            0x0200      // 实际位置
+#define LEFT_HAND_ACTUAL_SPEED          0x0201      // 实际速度
+#define LEFT_HAND_LOAD                  0x0202      // 负载
+#define LEFT_HAND_VOLTAGE               0x0203      // 电压
+#define LEFT_HAND_TEMPERATURE           0x0204      // 温度
+#define LEFT_HAND_ERROR_MESSAGE         0x0205      // 报错消息
+#define LEFT_HAND_MOVING_FLAG           0x0206      // 移动标志 1=正在移动 0=停止
+#define LEFT_HAND_CURRENT               0x0207      // 电流
 // 0x20A - 0x247 预留
-#define RIGHT_HAND_PUSH_ENABLE            0x027F      // 左手电机定时推送数据使能
+#define LEFT_HAND_PUSH_ENABLE           0x027F      // 左手电机定时推送数据使能
 
 // 右手（地址2） (0x280 - 0x2C7)
-#define LEFT_HAND_ACTUAL_POS          0x0280      // 实际位置
-#define LEFT_HAND_ACTUAL_SPEED        0x0281      // 实际速度
-#define LEFT_HAND_LOAD                  0x0282      // 负载
-#define LEFT_HAND_VOLTAGE               0x0283      // 电压
-#define LEFT_HAND_TEMPERATURE           0x0284      // 温度
-#define LEFT_HAND_ERROR_MESSAGE         0x0285      // 报错消息
-#define LEFT_HAND_MOVING_FLAG           0x0286      // 移动标志 1=正在移动 0=停止
-#define LEFT_HAND_CURRENT               0x0287      // 电流
+#define RIGHT_HAND_ACTUAL_POS           0x0280      // 实际位置
+#define RIGHT_HAND_ACTUAL_SPEED         0x0281      // 实际速度
+#define RIGHT_HAND_LOAD                 0x0282      // 负载
+#define RIGHT_HAND_VOLTAGE              0x0283      // 电压
+#define RIGHT_HAND_TEMPERATURE          0x0284      // 温度
+#define RIGHT_HAND_ERROR_MESSAGE        0x0285      // 报错消息
+#define RIGHT_HAND_MOVING_FLAG          0x0286      // 移动标志 1=正在移动 0=停止
+#define RIGHT_HAND_CURRENT              0x0287      // 电流
 // 0x28A - 0x2C7 预留
-#define LEFT_HAND_PUSH_ENABLE           0x02FF      // 右手电机定时推送数据使能
-
+#define RIGHT_HAND_PUSH_ENABLE          0x02FF      // 右手电机定时推送数据使能
 
 

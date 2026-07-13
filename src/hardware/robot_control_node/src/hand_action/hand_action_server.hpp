@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -49,6 +50,9 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr right_js_pub_;
     std::vector<std::string> left_names_;
     std::vector<std::string> right_names_;
+    mutable std::mutex last_pose_mutex_;
+    std::optional<hand_motion::HandPose> left_last_pose_;
+    std::optional<hand_motion::HandPose> right_last_pose_;
 
     //action callbacks
     rclcpp_action::GoalResponse handle_goal(
@@ -71,6 +75,9 @@ private:
     
     // helpers: preset motion
     hand_motion::HandPose sanitize_pose(int hand_side, const hand_motion::HandPose& in, uint16_t default_speed) const;
+    hand_motion::HandPose make_current_pose(int hand_side, const hand_motion::HandPose& fallback, uint16_t speed) const;
+    std::optional<hand_motion::HandPose>& last_pose_for(int hand_side);
+    const std::optional<hand_motion::HandPose>& last_pose_for(int hand_side) const;
     hand_motion::HandPose make_open_pose(int hand_side, uint16_t speed) const;
     hand_motion::HandPose make_fist_pose(int hand_side, uint16_t speed) const;
     hand_motion::HandPose make_ok_pose(int hand_side, uint16_t speed) const;

@@ -173,6 +173,20 @@ def test_navigation_launch_uses_depth_params_only_when_explicitly_enabled():
     assert "nav2_params_depth_obstacles.yaml" in text
 
 
+def test_navigation_processes_are_split_across_high_performance_cores():
+    text = NAVIGATION_LAUNCH_FILE.read_text(encoding="utf-8")
+
+    expected_defaults = {
+        "nav2_cpu_affinity": "1-2",
+        "collision_monitor_cpu_affinity": "3",
+        "rotation_safety_cpu_affinity": "4",
+        "auto_docking_cpu_affinity": "4",
+    }
+    for name, default in expected_defaults.items():
+        assert f"'{name}',\n        default_value='{default}'" in text
+        assert f"prefix=['taskset -c ', {name}]" in text
+
+
 def test_depth_pipeline_health_check_covers_topic_tf_and_costmap():
     text = DEPTH_CHECK_SCRIPT.read_text(encoding="utf-8")
 

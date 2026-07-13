@@ -491,11 +491,11 @@ RobotNode::RobotNode() : Node("robot_controller") {
 
     arm_->enable_arm_state_reporting(unit::LEFT_ARM, 1);
     arm_->enable_arm_state_reporting(unit::RIGHT_ARM, 1);
-    arm_action_srv_ = std::make_unique<ArmActionServer>(*this, arm_);
+    hand_ = std::make_shared<unit::RobotHand>(udp_);
+    arm_action_srv_ = std::make_unique<ArmActionServer>(*this, arm_, hand_);
     arm_action_srv_->start();
     
     //
-    hand_ = std::make_shared<unit::RobotHand>(udp_);
     hand_->set_hand_state_callback(
         [this](int hand_side, const unit::RobotHand::HandState& state) {
             hand_feedback_count_.fetch_add(1, std::memory_order_release);
@@ -505,16 +505,9 @@ RobotNode::RobotNode() : Node("robot_controller") {
             msg.header.stamp = this->get_clock()->now();
             msg.name = (hand_side == unit::LEFT_HAND) ? "left_hand" : "right_hand";
             const auto& joints = state.joints;
-            for (std::size_t i = 0; i < unit::HAND_JOINTS_COUNT; ++i) {
+            for (std::size_t i = 0; i < unit::RobotHand::ROTATE_WRIST; ++i) {
                 msg.positions[i] = joints[i].positions;
                 msg.velocities[i] = joints[i].speeds;
-                msg.currents[i] = joints[i].currents;
-                msg.error_flags[i] = joints[i].error_flags;
-                msg.move_flags[i] = joints[i].move_flags;
-                msg.voltages[i] = joints[i].voltages;
-                msg.temperatures[i] = joints[i].temperatures;
-                msg.loads[i] = joints[i].loads;
-                msg.pressures[i] = joints[i].pressures;    
             }
 
             if (hand_side == unit::LEFT_HAND) {
@@ -919,10 +912,11 @@ double RobotNode::ticks_to_rad(int32_t ticks) const {
 }
 
 double RobotNode::rotate_wrist_raw_to_rad(int16_t raw) const {
-    static constexpr double kRotateWristMinRad = -1.57;
-    static constexpr double kRotateWristMaxRad = 1.57;
+    static constexpr double kPi = 3.14159265358979323846;
+    static constexpr double kRotateWristMinRad = -kPi;
+    static constexpr double kRotateWristMaxRad = kPi;
     static constexpr double kRotateWristMinRaw = 500.0;
-    static constexpr double kRotateWristMaxRaw = 3500.0;
+    static constexpr double kRotateWristMaxRaw = 3800.0;
     const double clamped = std::clamp(static_cast<double>(raw), kRotateWristMinRaw, kRotateWristMaxRaw);
     const double ratio = (clamped - kRotateWristMinRaw) / (kRotateWristMaxRaw - kRotateWristMinRaw);
     return kRotateWristMinRad + ratio * (kRotateWristMaxRad - kRotateWristMinRad);
@@ -1906,20 +1900,8 @@ void RobotNode::on_unix_socket_data(const std::vector<uint8_t>& data, const sock
                 hand_->make_ok(unit::LEFT_HAND, 2500);
                 //hand_->make_ok(unit::RIGHT_HAND, 3500);
             }
-        } else if (strcmp(msg.c_str(), "left_rotate_wrist") == 0) {
-            if (hand_) {
-                RCLCPP_INFO(this->get_logger(), "left hand rotate wrist\n");
-                hand_->control_rotate_wrist(unit::LEFT_HAND, 2500);
-                //hand_->control_rotateRIGHT_HAND, 3500);
-            }
-        } else if (strcmp(msg.c_str(), "right_rotate_wrist") == 0) {
-            if (hand_) {
-                RCLCPP_INFO(this->get_logger(), "right hand rotate wrist\n");
-                hand_->control_rotate_wrist(unit::RIGHT_HAND, 2500);
-                //hand_->control_rotateLEFT_HAND, 3500);
-            }
         } else if (msg.rfind("right_hand_pos ", 0) == 0) {
-            // 解析命令: right_hand_pos 700 700 700 700 700 1100 2000 2000 500 [speed]
+            // 解析命令: right_hand_pos 700 700 700 700 700 1100 2000 2000 [speed]
             if (hand_) {
                 RCLCPP_INFO(this->get_logger(), "right hand custom positions\n");
                 std::istringstream iss(msg);
@@ -1932,19 +1914,23 @@ void RobotNode::on_unix_socket_data(const std::vector<uint8_t>& data, const sock
                 }
                 // 如果没有提供速度，默认使用2500
                 uint32_t speed = 2000;
-                if (positions.size() == 10) {
+                if (positions.size() == 9) {
                     speed = positions.back();
                     positions.pop_back();
                 }
-                if (positions.size() == 9) {
+                if (positions.size() == 8) {
+                    std::array<uint16_t, unit::HAND_JOINTS_COUNT> cached{};
+                    positions.push_back(hand_->get_cached_positions(unit::RIGHT_HAND, cached)
+                        ? cached[unit::RobotHand::ROTATE_WRIST]
+                        : 2150);
                     RCLCPP_INFO(this->get_logger(), "right hand custom positions\n");
                     hand_->control_hand_with_positions(unit::RIGHT_HAND, positions, speed);
                 } else {
-                    RCLCPP_WARN(this->get_logger(), "Invalid positions count: %zu, expected 9", positions.size());
+                    RCLCPP_WARN(this->get_logger(), "Invalid positions count: %zu, expected 8", positions.size());
                 }
             }
         } else if (msg.rfind("left_hand_pos ", 0) == 0) {
-            // 解析命令: left_hand_pos 700 700 700 700 700 1100 2000 2000 500 [speed]
+            // 解析命令: left_hand_pos 700 700 700 700 700 1100 2000 2000 [speed]
             if (hand_) {
                 RCLCPP_INFO(this->get_logger(), "left hand custom positions\n");
                 std::istringstream iss(msg);
@@ -1957,15 +1943,19 @@ void RobotNode::on_unix_socket_data(const std::vector<uint8_t>& data, const sock
                 }
                 // 如果没有提供速度，默认使用2500
                 uint32_t speed = 2000;
-                if (positions.size() == 10) {
+                if (positions.size() == 9) {
                     speed = positions.back();
                     positions.pop_back();
                 }
-                if (positions.size() == 9) {
+                if (positions.size() == 8) {
+                    std::array<uint16_t, unit::HAND_JOINTS_COUNT> cached{};
+                    positions.push_back(hand_->get_cached_positions(unit::LEFT_HAND, cached)
+                        ? cached[unit::RobotHand::ROTATE_WRIST]
+                        : 2150);
                     RCLCPP_INFO(this->get_logger(), "left hand custom positions\n");
                     hand_->control_hand_with_positions(unit::LEFT_HAND, positions, speed);
                 } else {
-                    RCLCPP_WARN(this->get_logger(), "Invalid positions count: %zu, expected 9", positions.size());
+                    RCLCPP_WARN(this->get_logger(), "Invalid positions count: %zu, expected 8", positions.size());
                 }
             }
         }  else if (msg.rfind("look ", 0) == 0) {

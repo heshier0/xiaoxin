@@ -16,6 +16,8 @@
 
 namespace {
     using json = nlohmann::json;
+    constexpr size_t HAND_CONTROL_DOF = 8;
+    constexpr uint16_t ROTATE_WRIST_FALLBACK = 2150;
 
     struct JointOpenClose {
         uint16_t open;
@@ -97,7 +99,7 @@ namespace {
         return j.dump();
     }
 
-    static inline void fill_u16_array_9(const json& j, const char* key, std::array<uint16_t, 9>& out, bool& ok, std::string& err) {
+    static inline void fill_u16_array_8(const json& j, const char* key, std::array<uint16_t, 9>& out, bool& ok, std::string& err) {
         if (!j.contains(key)) return;
         if (!j.at(key).is_array()) {
             ok = false;
@@ -105,12 +107,12 @@ namespace {
             return;
         }
         const auto& a = j.at(key);
-        if (a.size() != 9) {
+        if (a.size() != HAND_CONTROL_DOF) {
             ok = false;
-            err = std::string(key) + " size must be 9";
+            err = std::string(key) + " size must be 8";
             return;
         }
-        for (size_t i = 0; i < 9; ++i) {
+        for (size_t i = 0; i < HAND_CONTROL_DOF; ++i) {
             if (!a[i].is_number_integer()) {
                 ok = false;
                 err = std::string(key) + "[" + std::to_string(i) + "] must be int";
@@ -163,9 +165,9 @@ namespace {
         out_goal.duration_sec = static_cast<float>(j.value("duration_sec", 0.7));
 
         bool ok = true;
-        fill_u16_array_9(j, "pose_positions", out_goal.pose_positions, ok, err);
+        fill_u16_array_8(j, "pose_positions", out_goal.pose_positions, ok, err);
         if (!ok) return false;
-        fill_u16_array_9(j, "pose_speeds", out_goal.pose_speeds, ok, err);
+        fill_u16_array_8(j, "pose_speeds", out_goal.pose_speeds, ok, err);
         if (!ok) return false;
 
         if (j.contains("seq_positions")) {
@@ -253,8 +255,8 @@ void HandActionServer::setup_joint_state_publishers() {
     left_js_pub_ = node_.create_publisher<sensor_msgs::msg::JointState>("left_hand/joint_states", 10);
     right_js_pub_ = node_.create_publisher<sensor_msgs::msg::JointState>("right_hand/joint_states", 10);
 
-    left_names_ = {"left_little", "left_ring", "left_middle", "left_point", "left_thumb", "left_circle", "left_up_palm", "left_down_palm", "left_wrist"};
-    right_names_ = {"right_little", "right_ring", "right_middle", "right_point", "right_thumb", "right_circle", "right_up_palm", "right_down_palm", "right_wrist"};
+    left_names_ = {"left_little", "left_ring", "left_middle", "left_point", "left_thumb", "left_circle", "left_up_palm", "left_down_palm"};
+    right_names_ = {"right_little", "right_ring", "right_middle", "right_point", "right_thumb", "right_circle", "right_up_palm", "right_down_palm"};
 
     //绑定RobotHand的状态回调（set_hand_state_callback + on_modbus_read）
     hand_->set_hand_state_callback([this](int hand_side, const unit::RobotHand::HandState& st) {
@@ -375,6 +377,18 @@ hand_motion::HandMotionQueue& HandActionServer::queue_for(int hand_side) {
 void HandActionServer::output_pose(int hand_side, const hand_motion::HandPose& pose) {
     std::vector<uint16_t> pos(pose.pos.begin(), pose.pos.end());
     std::vector<uint16_t> spd(pose.spd.begin(), pose.spd.end());
+    std::array<uint16_t, unit::HAND_JOINTS_COUNT> cached{};
+    pos[unit::RobotHand::ROTATE_WRIST] = hand_->get_cached_positions(hand_side, cached)
+        ? cached[unit::RobotHand::ROTATE_WRIST]
+        : ROTATE_WRIST_FALLBACK;
+    spd[unit::RobotHand::ROTATE_WRIST] = 0;
+    {
+        hand_motion::HandPose sent = pose;
+        std::copy(pos.begin(), pos.end(), sent.pos.begin());
+        std::copy(spd.begin(), spd.end(), sent.spd.begin());
+        std::lock_guard<std::mutex> lock(last_pose_mutex_);
+        last_pose_for(hand_side) = sent;
+    }
     
     // 使用 THROTTLE 限制日志频率，避免刷屏
     RCLCPP_INFO_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000, 
@@ -400,8 +414,8 @@ bool HandActionServer::build_motion_from_goal(const HandAction::Goal& goal,
         hand_motion::Motion m;
         m.name = "open";
         hand_motion::Segment s;
-        s.start = make_open_pose(hand_side, speed);
         s.goal = make_open_pose(hand_side, speed);
+        s.start = make_current_pose(hand_side, s.goal, speed);
         s.duration_sec = 0.6f;
         m.segments.push_back(s);
         out_motion = std::move(m);
@@ -413,8 +427,8 @@ bool HandActionServer::build_motion_from_goal(const HandAction::Goal& goal,
         hand_motion::Motion m;
         m.name = "fist";
         hand_motion::Segment s;
-        s.start = make_fist_pose(hand_side, speed);
         s.goal = make_fist_pose(hand_side, speed);
+        s.start = make_current_pose(hand_side, s.goal, speed);
         s.duration_sec = 0.7f;
         m.segments.push_back(s);
         out_motion = std::move(m);
@@ -426,8 +440,8 @@ bool HandActionServer::build_motion_from_goal(const HandAction::Goal& goal,
         hand_motion::Motion m;
         m.name = "ok";
         hand_motion::Segment s;
-        s.start = make_ok_pose(hand_side, speed);
         s.goal = make_ok_pose(hand_side, speed);
+        s.start = make_current_pose(hand_side, s.goal, speed);
         s.duration_sec = 0.7f;
         m.segments.push_back(s);
         out_motion = std::move(m);
@@ -444,9 +458,9 @@ bool HandActionServer::build_motion_from_goal(const HandAction::Goal& goal,
         m.name = "pose";
         hand_motion::Segment s;
         //
-        s.start = make_open_pose(hand_side, speed);
+        s.start = make_current_pose(hand_side, make_open_pose(hand_side, speed), speed);
         hand_motion::HandPose tgt{};
-        for (int i = 0; i < 9; i ++) {
+        for (size_t i = 0; i < HAND_CONTROL_DOF; i ++) {
             tgt.pos[i] = goal.pose_positions[i];
             tgt.spd[i] = goal.pose_speeds[i];
         }
@@ -464,22 +478,22 @@ bool HandActionServer::build_motion_from_goal(const HandAction::Goal& goal,
         const auto& D = goal.seq_durations;
 
         if (D.empty()) { err = "sequence empty durations"; return false; }
-        if (P.size() != D.size() * hand_motion::DOF) { err = "seq_positions size must be N*9"; return false; }
-        if (!S.empty() && S.size() != D.size() * hand_motion::DOF) { err = "seq_speeds size must be N*9"; return false; }
+        if (P.size() != D.size() * HAND_CONTROL_DOF) { err = "seq_positions size must be N*8"; return false; }
+        if (!S.empty() && S.size() != D.size() * HAND_CONTROL_DOF) { err = "seq_speeds size must be N*8"; return false; }
 
         hand_motion::Motion m;
         m.name = "sequence";
 
         // 第一段start：默认中位（建议后续用最新状态替代）
-        hand_motion::HandPose cur = make_open_pose(hand_side, speed);
+        hand_motion::HandPose cur = make_current_pose(hand_side, make_open_pose(hand_side, speed), speed);
         for (size_t k = 0; k < D.size(); ++k) {
             hand_motion::Segment seg;
             seg.start = cur;
             seg.duration_sec = D[k];
 
-            for (int i = 0; i < hand_motion::DOF; ++i) {
-                seg.goal.pos[i] = P[k*hand_motion::DOF + i];
-                seg.goal.spd[i] = (S.empty() ? 0 : S[k*hand_motion::DOF + i]);
+            for (size_t i = 0; i < HAND_CONTROL_DOF; ++i) {
+                seg.goal.pos[i] = P[k*HAND_CONTROL_DOF + i];
+                seg.goal.spd[i] = (S.empty() ? 0 : S[k*HAND_CONTROL_DOF + i]);
             }
             seg.goal = sanitize_pose(hand_side, seg.goal, speed);
             m.segments.push_back(seg);
@@ -504,10 +518,6 @@ bool HandActionServer::build_motion_from_goal(const HandAction::Goal& goal,
             axis_idx = 7; 
             axis_lim = WRIST_LIMITS.down;
             axis_speed_idx = 1;
-        } else if (axis == "rotate") {
-            axis_idx = 8;
-            axis_lim = WRIST_LIMITS.rotate;
-            axis_speed_idx = 2;
         } else {
             err = "invalid wave_axis";
             return false;
@@ -530,7 +540,7 @@ bool HandActionServer::build_motion_from_goal(const HandAction::Goal& goal,
         const float half = std::max(0.05f, goal.period_sec * 0.5f);
 
         // start pose：张开
-        hand_motion::HandPose cur = make_open_pose(hand_side, speed);
+        hand_motion::HandPose cur = make_current_pose(hand_side, make_open_pose(hand_side, speed), speed);
         // 首段先摆向left
         {
             hand_motion::Segment seg;
@@ -728,7 +738,6 @@ hand_motion::HandPose HandActionServer::sanitize_pose(int hand_side,
     clamp_joint(unit::RobotHand::PALM, lim.circle);
     clamp_joint(unit::RobotHand::UP_WRIST, WRIST_LIMITS.up);
     clamp_joint(unit::RobotHand::DOWN_WRIST, WRIST_LIMITS.down);
-    clamp_joint(unit::RobotHand::ROTATE_WRIST, WRIST_LIMITS.rotate);
 
     auto fix_speed = [&](int idx) {
         uint16_t s = out.spd[idx];
@@ -749,9 +758,36 @@ hand_motion::HandPose HandActionServer::sanitize_pose(int hand_side,
     fix_speed(unit::RobotHand::PALM);
     fix_speed(unit::RobotHand::UP_WRIST);
     fix_speed(unit::RobotHand::DOWN_WRIST);
-    fix_speed(unit::RobotHand::ROTATE_WRIST);
 
     return out;
+}
+
+hand_motion::HandPose HandActionServer::make_current_pose(
+    int hand_side, const hand_motion::HandPose& fallback, uint16_t speed) const {
+    {
+        std::lock_guard<std::mutex> lock(last_pose_mutex_);
+        const auto& last = last_pose_for(hand_side);
+        if (last.has_value()) {
+            hand_motion::HandPose p = *last;
+            p.spd.fill(speed);
+            return sanitize_pose(hand_side, p, speed);
+        }
+    }
+    std::array<uint16_t, unit::HAND_JOINTS_COUNT> cached{};
+    if (!hand_->get_cached_positions(hand_side, cached)) return fallback;
+
+    hand_motion::HandPose p = fallback;
+    p.pos = cached;
+    p.spd.fill(speed);
+    return sanitize_pose(hand_side, p, speed);
+}
+
+std::optional<hand_motion::HandPose>& HandActionServer::last_pose_for(int hand_side) {
+    return (hand_side == unit::LEFT_HAND) ? left_last_pose_ : right_last_pose_;
+}
+
+const std::optional<hand_motion::HandPose>& HandActionServer::last_pose_for(int hand_side) const {
+    return (hand_side == unit::LEFT_HAND) ? left_last_pose_ : right_last_pose_;
 }
 
 hand_motion::HandPose HandActionServer::make_open_pose(int hand_side, uint16_t speed) const {
@@ -796,11 +832,11 @@ void HandActionServer::on_hand_state(int hand_side, const unit::RobotHand::HandS
   sensor_msgs::msg::JointState msg;
   msg.header.stamp = node_.now();
 
-  msg.position.resize(unit::HAND_JOINTS_COUNT);
-  msg.velocity.resize(unit::HAND_JOINTS_COUNT);
-  msg.effort.resize(unit::HAND_JOINTS_COUNT);
+  msg.position.resize(unit::RobotHand::ROTATE_WRIST);
+  msg.velocity.resize(unit::RobotHand::ROTATE_WRIST);
+  msg.effort.resize(unit::RobotHand::ROTATE_WRIST);
 
-  for (size_t i = 0; i < unit::HAND_JOINTS_COUNT; ++i) {
+  for (size_t i = 0; i < unit::RobotHand::ROTATE_WRIST; ++i) {
     msg.position[i] = double(st.joints[i].positions);
     msg.velocity[i] = double(st.joints[i].speeds);
     // effort 这里映射load；你也可以改成current

@@ -5,8 +5,21 @@
 #include <chrono>
 #include <algorithm>
 
-ArmActionServer::ArmActionServer(rclcpp::Node& node, std::shared_ptr<unit::RobotArm> arm)
-    : node_(node), arm_(std::move(arm))
+namespace {
+constexpr uint16_t kHandCommandSpeed = 3000;
+
+std::vector<uint16_t> fixed_hand_positions(int hand_side)
+{
+    if (hand_side == unit::LEFT_HAND) {
+        return {700, 700, 700, 700, 700, 1100, 2000, 2000, 2150};
+    }
+    return {3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 2150};
+}
+}
+
+ArmActionServer::ArmActionServer(rclcpp::Node& node, std::shared_ptr<unit::RobotArm> arm,
+                                 std::shared_ptr<unit::RobotHand> hand)
+    : node_(node), arm_(std::move(arm)), hand_(std::move(hand))
 {
 }
 
@@ -186,6 +199,9 @@ void ArmActionServer::on_cmd(const std_msgs::msg::String::SharedPtr msg)
     if (command.mode == ArmCommandMode::POSE) {
         arm_->set_angles(command.arm_side,
                          std::vector<int>(command.angles.begin(), command.angles.end()));
+        if (command.has_rotate_wrist) {
+            set_rotate_wrist(command.arm_side, command.rotate_wrist);
+        }
         publish_cmd_result(true, seq, "ok");
         return;
     }
@@ -193,13 +209,28 @@ void ArmActionServer::on_cmd(const std_msgs::msg::String::SharedPtr msg)
     std::lock_guard<std::mutex> lock(cmd_thread_mutex_);
     cmd_thread_ = std::thread(
         &ArmActionServer::execute_cmd_wave, this, command.arm_side,
-        command.angles, command.cycles, command.period_sec, seq);
+        command.angles, command.has_rotate_wrist, command.rotate_wrist,
+        command.cycles, command.period_sec, seq);
+}
+
+void ArmActionServer::set_rotate_wrist(int arm_side, uint16_t rotate_wrist)
+{
+    if (!hand_) return;
+    const int hand_side = (arm_side == unit::LEFT_ARM) ? unit::LEFT_HAND : unit::RIGHT_HAND;
+    auto positions = fixed_hand_positions(hand_side);
+    positions[unit::RobotHand::ROTATE_WRIST] = rotate_wrist;
+    hand_->set_joint_targets(
+        hand_side, positions, std::vector<uint16_t>(unit::HAND_JOINTS_COUNT, kHandCommandSpeed));
 }
 
 void ArmActionServer::execute_cmd_wave(
     int arm_side, std::array<int, 4> angles,
+    bool has_rotate_wrist, uint16_t rotate_wrist,
     uint8_t cycles, float period_sec, uint64_t seq)
 {
+    if (has_rotate_wrist) {
+        set_rotate_wrist(arm_side, rotate_wrist);
+    }
     std::vector<int> pose = {angles[0], angles[1], angles[2], 0};
     arm_->set_angles(arm_side, pose);
     if (wait_or_preempted(std::chrono::milliseconds(200), seq)) return;

@@ -15,28 +15,7 @@ string name
 
 # ============ 关节状态数据 ============
 # 位置（单位：脉冲计数或微弧度）
-int16[9] positions
+int16[8] positions
 
 # 速度（单位：脉冲/秒或度/秒）
-int16[9] velocities
-
-# 负载
-int16[9] loads
-
-# 电压
-int16[9] voltages
-
-# 温度
-int16[9] temperatures
-
-# 错误标识
-int16[9] error_flags
-
-# 移动标识
-int16[9] move_flags
-
-# 电流
-int16[9] currents
-
-# 压力值
-int16[9] pressures
+int16[8] velocities
