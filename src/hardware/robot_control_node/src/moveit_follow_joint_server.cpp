@@ -265,29 +265,18 @@ bool MoveItFollowJointServer::send_palm_target(int16_t palm_target) const {
 }
 
 bool MoveItFollowJointServer::send_rotate_wrist_target(int16_t rotate_wrist_target) const {
-    // std::array<uint16_t, unit::HAND_JOINTS_COUNT> cached_positions{};
-    // if (!hand_->get_cached_positions(hand_side(), cached_positions)) {
-    //     RCLCPP_WARN(node_.get_logger(), "hand get cached positions failed.");
-    //     return false;
-    // }
-
-    // std::vector<uint16_t> positions(cached_positions.begin(), cached_positions.end());
-    // 使用固定的手掌位置，不使用缓存（避免单片机反馈错误影响）
-    std::vector<uint16_t> positions;
-    if (hand_side() == unit::LEFT_HAND) {
-        // 左手固定位置：ROTATE_WRIST 2150 = 0°
-        positions = {700, 700, 700, 700, 700, 1100, 2000, 2000, 2150};
-    } else {
-        // 右手固定位置：ROTATE_WRIST 2150 = 0°
-        positions = {3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 2150};
+    std::array<uint16_t, unit::HAND_JOINTS_COUNT> cached_positions{};
+    if (!hand_->get_cached_positions(hand_side(), cached_positions)) {
+        RCLCPP_WARN(node_.get_logger(), "rotate_wrist skipped: hand state unavailable, refusing to overwrite finger pose");
+        return false;
     }
-    
+    std::vector<uint16_t> positions(cached_positions.begin(), cached_positions.end());
     std::vector<uint16_t> speeds(unit::HAND_JOINTS_COUNT, kHandCommandSpeed);
     // 将 int16_t 转换为 uint16_t（保持位模式不变）
     positions[unit::RobotHand::ROTATE_WRIST] = static_cast<uint16_t>(rotate_wrist_target);
     
     RCLCPP_INFO(node_.get_logger(), 
-                "send_rotate_wrist_target for %s: fixed positions with rotate_wrist=%d",
+                "send_rotate_wrist_target for %s: preserving finger positions, rotate_wrist=%d",
                 (hand_side() == unit::LEFT_HAND) ? "left" : "right",
                 rotate_wrist_target);
     

@@ -8,12 +8,17 @@
 namespace {
 constexpr uint16_t kHandCommandSpeed = 3000;
 
-std::vector<uint16_t> fixed_hand_positions(int hand_side)
+bool current_hand_positions(
+    const std::shared_ptr<unit::RobotHand>& hand,
+    int hand_side,
+    std::vector<uint16_t>& positions)
 {
-    if (hand_side == unit::LEFT_HAND) {
-        return {700, 700, 700, 700, 700, 1100, 2000, 2000, 2150};
+    std::array<uint16_t, unit::HAND_JOINTS_COUNT> cached_positions{};
+    if (!hand || !hand->get_cached_positions(hand_side, cached_positions)) {
+        return false;
     }
-    return {3400, 700, 700, 3400, 3400, 1100, 2000, 2000, 2150};
+    positions.assign(cached_positions.begin(), cached_positions.end());
+    return true;
 }
 }
 
@@ -197,11 +202,14 @@ void ArmActionServer::on_cmd(const std_msgs::msg::String::SharedPtr msg)
         return;
     }
     if (command.mode == ArmCommandMode::POSE) {
+        if (command.has_rotate_wrist) {
+            if (!set_rotate_wrist(command.arm_side, command.rotate_wrist)) {
+                publish_cmd_result(false, seq, "hand state unavailable, refusing to overwrite finger pose");
+                return;
+            }
+        }
         arm_->set_angles(command.arm_side,
                          std::vector<int>(command.angles.begin(), command.angles.end()));
-        if (command.has_rotate_wrist) {
-            set_rotate_wrist(command.arm_side, command.rotate_wrist);
-        }
         publish_cmd_result(true, seq, "ok");
         return;
     }
@@ -213,14 +221,21 @@ void ArmActionServer::on_cmd(const std_msgs::msg::String::SharedPtr msg)
         command.cycles, command.period_sec, seq);
 }
 
-void ArmActionServer::set_rotate_wrist(int arm_side, uint16_t rotate_wrist)
+bool ArmActionServer::set_rotate_wrist(int arm_side, uint16_t rotate_wrist)
 {
-    if (!hand_) return;
+    if (!hand_) return false;
     const int hand_side = (arm_side == unit::LEFT_ARM) ? unit::LEFT_HAND : unit::RIGHT_HAND;
-    auto positions = fixed_hand_positions(hand_side);
+    std::vector<uint16_t> positions;
+    if (!current_hand_positions(hand_, hand_side, positions)) {
+        RCLCPP_WARN(node_.get_logger(),
+                    "rotate_wrist skipped for %s: hand state unavailable, refusing to overwrite finger pose",
+                    (hand_side == unit::LEFT_HAND) ? "left" : "right");
+        return false;
+    }
     positions[unit::RobotHand::ROTATE_WRIST] = rotate_wrist;
     hand_->set_joint_targets(
         hand_side, positions, std::vector<uint16_t>(unit::HAND_JOINTS_COUNT, kHandCommandSpeed));
+    return true;
 }
 
 void ArmActionServer::execute_cmd_wave(
@@ -229,7 +244,10 @@ void ArmActionServer::execute_cmd_wave(
     uint8_t cycles, float period_sec, uint64_t seq)
 {
     if (has_rotate_wrist) {
-        set_rotate_wrist(arm_side, rotate_wrist);
+        if (!set_rotate_wrist(arm_side, rotate_wrist)) {
+            publish_cmd_result(false, seq, "hand state unavailable, refusing to overwrite finger pose");
+            return;
+        }
     }
     std::vector<int> pose = {angles[0], angles[1], angles[2], 0};
     arm_->set_angles(arm_side, pose);

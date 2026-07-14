@@ -104,12 +104,19 @@ inline bool parse_arm_topic_command(
                 }
                 command.angles[i] = j.at("angles")[i].get<int>();
             }
-            if (j.at("angles").size() == command.angles.size() + 1) {
-                if (!j.at("angles")[4].is_number_integer()) {
-                    error = "angles must be an array of 4 or 5 integers";
+            const bool wrist_in_angles = j.at("angles").size() == command.angles.size() + 1;
+            const bool wrist_in_field = j.contains("rotate_wrist");
+            if (wrist_in_angles && wrist_in_field) {
+                error = "provide rotate_wrist either as angles[4] or as a field, not both";
+                return false;
+            }
+            if (wrist_in_angles || wrist_in_field) {
+                const auto& wrist_value = wrist_in_angles ? j.at("angles")[4] : j.at("rotate_wrist");
+                if (!wrist_value.is_number_integer()) {
+                    error = "rotate_wrist must be an integer";
                     return false;
                 }
-                const int rotate_wrist = j.at("angles")[4].get<int>();
+                const int rotate_wrist = wrist_value.get<int>();
                 if (!validate_rotate_wrist_deg(rotate_wrist, error)) return false;
                 command.has_rotate_wrist = true;
                 command.rotate_wrist = rotate_wrist_deg_to_raw(rotate_wrist);

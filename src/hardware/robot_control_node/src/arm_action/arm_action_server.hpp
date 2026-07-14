@@ -54,7 +54,7 @@ private:
     void on_cmd(const std_msgs::msg::String::SharedPtr msg);
     void stop_cmd();
     bool wait_or_preempted(std::chrono::duration<double> duration, uint64_t seq);
-    void set_rotate_wrist(int arm_side, uint16_t rotate_wrist);
+    bool set_rotate_wrist(int arm_side, uint16_t rotate_wrist);
     void execute_cmd_wave(int arm_side, std::array<int, 4> angles,
                           bool has_rotate_wrist, uint16_t rotate_wrist,
                           uint8_t cycles, float period_sec, uint64_t seq);

@@ -19,6 +19,13 @@ int main() {
     assert(command.arm_side == 1);
     assert(command.has_rotate_wrist);
     assert(command.rotate_wrist == 2150);
+
+    assert(parse_arm_topic_command(
+        R"({"mode":"pose","arm_side":0,"angles":[0,0,0,0],"rotate_wrist":90})",
+        command, error));
+    assert(command.has_rotate_wrist);
+    assert(command.rotate_wrist == 2975);
+
     assert(parse_arm_topic_command(
         R"({"mode":"wave","arm_side":0,"lift_angle":10,"extend_angle":20,"roll_angle":-10,"elbow_angle":-20,"rotate_wrist":180,"cycles":2,"period_sec":0.8})",
         command, error));

@@ -239,7 +239,7 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
     bool RobotHand::get_cached_positions(int hand_side, std::array<uint16_t, HAND_JOINTS_COUNT>& positions) const {
         std::lock_guard<std::mutex> lock(state_mutex_);
         const HandState& state = (hand_side == LEFT_HAND) ? left_state_ : right_state_;
-        if ((state.update_flags[0] & 0x01) == 0) {
+        if (!state.has_cached_positions()) {
             return false;
         }
         for (size_t i = 0; i < HAND_JOINTS_COUNT; ++i) {
@@ -296,6 +296,7 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
                 for (std::size_t i = 0; i < HAND_JOINTS_COUNT; ++i) {
                     state->joints[i].positions = values.at(i);
                 }
+                state->positions_valid = true;
                 state->update_flags[0] |= 0x01;
                 should_notify = true;
             } else if (reg == SPEED_ACT_ADDR) {
@@ -541,6 +542,7 @@ uint8_t RobotHand::hand_to_channel(int hand_side) const {
             // state->joints[joint_idx].currents = static_cast<uint16_t>(raw_val[joint_idx + JOINT_COUNT * 7]);
             // state->update_flags[joint_idx] |= 0x80;
         }
+        state->positions_valid = true;
 
         // 更新时间戳
         state->stamp = std::chrono::steady_clock::now();

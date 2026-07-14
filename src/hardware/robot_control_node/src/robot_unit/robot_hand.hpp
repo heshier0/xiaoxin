@@ -51,6 +51,11 @@ public:
         std::array<HandJointState, HAND_JOINTS_COUNT> joints{};
         std::chrono::steady_clock::time_point stamp{};
         uint16_t update_flags[HAND_JOINTS_COUNT] = {0};
+        bool positions_valid{false};
+
+        bool has_cached_positions() const {
+            return positions_valid;
+        }
 
         void reset() {
             for (size_t i = 0; i < HAND_JOINTS_COUNT; ++i) {
