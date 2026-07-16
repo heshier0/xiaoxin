@@ -355,13 +355,15 @@ RobotNode::RobotNode() : Node("robot_controller") {
     local_port_ = declare_parameter<uint16_t>("local_port", 20000);
     remote_ip_ = declare_parameter<std::string>("remote_ip", "192.168.0.200");
     remote_port_ = declare_parameter<uint16_t>("remote_port", 1234);
+    const bool enable_udp_tx_log = declare_parameter<bool>("enable_udp_tx_log", false);
+    const bool enable_udp_rx_log = declare_parameter<bool>("enable_udp_rx_log", false);
     RCLCPP_INFO(this->get_logger(), "[RobotNode] Creating UdpTransport: local=%s:%d, remote=%s:%d",
                 local_ip_.c_str(), local_port_, remote_ip_.c_str(), remote_port_);
     udp_ = std::make_shared<udp::UdpTransport>(
         local_ip_, local_port_,
         remote_ip_, remote_port_,
-        true,
-        true
+        enable_udp_tx_log,
+        enable_udp_rx_log
     );
 	
 	// 初始化线程池

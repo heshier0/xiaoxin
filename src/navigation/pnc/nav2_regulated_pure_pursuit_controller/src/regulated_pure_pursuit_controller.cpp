@@ -347,7 +347,7 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
   double reversing_threshold = 0.3; 
   // bool current_allow_reversing = (path_length < reversing_threshold);
   bool current_allow_reversing = allow_reversing_ && (path_length < reversing_threshold);
-  RCLCPP_INFO(logger_, "path_length: %.2f, allow_reversing: %s", path_length, current_allow_reversing ? "TRUE" : "FALSE");
+  RCLCPP_DEBUG(logger_, "path_length: %.2f, allow_reversing: %s", path_length, current_allow_reversing ? "TRUE" : "FALSE");
 
   // Find look ahead distance and point on path and publish
   double lookahead_dist = getLookAheadDistance(speed);
@@ -440,7 +440,7 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
   debug_msg.data[7] = curvature;                  // 计算出的曲率
   debug_msg.data[8] = lookahead_dist;             // 动态预瞄距离
   debug_pub_->publish(debug_msg);
-  RCLCPP_INFO(logger_, 
+  RCLCPP_DEBUG(logger_,
   "RPP Debug: RobotPos(%.2f, %.2f, %.2f)| Carrot(%.2f, %.2f)| Cmd(%.2f, %.2f)",
   debug_msg.data[0], debug_msg.data[1], debug_msg.data[2], debug_msg.data[3], debug_msg.data[4],
   linear_vel, angular_vel);

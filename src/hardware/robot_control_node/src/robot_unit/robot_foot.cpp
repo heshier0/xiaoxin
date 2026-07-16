@@ -201,7 +201,7 @@ void RobotFoot::send_velocity_command(float v_mps, float w_radps) {
         return;
     }
 
-    RCLCPP_INFO(rclcpp::get_logger("robot_foot"), 
+    RCLCPP_DEBUG(rclcpp::get_logger("robot_foot"),
         "RobotFoot send velocity command: v_mps=%.3f w_radps=%.3f", 
         v_mps, w_radps);
 
@@ -218,7 +218,7 @@ void RobotFoot::send_velocity_command(float v_mps, float w_radps) {
         //print_hex(motor.buf.get(), motor.len);
         udp::UdpTransport::pack_udp_frame(Chassis, motor.buf.get(), motor.len, udp_frame);
         udp_transport_->send_udp_frame(udp_frame, 1);
-        print_hex(udp_frame.buf.get(), udp_frame.len);
+        // Raw UDP logging is available through UdpTransport when explicitly enabled.
     }
 }
 

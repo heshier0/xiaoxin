@@ -57,6 +57,23 @@ def depth_obstacle_status_ready(required, status, status_age, max_age=DEPTH_STAT
         required, status, status_age, max_age=max_age) is None
 
 
+def is_near_docked_pose(current_pose, home_pose, max_distance, max_yaw_error):
+    """Return whether the robot is near tag_0 and facing the back-in dock heading."""
+    if not current_pose or not home_pose:
+        return False
+    current_x, current_y, current_yaw = map(float, current_pose)
+    home_x = float(home_pose['x'])
+    home_y = float(home_pose['y'])
+    dock_yaw = float(home_pose.get('theta', 0.0)) + math.pi
+    yaw_error = abs(math.atan2(
+        math.sin(current_yaw - dock_yaw),
+        math.cos(current_yaw - dock_yaw)))
+    return (
+        math.hypot(current_x - home_x, current_y - home_y) <= float(max_distance) and
+        yaw_error <= float(max_yaw_error)
+    )
+
+
 class NavigationTaskManager:
     """Own navigation task lifecycle outside the HTTP API layer.
 

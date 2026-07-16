@@ -33,6 +33,7 @@ from robot_server.robot_navigator import BasicNavigator, TaskResult
 from robot_server.navigation_task_manager import (
     NavigationTaskManager,
     depth_obstacle_status_error,
+    is_near_docked_pose,
 )
 from robot_server.slam_process_manager import SlamProcessManager
 from robot_server.static_map_checker import StaticMapReachabilityChecker
@@ -300,6 +301,9 @@ LEAVE_CHARGER_WAIT_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_WAIT_SEC", "1
 LEAVE_CHARGER_MAX_ATTEMPTS = int(os.environ.get("ROBOT_LEAVE_CHARGER_MAX_ATTEMPTS", "3"))
 LEAVE_CHARGER_STABLE_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_STABLE_SEC", "1.0"))
 LEAVE_CHARGER_DISPLAY_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_DISPLAY_SEC", "2.0"))
+DOCK_CLEARANCE_YAW_TOLERANCE = float(os.environ.get(
+    "ROBOT_DOCK_CLEARANCE_YAW_TOLERANCE", "1.10"))
+DOCK_CLEARANCE_SPEED = float(os.environ.get("ROBOT_DOCK_CLEARANCE_SPEED", "0.10"))
 
 class DockingClient:
     """负责与 auto_docking_node 通信的 ROS2 客户端"""
@@ -1930,8 +1934,45 @@ class NavigationServer:
     def _get_state(self) -> RobotState:
         return self._resolve_operational_state()
 
+    def _dock_clearance_fallback_required(self):
+        home_pose = self._load_home_pose_from_current_map()
+        if not home_pose:
+            return False
+        try:
+            current_pose = self.navigator.getCurrentPose()
+        except Exception as e:
+            logger.warning("Dock clearance fallback cannot read current pose: %s", e)
+            return False
+        return is_near_docked_pose(
+            current_pose,
+            home_pose,
+            self.queue_home_proximity_distance,
+            DOCK_CLEARANCE_YAW_TOLERANCE)
+
     def _ensure_undocked(self):
         """Leave the dock before navigation and confirm status stays non-CHARGING."""
+        docking_status = self.docking_client.get_status() if self.docking_client else None
+        charge_signal_active = self._is_charge_signal_active()
+        direct_clearance_required = (
+            (charge_signal_active and not self.docking_client) or
+            (
+                not charge_signal_active and
+                docking_status not in ("CHARGING", "LEAVE_CHARGER") and
+                self._dock_clearance_fallback_required()
+            )
+        )
+        if direct_clearance_required:
+            distance = max(self.queue_departure_min_distance, self.queue_departure_distance)
+            speed = max(0.03, abs(DOCK_CLEARANCE_SPEED))
+            logger.warning(
+                "Charging status did not identify a docked robot, but the pose matches "
+                "the dock; moving straight forward "
+                "%.2f m before navigation.", distance)
+            self._leaving_charger_display_until = time.time() + max(
+                0.0, LEAVE_CHARGER_DISPLAY_SEC)
+            self._set_state(RobotState.LEAVING_CHARGER)
+            return self._direct_forward(distance, speed, "Dock safety clearance")
+
         if not self.docking_client:
             return True
 
@@ -2646,6 +2687,8 @@ class NavigationServer:
         return self.task_manager._stop_direct_cmd(*args, **kwargs)
     def _direct_align_yaw(self, *args, **kwargs):
         return self.task_manager._direct_align_yaw(*args, **kwargs)
+    def _direct_forward(self, *args, **kwargs):
+        return self.task_manager._direct_forward(*args, **kwargs)
     def _direct_align_home_yaw(self, *args, **kwargs):
         return self.task_manager._direct_align_home_yaw(*args, **kwargs)
     def _direct_align_home_back_in_yaw(self, *args, **kwargs):

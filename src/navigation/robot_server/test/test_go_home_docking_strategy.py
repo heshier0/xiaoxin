@@ -22,7 +22,10 @@ if "geometry_msgs.msg" not in sys.modules:
     sys.modules["geometry_msgs"] = geometry_msgs
     sys.modules["geometry_msgs.msg"] = geometry_msgs.msg
 
-from robot_server.navigation_task_manager import NavigationTaskManager
+from robot_server.navigation_task_manager import (
+    NavigationTaskManager,
+    is_near_docked_pose,
+)
 
 
 class RobotState(Enum):
@@ -70,6 +73,14 @@ class FakePublisher:
 
     def publish(self, msg):
         self.messages.append(msg)
+
+
+def test_dock_clearance_pose_requires_home_proximity_and_back_in_heading():
+    home = {"x": 1.0, "y": 2.0, "theta": 0.0}
+
+    assert is_near_docked_pose((1.1, 2.0, math.pi - 0.8), home, 0.45, 1.1)
+    assert not is_near_docked_pose((1.6, 2.0, math.pi), home, 0.45, 1.1)
+    assert not is_near_docked_pose((1.1, 2.0, 0.0), home, 0.45, 1.1)
 
 
 class FakeServer:

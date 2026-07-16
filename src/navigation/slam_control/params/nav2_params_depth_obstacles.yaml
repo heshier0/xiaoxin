@@ -195,7 +195,7 @@ controller_server:
       rotate_to_goal_heading: false          # 终点不由 RPP 原地旋转，避免到点前停转
       rotate_to_heading_min_angle: 0.35      # 触发 rotate-to-heading 的最小角偏差（弧度）
       rotate_to_heading_angular_vel: 0.20
-      max_angular_accel: 0.50
+      max_angular_accel: 1.50               # 首帧约 0.10 rad/s，越过底盘原地旋转起步死区
       #goal_rotation_mode_exit_tolerance_multiplier: 1.8  # 退出终点旋转模式的容差倍数
 
 local_costmap:
