@@ -46,6 +46,11 @@ def main():
         default=2333, 
         help='指定服務器運行的端口 (預設: 2333)'
     )
+    parser.add_argument(
+        '--debug',
+        action='store_true',
+        help='启用导航 debug bag 录制'
+    )
     
     args = parser.parse_args()
     navigation_manager = SlamProcessManager(default_cartographer_map_prefix())
@@ -53,7 +58,7 @@ def main():
     server = NavigationServer(
         host='0.0.0.0',
         port=args.port,
-        debug=False)
+        debug=args.debug)
     server.set_nav_handle(navigation_manager)
     server.start(use_thread=False)
     

@@ -15,6 +15,7 @@ NAVIGATION_LAUNCH_FILE = (
     REPO_ROOT / "src/navigation/slam_control/launch/navigation.launch.py"
 )
 HTTP_SERVER_FILE = REPO_ROOT / "src/navigation/robot_server/robot_server/http_server.py"
+OPEN_SERVER_FILE = REPO_ROOT / "src/navigation/robot_server/robot_server/open_server.py"
 DEPTH_CHECK_SCRIPT = REPO_ROOT / "tools/check_depth_obstacle_pipeline.sh"
 RPP_CONTROLLER_FILE = (
     REPO_ROOT
@@ -217,6 +218,22 @@ def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
         "/depth_obstacle_filter/status", "/bypass_events",
         "/parameter_events",
     ]
+
+
+def test_navigation_bag_requires_debug_startup_flag():
+    http_server = HTTP_SERVER_FILE.read_text(encoding="utf-8")
+    open_server = OPEN_SERVER_FILE.read_text(encoding="utf-8")
+
+    assert "if not self.debug:\n            return" in http_server
+    assert "'--debug'" in open_server
+    assert "debug=args.debug" in open_server
+
+
+def test_ros_executor_starts_after_server_state_initialization():
+    text = HTTP_SERVER_FILE.read_text(encoding="utf-8")
+
+    assert text.index("self.spin_thread.start()") > text.index("self._wheel_odom_lock")
+    assert text.index("self.spin_thread.start()") > text.index("self._setup_routes()")
 
 
 def test_rpp_collision_warning_is_throttled():

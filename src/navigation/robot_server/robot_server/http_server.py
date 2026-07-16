@@ -25,7 +25,7 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 
 # External module imports
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from ament_index_python.packages import get_package_share_directory
 
@@ -394,7 +394,7 @@ class NavigationServer:
         if not os.path.exists(BAG_BASE_DIR):
             os.makedirs(BAG_BASE_DIR)
 
-        self.executor = MultiThreadedExecutor()
+        self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.navigator)
         self.cmd_vel_pub = self.navigator.create_publisher(Twist, DIRECT_CMD_TOPIC, 10)
         self.raw_cmd_vel_pub = self.navigator.create_publisher(Twist, DOCK_DIRECT_CMD_TOPIC, 10)
@@ -427,7 +427,6 @@ class NavigationServer:
             name="GlobalRosSpin", 
             daemon=True
         )
-        self.spin_thread.start()
 
         # 日志穿透相关
         self.log_buffer = []
@@ -654,6 +653,7 @@ class NavigationServer:
         self._setup_log_subscription()
 
         self._setup_routes()
+        self.spin_thread.start()
 
         # 位姿持久化在 set_nav_handle() 后启动，确保当前地图文件已知。
 
@@ -1748,6 +1748,8 @@ class NavigationServer:
 
     def _start_bag_record(self, task_label="task", topics=None):
         """启动 ROS2 Bag 录制进程"""
+        if not self.debug:
+            return
         self._cleanup_old_bags()
         if self.bag_process is not None:
             return
