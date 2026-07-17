@@ -159,6 +159,12 @@ void MapBuilderBridge::RunFinalOptimization() {
   map_builder_->pose_graph()->RunFinalOptimization();
 }
 
+void MapBuilderBridge::SetInitialRelocalizationCallback(
+    ::cartographer::mapping::PoseGraphInterface::
+        InitialRelocalizationCallback callback) {
+  map_builder_->pose_graph()->SetInitialRelocalizationCallback(callback);
+}
+
 bool MapBuilderBridge::SerializeState(const std::string& filename) {
   cartographer::io::ProtoStreamWriter writer(filename);
   map_builder_->SerializeState(&writer);

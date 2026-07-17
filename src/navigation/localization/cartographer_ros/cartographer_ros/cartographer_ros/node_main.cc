@@ -123,12 +123,16 @@ void Reset_InitPose_callback(geometry_msgs::msg::PoseWithCovarianceStamped::Shar
   node->FinishAllTrajectories();
   // 给轨迹设置起点 msg->pose.pose
   // start trajectory with initial pose
+  const auto requested_pose = cartographer_ros::ToRigid3d(msg->pose.pose);
   *trajectory_options.trajectory_builder_options.mutable_initial_trajectory_pose()->mutable_relative_pose()
-    = cartographer::transform::ToProto(cartographer_ros::ToRigid3d(msg->pose.pose));
+    = cartographer::transform::ToProto(requested_pose);
   // 重新开启Trajectory
   if (FLAGS_start_trajectory_with_default_topics) 
   {
-    node->StartTrajectoryWithDefaultTopics(trajectory_options);
+    const int trajectory_id =
+        node->StartTrajectoryWithDefaultTopics(trajectory_options);
+    node->PublishInitialRelocalizationStarted(
+        trajectory_id, requested_pose);
   }
 }
 

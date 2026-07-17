@@ -65,7 +65,7 @@ TEST_F(ConstraintBuilder2DTest, CallsBack) {
   EXPECT_EQ(constraint_builder_->GetNumFinishedNodes(), 1);
 }
 
-TEST_F(ConstraintBuilder2DTest, FindsConstraints) {
+TEST_F(ConstraintBuilder2DTest, RejectsUninformativeConstraints) {
   TrajectoryNode::Data node_data;
   node_data.filtered_gravity_aligned_point_cloud.push_back(
       Eigen::Vector3f(0.1, 0.2, 0.3));
@@ -91,12 +91,9 @@ TEST_F(ConstraintBuilder2DTest, FindsConstraints) {
     constraint_builder_->NotifyEndOfNode();
     thread_pool_.WaitUntilIdle();
     EXPECT_EQ(constraint_builder_->GetNumFinishedNodes(), ++expected_nodes);
-    EXPECT_CALL(mock_,
-                Run(testing::AllOf(
-                    testing::SizeIs(3),
-                    testing::Each(testing::Field(
-                        &PoseGraphInterface::Constraint::tag,
-                        PoseGraphInterface::Constraint::INTER_SUBMAP)))));
+    // An empty probability grid with one point has no useful score
+    // improvement for either local or global matching.
+    EXPECT_CALL(mock_, Run(testing::IsEmpty()));
     constraint_builder_->WhenDone(
         std::bind(&MockCallback::Run, &mock_, std::placeholders::_1));
     thread_pool_.WaitUntilIdle();

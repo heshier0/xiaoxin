@@ -193,6 +193,12 @@ class MapEditor(QMainWindow):
         self.pose_poll_timer.timeout.connect(self._poll_robot_pose)
         self.pose_poll_timer.start(500)
 
+        # Pull the latest scan snapshot over HTTP. Unlike a websocket stream,
+        # polling cannot replay an old backlog behind a large /map message.
+        self.scan_poll_timer = QTimer()
+        self.scan_poll_timer.timeout.connect(self._poll_laser_scan)
+        self.scan_poll_timer.start(500)
+
         # ROS Bridge Client
         self.ros_client = None
         self.map_listener = None
@@ -385,13 +391,6 @@ class MapEditor(QMainWindow):
 
         # 机器人位置通过 HTTP 轮询获取（见 _start_pose_poll），不依赖 rosbridge 话题
         
-        # 订阅激光雷达话题，设置服务端限频 (5Hz) 和 覆盖队列
-        if self.laser_listener: self.laser_listener.unsubscribe()
-        self.laser_listener = roslibpy.Topic(self.ros_client, '/scan', 'sensor_msgs/LaserScan', 
-                                            throttle_rate=200, 
-                                            queue_length=1)
-        self.laser_listener.subscribe(self.laser_scan_callback)
-       
         # Publisher for cmd_vel
         if self.cmd_vel_talker: self.cmd_vel_talker.unadvertise()
         self.cmd_vel_talker = roslibpy.Topic(self.ros_client, '/cmd_vel', 'geometry_msgs/Twist')
@@ -537,6 +536,22 @@ class MapEditor(QMainWindow):
             if hasattr(self, 'coord_label'):
                 self.coord_label.setText(f"{x:.2f}, {y:.2f}, {theta:.2f}")
             self.map_label.update_robot_pose(self.robot_pose)
+        except Exception:
+            pass
+
+    def _poll_laser_scan(self):
+        try:
+            resp = requests.get(
+                f"http://{self.default_ip}:{self.api_port}/current_scan",
+                timeout=0.4,
+            )
+            if resp.status_code != 200:
+                return
+            scan = resp.json()
+            if float(scan.get('age', float('inf'))) > 1.0:
+                self.map_label.update_laser_scan([])
+                return
+            self.laser_scan_callback(scan)
         except Exception:
             pass
 
@@ -966,8 +981,6 @@ class MapEditor(QMainWindow):
         }
 
         if state == "NAVIGATING":
-            if phase == "finalize":
-                return ("正在精对准...", "color: #5bc0de;")
             if phase == "nav2" and not nav2_active:
                 return ("等待 Nav2 响应...", "color: #5bc0de;")
             return status_map["NAVIGATING"]

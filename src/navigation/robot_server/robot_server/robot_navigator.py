@@ -250,7 +250,19 @@ class BasicNavigator(Node):
                   str(pose.pose.position.y) + '...')
         send_goal_future = self.nav_to_pose_client.send_goal_async(goal_msg,
                                                                    self._feedbackCallback)
-        self._wait_for_future(send_goal_future)
+        if not self._wait_for_future(send_goal_future, timeout_sec=8.0):
+            self.error('Timed out waiting for NavigateToPose goal response.')
+
+            def cancel_late_goal(future):
+                try:
+                    goal_handle = future.result()
+                    if goal_handle is not None and goal_handle.accepted:
+                        goal_handle.cancel_goal_async()
+                except Exception as error:
+                    self.error('Failed to cancel late NavigateToPose goal: ' + str(error))
+
+            send_goal_future.add_done_callback(cancel_late_goal)
+            return False
         self.goal_handle = send_goal_future.result()
 
         if not self.goal_handle.accepted:
@@ -373,7 +385,8 @@ class BasicNavigator(Node):
         self.info('Canceling current task.')
         if self.result_future:
             future = self.goal_handle.cancel_goal_async()
-            self._wait_for_future(future)
+            if not self._wait_for_future(future, timeout_sec=2.0):
+                self.warn('Timed out waiting for task cancellation response.')
         return
 
     def isTaskComplete(self):

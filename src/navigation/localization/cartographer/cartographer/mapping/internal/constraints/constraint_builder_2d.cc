@@ -41,6 +41,13 @@ namespace cartographer {
 namespace mapping {
 namespace constraints {
 
+namespace {
+constexpr float kMinGlobalConstraintScoreImprovement = 0.10f;
+constexpr float kMinConstraintScoreImprovement = 0.03f;
+constexpr double kNegligibleConstraintCorrectionDistance = 0.08;
+constexpr double kNegligibleConstraintCorrectionYaw = 0.05;
+}  // namespace
+
 static auto* kConstraintsSearchedMetric = metrics::Counter::Null();
 static auto* kConstraintsFoundMetric = metrics::Counter::Null();
 static auto* kGlobalConstraintsSearchedMetric = metrics::Counter::Null();
@@ -227,13 +234,32 @@ void ConstraintBuilder2D::ComputeConstraint(
     }
   }
 
-  // 20260408 如果分数提升不明显，拒绝该次回环
   const float initial_score =
       submap_scan_matcher.fast_correlative_scan_matcher->ScorePose(
-          initial_pose, constant_data->filtered_gravity_aligned_point_cloud);
+          initial_pose,
+          constant_data->filtered_gravity_aligned_point_cloud);
+  if (match_full_submap) {
+    // Preserve the existing protection for global searches, which can span
+    // repeated corridors and are intentionally stricter than local tracking.
+    if (score < initial_score + kMinGlobalConstraintScoreImprovement) {
+      return;
+    }
+  } else {
+    const double correction_distance =
+        (pose_estimate.translation() - initial_pose.translation()).norm();
+    const double correction_yaw = std::abs(common::NormalizeAngleDifference(
+        pose_estimate.rotation().angle() - initial_pose.rotation().angle()));
+    const bool correction_is_negligible =
+        correction_distance <= kNegligibleConstraintCorrectionDistance &&
+        correction_yaw <= kNegligibleConstraintCorrectionYaw;
 
-  if (score < initial_score + 0.10f) {
-    return;
+    // Keep a good match when the prediction is already accurate.  A match
+    // that would move the trajectory must improve the scan score enough to
+    // avoid weak-feature corridor jumps.
+    if (!correction_is_negligible &&
+        score < initial_score + kMinConstraintScoreImprovement) {
+      return;
+    }
   }
 
   {

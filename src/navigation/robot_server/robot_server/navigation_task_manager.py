@@ -89,11 +89,15 @@ class NavigationTaskManager:
         self.TaskResult = task_result_cls
         self.nav_thread = None
         self.active = threading.Event()
+        self._cancel_requested = threading.Event()
+        self._lifecycle_lock = threading.RLock()
 
     def __getattr__(self, name):
         return getattr(self.server, name)
 
     def request_allowed(self):
+        if self.active.is_set():
+            return False
         state = self.server._get_state()
         if state in (
             self.RobotState.NAVIGATING,
@@ -111,29 +115,67 @@ class NavigationTaskManager:
         return self._start_task('WAYPOINTS', queue_request)
 
     def start_go_home(self, pose):
-        self.server._set_state(self.RobotState.NAVIGATING)
+        if not self._claim_task():
+            return False
         self.nav_thread = threading.Thread(
             target=self.run_go_home_task,
             args=(pose,),
             name="GoHomeTask",
         )
         self.nav_thread.start()
+        return True
 
     def cancel(self):
-        self.server._set_state(self.RobotState.CANCELLING)
-        self.server.navigator.cancelTask()
-        self.server._stop_bag_record()
-        time.sleep(1.0)
-        self.server._set_state(self.RobotState.IDLE)
+        with self._lifecycle_lock:
+            task_running = self.active.is_set() or (
+                self.nav_thread is not None and self.nav_thread.is_alive()
+            )
+            if not task_running:
+                self.server.navigator.cancelTask()
+                self.server._stop_bag_record()
+                self._stop_direct_cmd()
+                self._cancel_requested.clear()
+                self.server._sync_idle_or_charging_state()
+                return
+
+            self._cancel_requested.set()
+            self.server._set_state(self.RobotState.CANCELLING)
+            self.server.navigator.cancelTask()
+            self.server._stop_bag_record()
+            self._stop_direct_cmd()
+
+    def _claim_task(self):
+        with self._lifecycle_lock:
+            if self.active.is_set():
+                return False
+            self._cancel_requested.clear()
+            self.active.set()
+            self.server._set_state(self.RobotState.NAVIGATING)
+            return True
+
+    def _dispatch_nav2_action(self, action):
+        """Return None when cancel won the race, otherwise the action result."""
+        with self._lifecycle_lock:
+            if self._cancel_requested.is_set():
+                return None
+        result = action()
+        with self._lifecycle_lock:
+            canceled_during_dispatch = self._cancel_requested.is_set()
+        if canceled_during_dispatch:
+            self.navigator.cancelTask()
+            return None
+        return result
 
     def _start_task(self, mode, data):
-        self.server._set_state(self.RobotState.NAVIGATING)
+        if not self._claim_task():
+            return False
         self.nav_thread = threading.Thread(
             target=self.run_navigation_task,
             args=(mode, data),
             name=f"NavigationTask-{mode.lower()}",
         )
         self.nav_thread.start()
+        return True
 
     def run_navigation_task(self, mode, data):
         server = self.server
@@ -144,13 +186,22 @@ class NavigationTaskManager:
         server._set_navigation_phase("nav2")
         nav_result = self.TaskResult.FAILED
         try:
+            if self._cancel_requested.is_set():
+                nav_result = self.TaskResult.CANCELED
+                return
             server._start_bag_record(task_label=f"nav_{mode.lower()}")
             was_charging = (server._get_state() == self.RobotState.CHARGING)
             final_queue_goal = None
             final_queue_waypoint = None
             if not server._ensure_undocked():
-                server._set_state(self.RobotState.IDLE)
-                nav_result = self.TaskResult.FAILED
+                nav_result = (
+                    self.TaskResult.CANCELED
+                    if self._cancel_requested.is_set()
+                    else self.TaskResult.FAILED
+                )
+                return
+            if self._cancel_requested.is_set():
+                nav_result = self.TaskResult.CANCELED
                 return
 
             if was_charging:
@@ -184,8 +235,13 @@ class NavigationTaskManager:
                             float(data['x']), float(data['y']), nav_yaw, goal_theta_nav)
                     else:
                         nav_yaw = goal_theta_nav
-                    if not server.navigator.goToPoseByPoint(
-                            float(data['x']), float(data['y']), nav_yaw):
+                    accepted = self._dispatch_nav2_action(
+                        lambda: server.navigator.goToPoseByPoint(
+                            float(data['x']), float(data['y']), nav_yaw))
+                    if accepted is None:
+                        nav_result = self.TaskResult.CANCELED
+                        return
+                    if not accepted:
                         logger.warning(
                             "Single navigation goal was rejected by Nav2 (attempt %d/%d)",
                             attempt, max_attempts)
@@ -275,12 +331,20 @@ class NavigationTaskManager:
                         float(data['y']),
                         goal_theta,
                         tag=data.get('tag'))
-                    if not localized:
+                    if localized is False:
+                        if server._get_state() == self.RobotState.CANCELLING:
+                            nav_result = self.TaskResult.CANCELED
+                        else:
+                            logger.error(
+                                "Single goal self-localization failed; "
+                                "blocking subsequent navigation until localization recovers.")
+                            nav_result = self.TaskResult.FAILED
+                    elif localized is not True:
                         if server._get_state() == self.RobotState.CANCELLING:
                             nav_result = self.TaskResult.CANCELED
                         else:
                             logger.warning(
-                                "Single goal self-localization did not confirm; "
+                                "Single goal self-localization skipped or rolled back safely; "
                                 "keeping navigation result as succeeded.")
 
             if (
@@ -303,10 +367,6 @@ class NavigationTaskManager:
                 nav_result = self._complete_go_home_docking(data['home_pose'])
 
             if nav_result == self.TaskResult.FAILED and server._get_state() != self.RobotState.CANCELLING:
-                server._set_manual_relocalization_required(
-                    False,
-                    "navigation failed; keep auto-localization mode"
-                )
                 logger.error("Navigation failed; returning to IDLE because robot is stopped.")
                 server._set_state(self.RobotState.IDLE)
                 return
@@ -315,19 +375,25 @@ class NavigationTaskManager:
             nav_result = self.TaskResult.FAILED
             server._set_state(self.RobotState.IDLE)
         finally:
-            server._record_navigation_finished(nav_result, mode=mode)
-            self.active.clear()
-            server._stop_bag_record()
-            server._sync_idle_or_charging_state()
+            with self._lifecycle_lock:
+                server._record_navigation_finished(nav_result, mode=mode)
+                server._stop_bag_record()
+                server._sync_idle_or_charging_state()
+                self._cancel_requested.clear()
+                self.active.clear()
 
     def run_go_home_task(self, pose: dict):
         server = self.server
 
         self.active.set()
         try:
+            if self._cancel_requested.is_set():
+                return
             server._start_bag_record(task_label="go_home")
             if not server._ensure_undocked():
                 server._set_state(self.RobotState.IDLE)
+                return
+            if self._cancel_requested.is_set():
                 return
 
             result = self._complete_go_home_docking(pose)
@@ -339,10 +405,12 @@ class NavigationTaskManager:
             logger.exception("GoHome task error: %s", e)
             server._set_state(self.RobotState.IDLE)
         finally:
-            self.active.clear()
-            server._stop_bag_record()
-            if server._get_internal_state_value() != self.RobotState.CHARGING.value:
-                server._sync_idle_or_charging_state()
+            with self._lifecycle_lock:
+                server._stop_bag_record()
+                if server._get_internal_state_value() != self.RobotState.CHARGING.value:
+                    server._sync_idle_or_charging_state()
+                self._cancel_requested.clear()
+                self.active.clear()
 
     def _complete_go_home_docking(self, pose):
         server = self.server
@@ -571,7 +639,14 @@ class NavigationTaskManager:
             target_x, target_y, target_theta,
             dist_error, yaw_error
         )
-        self.navigator.goToPoseByPoint(target_x, target_y, target_theta)
+        accepted = self._dispatch_nav2_action(
+            lambda: self.navigator.goToPoseByPoint(
+                target_x, target_y, target_theta))
+        if accepted is None:
+            return
+        if not accepted:
+            logger.warning("Queue final pose refinement goal was rejected by Nav2")
+            return
 
         while not self.navigator.isTaskComplete():
             if self._get_state() == self.RobotState.CANCELLING:
@@ -693,8 +768,12 @@ class NavigationTaskManager:
                 logger.info(
                     "Single goal XY tighten: dist=%.3f m -> Nav2 (%.2f, %.2f) target_yaw=%.3f",
                     dist_now, target_x, target_y, float(target_theta))
-                if not self.navigator.goToPoseByPoint(
-                        float(target_x), float(target_y), float(target_theta)):
+                accepted = self._dispatch_nav2_action(
+                    lambda: self.navigator.goToPoseByPoint(
+                        float(target_x), float(target_y), float(target_theta)))
+                if accepted is None:
+                    return self.TaskResult.CANCELED
+                if not accepted:
                     logger.warning("Single goal position-tighten goal rejected by Nav2")
                     return self.TaskResult.FAILED
                 nav_wait = self._wait_current_task_result(
@@ -893,34 +972,80 @@ class NavigationTaskManager:
         logger.warning("%s: Nav2/direct cmd still settling; continuing with docking takeover", context)
         return True
 
-    def _direct_drive_distance(self, distance, speed, label):
+    def _direct_drive_distance(
+            self, distance, speed, label, completion_distance=None,
+            timeout_enabled=True, use_odom=False):
         distance = max(0.0, float(distance))
         speed = float(speed)
-        if distance <= 1e-3:
+        completion_distance = distance if completion_distance is None else min(
+            distance, max(0.0, float(completion_distance)))
+        if completion_distance <= 1e-3:
             return True
 
-        start_x, start_y, _ = self.navigator.getCurrentPose()
-        timeout = max(1.5, distance / max(0.01, abs(speed)) + 1.0)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self._get_state() == self.RobotState.CANCELLING:
-                self._stop_direct_cmd()
-                return False
-            x_now, y_now, _ = self.navigator.getCurrentPose()
-            moved = self._distance_xy(start_x, start_y, x_now, y_now)
-            if moved >= distance:
-                self._stop_direct_cmd()
-                logger.info("%s direct move verified: %.3f/%.3f m", label, moved, distance)
-                return True
-            self._publish_direct_cmd(speed, 0.0)
-            time.sleep(0.1)
+        def read_pose():
+            pose = (
+                self._get_latest_odom_pose(max_age=0.5)
+                if use_odom else self.navigator.getCurrentPose()
+            )
+            if pose is None or len(pose) < 2:
+                raise RuntimeError("pose is unavailable")
+            x, y = float(pose[0]), float(pose[1])
+            if not math.isfinite(x) or not math.isfinite(y):
+                raise RuntimeError("pose is not finite")
+            return x, y
 
-        self._stop_direct_cmd()
-        logger.error("%s direct move timed out after %.3f m target", label, distance)
-        return False
+        try:
+            start_x, start_y = read_pose()
+        except Exception as e:
+            logger.error("%s direct move cannot read start pose: %s", label, e)
+            self._stop_direct_cmd()
+            return False
 
-    def _direct_forward(self, distance, speed, label):
-        return self._direct_drive_distance(distance, abs(float(speed)), label)
+        deadline = None
+        if timeout_enabled:
+            timeout = max(1.5, distance / max(0.01, abs(speed)) + 1.0)
+            deadline = time.time() + timeout
+        else:
+            logger.info(
+                "%s direct move has no timeout: complete at %.3f m "
+                "(target up to %.3f m)",
+                label, completion_distance, distance)
+
+        try:
+            while deadline is None or time.time() < deadline:
+                if (
+                    self._cancel_requested.is_set() or
+                    self._get_state() == self.RobotState.CANCELLING
+                ):
+                    return False
+                try:
+                    x_now, y_now = read_pose()
+                except Exception as e:
+                    logger.error("%s direct move lost pose: %s", label, e)
+                    return False
+                moved = self._distance_xy(start_x, start_y, x_now, y_now)
+                if moved >= completion_distance:
+                    logger.info(
+                        "%s direct move verified: %.3f/%.3f m "
+                        "(target up to %.3f m)",
+                        label, moved, completion_distance, distance)
+                    return True
+                self._publish_direct_cmd(speed, 0.0)
+                time.sleep(0.1)
+
+            logger.error("%s direct move timed out after %.3f m target", label, distance)
+            return False
+        finally:
+            self._stop_direct_cmd()
+
+    def _direct_forward(
+            self, distance, speed, label, completion_distance=None,
+            timeout_enabled=True, use_odom=False):
+        return self._direct_drive_distance(
+            distance, abs(float(speed)), label,
+            completion_distance=completion_distance,
+            timeout_enabled=timeout_enabled,
+            use_odom=use_odom)
 
     def _direct_backup(self, distance, speed, label):
         return self._direct_drive_distance(distance, -abs(float(speed)), label)
@@ -1182,9 +1307,13 @@ class NavigationTaskManager:
                     approach_x, approach_y, approach_theta,
                     approach_nav_yaw,
                     target_x, target_y, target_theta)
-                if not self.navigator.goToPoseByPoint(
+                accepted = self._dispatch_nav2_action(
+                    lambda: self.navigator.goToPoseByPoint(
                         approach_x, approach_y, approach_nav_yaw,
-                        behavior_tree=self.go_home_behavior_tree):
+                        behavior_tree=self.go_home_behavior_tree))
+                if accepted is None:
+                    return self.TaskResult.CANCELED
+                if not accepted:
                     logger.error("Go-home virtual approach goal was rejected by Nav2.")
                     return self.TaskResult.FAILED
                 approach_result = self._wait_current_task_result(
@@ -1292,9 +1421,13 @@ class NavigationTaskManager:
                 yaw_error)
 
             if not position_ok:
-                if not self.navigator.goToPoseByPoint(
+                accepted = self._dispatch_nav2_action(
+                    lambda: self.navigator.goToPoseByPoint(
                         target_x, target_y, target_theta,
-                        behavior_tree=self.go_home_behavior_tree):
+                        behavior_tree=self.go_home_behavior_tree))
+                if accepted is None:
+                    return False
+                if not accepted:
                     logger.error("Go-home refinement goal was rejected by Nav2.")
                     return False
                 refine_result = self._wait_current_task_result(
@@ -1710,8 +1843,12 @@ class NavigationTaskManager:
                     "Queue segment %d/%d %s XY tighten: dist=%.3f m -> (%.2f, %.2f) target_yaw=%.3f",
                     idx, total, tag_label, dist_now, float(target_x), float(target_y),
                     float(target_theta))
-                if not self.navigator.goToPoseByPoint(
-                        float(target_x), float(target_y), float(target_theta)):
+                accepted = self._dispatch_nav2_action(
+                    lambda: self.navigator.goToPoseByPoint(
+                        float(target_x), float(target_y), float(target_theta)))
+                if accepted is None:
+                    return self.TaskResult.CANCELED
+                if not accepted:
                     logger.warning(
                         "Queue segment %d/%d %s position-tighten goal rejected by Nav2",
                         idx, total, tag_label)
@@ -2183,10 +2320,13 @@ class NavigationTaskManager:
                 )
                 segment_started_at = time.time()
                 segment_odom_baseline = self._snapshot_odom_map_baseline()
-                accepted = self.navigator.goToPoseByPoint(x, y, theta)
+                accepted = self._dispatch_nav2_action(
+                    lambda: self.navigator.goToPoseByPoint(x, y, theta))
                 stuck_recovery_ran = False
                 task_failed_by_stuck = False
 
+                if accepted is None:
+                    return self.TaskResult.CANCELED
                 if not accepted:
                     logger.warning("Queue segment %d/%d was rejected by Nav2", idx, total)
                     segment_result = self.TaskResult.FAILED

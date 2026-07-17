@@ -276,24 +276,47 @@ ProbabilityGrid* PoseGraph2D::GetGlobalGrid() {
   return global_grid_.get();
 }
 
-transform::Rigid3d PoseGraph2D::search_traj_initial_pose(const transform::Rigid3d origin_pose, std::shared_ptr<const TrajectoryNode::Data> constant_data) {
+transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
+    const int trajectory_id, const transform::Rigid3d& origin_pose,
+    std::shared_ptr<const TrajectoryNode::Data> constant_data) {
+  const auto report_result =
+      [this, trajectory_id, &origin_pose](
+          const bool matched, const bool accepted, const float score,
+          const float origin_score, const double correction_distance,
+          const double correction_yaw,
+          const transform::Rigid3d& matched_pose) {
+        if (initial_relocalization_callback_) {
+          initial_relocalization_callback_({
+              trajectory_id, matched, accepted, score, origin_score,
+              correction_distance, correction_yaw, origin_pose, matched_pose});
+        }
+      };
+
   GetGlobalGrid();
   if (global_grid_ == nullptr) {
-    LOG(WARNING) << "Global grid is unavailable during relocalization. Keeping origin pose.";
+    LOG(WARNING) << "Global grid is unavailable during relocalization. "
+                 << "The requested pose remains unverified.";
+    report_result(false, false, 0.f, 0.f, 0., 0., origin_pose);
     return origin_pose;
   }
   if (constant_data->filtered_gravity_aligned_point_cloud.empty()) {
-    LOG(WARNING) << "Initial relocalization point cloud is empty. Keeping origin pose.";
+    LOG(WARNING) << "Initial relocalization point cloud is empty. "
+                 << "The requested pose remains unverified.";
+    report_result(false, false, 0.f, 0.f, 0., 0., origin_pose);
     return origin_pose;
   }
 
-  constexpr double kProbeInitialRelocalizationScore = 0.0;
-  // Dedicated threshold for first-scan relocalization (not loop-closure min_score).
-  constexpr double kMinInitialRelocalizationScoreFloor = 0.40;
+  // Dedicated thresholds for first-scan relocalization (not loop-closure
+  // min_score). Only negligible corrections may use the lower matcher floor.
+  constexpr double kMinInitialRelocalizationScoreFloor = 0.62;
+  constexpr double kMinNontrivialInitialRelocalizationScore = 0.65;
+  constexpr double kMinScoreImprovement = 0.03;
+  constexpr double kNegligibleCorrectionDistance = 0.08;
+  constexpr double kNegligibleCorrectionYaw = 0.05;
   constexpr double kLocalLinearSearchWindow = 1.20;
   constexpr double kLocalAngularSearchWindow = M_PI / 4.0;
-  constexpr double kMaxAcceptedCorrectionDistance = 1.50;
-  constexpr double kMaxAcceptedCorrectionYaw = M_PI / 3.0;
+  constexpr double kMaxAcceptedCorrectionDistance = 0.50;
+  constexpr double kMaxAcceptedCorrectionYaw = 0.30;
 
   const double min_initial_relocalization_score = kMinInitialRelocalizationScoreFloor;
 
@@ -312,7 +335,7 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(const transform::Rigid3
   const bool matched = fast_matcher.Match(
       origin_pose_2d,
       constant_data->filtered_gravity_aligned_point_cloud,
-      kProbeInitialRelocalizationScore,
+      min_initial_relocalization_score,
       &score,
       &pose_estimate);
 
@@ -328,21 +351,40 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(const transform::Rigid3
             << " correction_yaw: " << correction_yaw
             << " Pose: " << pose_estimate;
 
-  if (matched && score >= min_initial_relocalization_score &&
+  const bool correction_is_negligible =
+      correction_distance <= kNegligibleCorrectionDistance &&
+      correction_yaw <= kNegligibleCorrectionYaw;
+  const bool score_improves_origin =
+      score - origin_score >= kMinScoreImprovement;
+  const bool accepted =
+      matched && score >= min_initial_relocalization_score &&
       correction_distance <= kMaxAcceptedCorrectionDistance &&
-      correction_yaw <= kMaxAcceptedCorrectionYaw) {
-      LOG(INFO) << "Accepted initial local relocalization pose with score "
-                << score << ", origin score " << origin_score
-                << ", min score " << min_initial_relocalization_score;
-      return transform::Embed3D(pose_estimate);
+      correction_yaw <= kMaxAcceptedCorrectionYaw &&
+      (correction_is_negligible ||
+       (score >= kMinNontrivialInitialRelocalizationScore &&
+        score_improves_origin));
+  const transform::Rigid3d matched_pose = transform::Embed3D(pose_estimate);
+  report_result(matched, accepted, score, origin_score, correction_distance,
+                correction_yaw, matched_pose);
+
+  if (accepted) {
+    LOG(INFO) << "Accepted initial local relocalization pose with score "
+              << score << ", origin score " << origin_score
+              << ", matcher floor " << min_initial_relocalization_score
+              << ", nontrivial min score "
+              << kMinNontrivialInitialRelocalizationScore;
+    return matched_pose;
   }
 
   LOG(WARNING) << "Rejected initial local relocalization pose: matched="
                << matched << ", score=" << score
-               << ", min_score=" << min_initial_relocalization_score
+               << ", matcher_floor=" << min_initial_relocalization_score
+               << ", nontrivial_min_score="
+               << kMinNontrivialInitialRelocalizationScore
+               << ", score_improvement=" << score - origin_score
                << ", correction_distance=" << correction_distance
                << ", correction_yaw=" << correction_yaw
-               << ". Keeping origin pose.";
+               << ". The requested pose remains unverified.";
   return origin_pose;
 }
 
@@ -352,7 +394,11 @@ NodeId PoseGraph2D::AddNode(
     const std::vector<std::shared_ptr<const Submap2D>>& insertion_submaps) {
       
   if(trajectory_id >= 1 && trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id) == 0) {
-    initial_trajectory_poses_[trajectory_id].relative_pose = search_traj_initial_pose(initial_trajectory_poses_[trajectory_id].relative_pose, constant_data);
+    initial_trajectory_poses_[trajectory_id].relative_pose =
+        search_traj_initial_pose(
+            trajectory_id,
+            initial_trajectory_poses_[trajectory_id].relative_pose,
+            constant_data);
   }
   
   transform::Rigid3d optimized_pose(

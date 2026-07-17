@@ -65,6 +65,7 @@ NAVIGATION_DEBUG_BAG_TOPICS = [
     "/global_costmap/costmap", "/global_costmap/published_footprint", "/plan",
     "/task_goal", "/map", "/depth_obstacles/points",
     "/depth_obstacle_filter/status", "/bypass_events",
+    "/cartographer/relocalization_status",
     "/parameter_events",
 ]
 RAW_DEPTH_DEBUG_BAG_TOPICS = [
@@ -84,6 +85,36 @@ logging.basicConfig(
 )
 logger = logging.getLogger("NavigationServer")
 logger.propagate = True # 确保日志向上层传播
+
+
+def _scan_validated_relocalization_status_ok(
+        status, min_score, nontrivial_min_score, max_correction_distance,
+        max_correction_yaw, min_score_improvement, negligible_distance,
+        negligible_yaw):
+    try:
+        score = float(status['score'])
+        origin_score = float(status['origin_score'])
+        correction_distance = float(status['correction_distance'])
+        correction_yaw = float(status['correction_yaw'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (
+        status.get('accepted') is True and
+        all(math.isfinite(value) for value in (
+            score, origin_score, correction_distance, correction_yaw)) and
+        score >= float(min_score) and
+        0.0 <= correction_distance <= float(max_correction_distance) and
+        0.0 <= correction_yaw <= float(max_correction_yaw) and
+        (
+            (
+                correction_distance <= float(negligible_distance) and
+                correction_yaw <= float(negligible_yaw)
+            ) or (
+                score >= float(nontrivial_min_score) and
+                score - origin_score >= float(min_score_improvement)
+            )
+        )
+    )
 
 
 def _default_go_home_behavior_tree():
@@ -147,12 +178,16 @@ QUEUE_FINAL_ALIGN_TIMEOUT_MARGIN = float(os.environ.get("ROBOT_QUEUE_FINAL_ALIGN
 QUEUE_FINAL_ALIGN_MAX_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_FINAL_ALIGN_MAX_TIMEOUT", "24.0"))
 QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY = _env_flag("ROBOT_QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY", "true")
 QUEUE_SEGMENT_ANCHOR_ENABLED = _env_flag("ROBOT_QUEUE_SEGMENT_ANCHOR_ENABLED", "true")
-QUEUE_SEGMENT_ANCHOR_MIN_SCORE = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_MIN_SCORE", "80.0"))
-QUEUE_SEGMENT_ANCHOR_STABLE_SEC = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_STABLE_SEC", "0.4"))
-QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT", "3.0"))
-POST_GOAL_SELF_LOCALIZATION_ENABLED = _env_flag("ROBOT_POST_GOAL_SELF_LOCALIZATION_ENABLED", "true")
-POST_GOAL_SELF_LOCALIZATION_TIMEOUT = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_TIMEOUT", "3.0"))
+POST_GOAL_SELF_LOCALIZATION_ENABLED = _env_flag("ROBOT_POST_GOAL_SELF_LOCALIZATION_ENABLED", "false")
+POST_GOAL_SELF_LOCALIZATION_TIMEOUT = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_TIMEOUT", "5.0"))
 POST_GOAL_SELF_LOCALIZATION_STABLE_SEC = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_STABLE_SEC", "0.4"))
+POST_GOAL_SELF_LOCALIZATION_MIN_SCORE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MIN_SCORE", "0.62"))
+POST_GOAL_SELF_LOCALIZATION_NONTRIVIAL_MIN_SCORE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NONTRIVIAL_MIN_SCORE", "0.65"))
+POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_DISTANCE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_DISTANCE", "0.50"))
+POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW", "0.30"))
+POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT", "0.03"))
+POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE", "0.08"))
+POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW", "0.05"))
 QUEUE_START_MAX_GOAL_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_MAX_GOAL_DISTANCE", "1.20"))
 QUEUE_START_GOAL_DISTANCE_WARN_ONLY = _env_flag("ROBOT_QUEUE_START_GOAL_DISTANCE_WARN_ONLY", "true")
 QUEUE_STUCK_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_RECOVERY_ENABLED", "true")
@@ -304,6 +339,12 @@ LEAVE_CHARGER_DISPLAY_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_DISPLAY_SE
 DOCK_CLEARANCE_YAW_TOLERANCE = float(os.environ.get(
     "ROBOT_DOCK_CLEARANCE_YAW_TOLERANCE", "1.10"))
 DOCK_CLEARANCE_SPEED = float(os.environ.get("ROBOT_DOCK_CLEARANCE_SPEED", "0.10"))
+DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE = float(os.environ.get(
+    "ROBOT_DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE", "2.0"))
+DOCK_CLEARANCE_MIN_DISTANCE = float(os.environ.get(
+    "ROBOT_DOCK_CLEARANCE_MIN_DISTANCE", "0.20"))
+DOCK_CLEARANCE_MAX_DISTANCE = float(os.environ.get(
+    "ROBOT_DOCK_CLEARANCE_MAX_DISTANCE", "0.45"))
 
 class DockingClient:
     """负责与 auto_docking_node 通信的 ROS2 客户端"""
@@ -371,11 +412,17 @@ class NavigationServer:
         self._last_cmd_vel_time = 0.0
         self._last_cmd_vel = (0.0, 0.0)
         self._active_action_until = {}
+        self._relocalization_condition = threading.Condition()
+        self._relocalization_transaction_lock = threading.RLock()
+        self._last_relocalization_started = None
+        self._last_relocalization_status = None
+        self._latest_relocalization_trajectory_id = -1
         self._charge_signal_lock = threading.Lock()
         self._charge_signal_active = None
         self._charge_signal_time = 0.0
         self._odom_lock = threading.Lock()
         self._latest_odom = None
+        self._latest_odom_time = 0.0
         self._scan_lock = threading.Lock()
         self._last_scan = None
         self._last_scan_time = 0.0
@@ -404,6 +451,11 @@ class NavigationServer:
             String,
             '/depth_obstacle_filter/status',
             self._depth_status_callback,
+            10)
+        self.relocalization_status_sub = self.navigator.create_subscription(
+            String,
+            '/cartographer/relocalization_status',
+            self._relocalization_status_callback,
             10)
         self._docking_collision_bypass_active = False
         logger.info("Direct finalize cmd_vel publisher uses %s", DIRECT_CMD_TOPIC)
@@ -470,12 +522,24 @@ class NavigationServer:
         self.queue_final_align_max_timeout = max(4.0, QUEUE_FINAL_ALIGN_MAX_TIMEOUT)
         self.queue_segment_nav_arrival_verify = QUEUE_SEGMENT_NAV_ARRIVAL_VERIFY
         self.queue_segment_anchor_enabled = QUEUE_SEGMENT_ANCHOR_ENABLED
-        self.queue_segment_anchor_min_score = max(0.0, QUEUE_SEGMENT_ANCHOR_MIN_SCORE)
-        self.queue_segment_anchor_stable_sec = max(0.0, QUEUE_SEGMENT_ANCHOR_STABLE_SEC)
-        self.queue_segment_anchor_pose_timeout = max(0.5, QUEUE_SEGMENT_ANCHOR_POSE_TIMEOUT)
         self.post_goal_self_localization_enabled = POST_GOAL_SELF_LOCALIZATION_ENABLED
         self.post_goal_self_localization_timeout = max(0.5, POST_GOAL_SELF_LOCALIZATION_TIMEOUT)
         self.post_goal_self_localization_stable_sec = max(0.0, POST_GOAL_SELF_LOCALIZATION_STABLE_SEC)
+        self.post_goal_self_localization_min_score = max(
+            0.0, POST_GOAL_SELF_LOCALIZATION_MIN_SCORE)
+        self.post_goal_self_localization_nontrivial_min_score = max(
+            self.post_goal_self_localization_min_score,
+            POST_GOAL_SELF_LOCALIZATION_NONTRIVIAL_MIN_SCORE)
+        self.post_goal_self_localization_max_correction_distance = max(
+            0.0, POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_DISTANCE)
+        self.post_goal_self_localization_max_correction_yaw = max(
+            0.0, POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW)
+        self.post_goal_self_localization_min_score_improvement = max(
+            0.0, POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT)
+        self.post_goal_self_localization_negligible_distance = max(
+            0.0, POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE)
+        self.post_goal_self_localization_negligible_yaw = max(
+            0.0, POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW)
         self.queue_start_max_goal_distance = max(0.20, QUEUE_START_MAX_GOAL_DISTANCE)
         self.queue_start_goal_distance_warn_only = QUEUE_START_GOAL_DISTANCE_WARN_ONLY
         self.queue_stuck_recovery_enabled = QUEUE_STUCK_RECOVERY_ENABLED
@@ -808,7 +872,28 @@ class NavigationServer:
             time.sleep(0.25)
         return False
 
+    def _wait_relocalization_status_publisher(self, timeout_sec):
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        while time.monotonic() < deadline:
+            try:
+                if self.navigator.count_publishers(
+                        '/cartographer/relocalization_status') > 0:
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.1)
+        return False
+
     def _switch_to_navigation_localization_if_needed(self, reason, generation=None, seed_pose=None):
+        with self._relocalization_transaction_lock:
+            return self._switch_to_navigation_localization_if_needed_locked(
+                reason, generation, seed_pose)
+
+    def _switch_to_navigation_localization_if_needed_locked(
+            self, reason, generation=None, seed_pose=None):
+        if generation is not None and generation != self._current_localization_generation():
+            logger.info("Skipping stale localization config switch")
+            return False
         status = self._get_localization_status()
         if (
             status.get('config') == NAVIGATION_LOCALIZATION_CONFIG and
@@ -829,9 +914,6 @@ class NavigationServer:
             self._mark_pose_trusted(reason)
             return True
 
-        if generation is not None and generation != self._current_localization_generation():
-            logger.info("Skipping stale localization config switch")
-            return False
         if not self.navigation_manager:
             logger.warning("Navigation manager unavailable; cannot switch localization config")
             self._mark_pose_untrusted("navigation localization switch skipped: no manager")
@@ -878,6 +960,9 @@ class NavigationServer:
                     timeout_sec=LOCALIZATION_SWITCH_READY_TIMEOUT_SEC):
                 self._mark_pose_untrusted("navigation localization switch did not produce healthy TF")
                 return False
+            if generation is not None and generation != self._current_localization_generation():
+                logger.info("Skipping stale localization switch completion")
+                return False
 
             self._navigation_localization_ready.set()
             self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
@@ -892,6 +977,11 @@ class NavigationServer:
             self._localization_switching.clear()
 
     def _apply_manual_initial_pose(self, x, y, theta, generation):
+        with self._relocalization_transaction_lock:
+            return self._apply_manual_initial_pose_locked(
+                x, y, theta, generation)
+
+    def _apply_manual_initial_pose_locked(self, x, y, theta, generation):
         try:
             if generation is not None and generation != self._current_localization_generation():
                 logger.info("Skipping stale manual initial pose request")
@@ -936,6 +1026,9 @@ class NavigationServer:
                     "manual initial pose",
                     timeout_sec=LOCALIZATION_SWITCH_READY_TIMEOUT_SEC):
                 self._mark_pose_untrusted("manual initial pose did not produce healthy TF")
+                return
+            if generation is not None and generation != self._current_localization_generation():
+                logger.info("Skipping stale manual initial pose completion")
                 return
 
             self._navigation_localization_ready.set()
@@ -1046,6 +1139,10 @@ class NavigationServer:
             json.dump(pose_data, f, indent=2)
 
     def _restore_initial_pose_when_ready(self, generation=None):
+        with self._relocalization_transaction_lock:
+            return self._restore_initial_pose_when_ready_locked(generation)
+
+    def _restore_initial_pose_when_ready_locked(self, generation=None):
         try:
             self._startup_localization_started_at = time.time()
             self._startup_global_log_snapshot = self._cartographer_log_snapshot()
@@ -1503,6 +1600,54 @@ class NavigationServer:
         )
         logger.info("Subscribed to /scan for stuck recovery side-clearance decisions")
 
+    def _relocalization_status_callback(self, msg):
+        try:
+            status = json.loads(msg.data)
+            if not isinstance(status, dict):
+                raise ValueError("relocalization status must be a JSON object")
+            phase = status.get('phase')
+            if phase not in ('started', 'result'):
+                raise ValueError("relocalization phase is invalid")
+            status['trajectory_id'] = int(status['trajectory_id'])
+            if not isinstance(status.get('requested_pose'), dict):
+                raise ValueError("requested_pose is missing")
+            if phase == 'result':
+                if not isinstance(status.get('matched_pose'), dict):
+                    raise ValueError("matched_pose is missing")
+                for key in (
+                        'score', 'origin_score',
+                        'correction_distance', 'correction_yaw'):
+                    status[key] = float(status[key])
+            status['_received_monotonic'] = time.monotonic()
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            logger.warning("Invalid Cartographer relocalization status: %s", error)
+            return
+
+        with self._relocalization_condition:
+            if phase == 'started':
+                # Cartographer trajectory IDs restart from zero when its process
+                # restarts.  A started event establishes the current ID epoch;
+                # result events must never move it independently.
+                self._latest_relocalization_trajectory_id = status['trajectory_id']
+                self._last_relocalization_started = status
+            else:
+                self._last_relocalization_status = status
+            self._relocalization_condition.notify_all()
+        if phase == 'started':
+            logger.info(
+                "Cartographer relocalization started: trajectory=%d",
+                status['trajectory_id'])
+            return
+        logger.info(
+            "Cartographer relocalization result: trajectory=%s accepted=%s "
+            "score=%.3f correction=(%.3fm, %.3frad) reason=%s",
+            status.get('trajectory_id'),
+            status.get('accepted'),
+            float(status.get('score', 0.0)),
+            float(status.get('correction_distance', 0.0)),
+            float(status.get('correction_yaw', 0.0)),
+            status.get('reason', 'unknown'))
+
     def _depth_status_callback(self, msg):
         try:
             status = json.loads(msg.data)
@@ -1641,6 +1786,7 @@ class NavigationServer:
     def _odom_callback(self, msg):
         with self._odom_lock:
             self._latest_odom = msg
+            self._latest_odom_time = time.monotonic()
 
     def _alarm_state_callback(self, msg):
         try:
@@ -1655,11 +1801,19 @@ class NavigationServer:
             return
         with self._charge_signal_lock:
             self._charge_signal_active = (raw_value == 0)
-            self._charge_signal_time = time.time()
+            self._charge_signal_time = time.monotonic()
 
-    def _is_charge_signal_active(self):
+    def _is_charge_signal_active(self, max_age=None):
         with self._charge_signal_lock:
-            return self._charge_signal_active is True
+            active = self._charge_signal_active is True
+            received_at = self._charge_signal_time
+        if not active:
+            return False
+        if max_age is None:
+            return True
+        return (
+            time.monotonic() - received_at <= max(0.0, float(max_age))
+        )
 
     def _action_status_callback(self, action_name, msg):
         active_statuses = {
@@ -1952,70 +2106,50 @@ class NavigationServer:
             DOCK_CLEARANCE_YAW_TOLERANCE)
 
     def _ensure_undocked(self):
-        """Leave the dock before navigation and confirm status stays non-CHARGING."""
+        """Drive clear of the dock before handing the task to Nav2."""
         docking_status = self.docking_client.get_status() if self.docking_client else None
-        charge_signal_active = self._is_charge_signal_active()
-        direct_clearance_required = (
-            (charge_signal_active and not self.docking_client) or
-            (
-                not charge_signal_active and
-                docking_status not in ("CHARGING", "LEAVE_CHARGER") and
-                self._dock_clearance_fallback_required()
-            )
-        )
-        if direct_clearance_required:
-            distance = max(self.queue_departure_min_distance, self.queue_departure_distance)
-            speed = max(0.03, abs(DOCK_CLEARANCE_SPEED))
+        if docking_status == "LEAVE_CHARGER":
             logger.warning(
-                "Charging status did not identify a docked robot, but the pose matches "
-                "the dock; moving straight forward "
-                "%.2f m before navigation.", distance)
-            self._leaving_charger_display_until = time.time() + max(
-                0.0, LEAVE_CHARGER_DISPLAY_SEC)
-            self._set_state(RobotState.LEAVING_CHARGER)
-            return self._direct_forward(distance, speed, "Dock safety clearance")
+                "Navigation departure rejected because the auto-docking "
+                "controller already owns LEAVE_CHARGER; retry after it finishes.")
+            return False
 
-        if not self.docking_client:
+        charge_signal_active = self._is_charge_signal_active(
+            max_age=DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE)
+        near_dock = self._dock_clearance_fallback_required()
+        direct_clearance_required = (
+            charge_signal_active or
+            near_dock
+        )
+        if not direct_clearance_required:
+            if docking_status == "CHARGING":
+                logger.warning(
+                    "Ignoring stale CHARGING status away from the dock because "
+                    "the live charge signal is inactive.")
             return True
 
-        max_attempts = max(1, LEAVE_CHARGER_MAX_ATTEMPTS)
-        wait_sec = max(5.0, LEAVE_CHARGER_WAIT_SEC)
-        stable_sec = max(0.5, LEAVE_CHARGER_STABLE_SEC)
-
-        for attempt in range(1, max_attempts + 1):
-            docking_status = self.docking_client.get_status()
-            charge_signal_active = self._is_charge_signal_active()
-            if not charge_signal_active and docking_status not in ("CHARGING", "LEAVE_CHARGER"):
-                return True
-
-            logger.info(
-                "检测到正在充电，开始执行离开程序 (%d/%d)...",
-                attempt, max_attempts)
-            self._leaving_charger_display_until = time.time() + max(0.0, LEAVE_CHARGER_DISPLAY_SEC)
-            self._set_state(RobotState.LEAVING_CHARGER)
-            self.docking_client.leave_charger()
-
-            deadline = time.time() + wait_sec
-            stable_since = None
-            while time.time() < deadline:
-                docking_status = self.docking_client.get_status()
-                charge_signal_active = self._is_charge_signal_active()
-                if charge_signal_active or docking_status in ("CHARGING", "LEAVE_CHARGER"):
-                    stable_since = None
-                else:
-                    if stable_since is None:
-                        stable_since = time.time()
-                    elif time.time() - stable_since >= stable_sec:
-                        logger.info("已成功离开充电桩")
-                        return True
-                time.sleep(0.2)
-
-            logger.warning(
-                "离开充电桩 attempt %d/%d 未完成 (status=%s)",
-                attempt, max_attempts, self.docking_client.get_status())
-
-        logger.error("离开充电桩超时")
-        return False
+        max_distance = max(0.0, DOCK_CLEARANCE_MAX_DISTANCE)
+        completion_distance = min(
+            max_distance, max(0.0, DOCK_CLEARANCE_MIN_DISTANCE))
+        if max_distance <= 1e-3:
+            logger.error("Dock departure distance limit must be greater than zero.")
+            return False
+        distance = min(
+            max_distance,
+            max(completion_distance, self.queue_departure_distance))
+        speed = max(0.03, abs(DOCK_CLEARANCE_SPEED))
+        logger.info(
+            "Dock departure started: drive forward up to %.2f m; "
+            "complete after %.2f m without timeout.",
+            distance, completion_distance)
+        self._leaving_charger_display_until = time.time() + max(
+            0.0, LEAVE_CHARGER_DISPLAY_SEC)
+        self._set_state(RobotState.LEAVING_CHARGER)
+        return self._direct_forward(
+            distance, speed, "Dock safety clearance",
+            completion_distance=completion_distance,
+            timeout_enabled=False,
+            use_odom=True)
 
     @staticmethod
     def _normalize_angle(theta):
@@ -2095,6 +2229,11 @@ class NavigationServer:
             return False, f"Pose health check exception: {e}"
 
     def _enforce_pose_health_or_lock(self, context):
+        if self._manual_relocalization_required:
+            logger.error(
+                "Navigation request blocked pending manual relocalization: %s",
+                context)
+            return False
         if self._localization_switching.is_set() or not self._navigation_localization_ready.is_set():
             self._maybe_trigger_dock_startup_recovery(context)
             status = self._get_localization_status()
@@ -2111,6 +2250,16 @@ class NavigationServer:
         return False
 
     def _auto_relocalize(self, context, reason):
+        generation = self._current_localization_generation()
+        with self._relocalization_transaction_lock:
+            if generation != self._current_localization_generation():
+                logger.info(
+                    "Auto relocalization skipped because localization changed: %s",
+                    context)
+                return False
+            return self._auto_relocalize_locked(context, reason)
+
+    def _auto_relocalize_locked(self, context, reason):
         msg = f"{context}: {reason}"
         self._mark_pose_untrusted(msg)
         logger.warning("Auto relocalization triggered: %s", msg)
@@ -2146,30 +2295,297 @@ class NavigationServer:
         logger.warning("Pose health not recovered after auto relocalization (%s): %s", context, last_reason)
         return False
 
-    def _recent_cartographer_match_scores(self, log_snapshot=None):
-        text = self._read_cartographer_log_since_snapshot(log_snapshot)
-        if not text:
-            return []
-        return [
-            float(match.group(1))
-            for match in re.finditer(r"with score ([0-9.]+)%", text)
-        ]
+    @staticmethod
+    def _relocalization_status_matches_pose(status, expected_pose):
+        try:
+            requested = status['requested_pose']
+            dx = float(requested['x']) - float(expected_pose[0])
+            dy = float(requested['y']) - float(expected_pose[1])
+            yaw = abs(NavigationServer._normalize_angle(
+                float(requested['yaw']) - float(expected_pose[2])))
+        except (KeyError, TypeError, ValueError):
+            return False
+        return math.hypot(dx, dy) <= 0.03 and yaw <= 0.03
 
-    def _cartographer_match_score_ok(self, min_score=None, log_snapshot=None):
-        threshold = self.queue_segment_anchor_min_score if min_score is None else float(min_score)
-        scores = self._recent_cartographer_match_scores(log_snapshot)
-        if not scores:
-            logger.warning(
-                "Cartographer match score unavailable; anchor score gate skipped (need >= %.1f%%)",
-                threshold)
-            return True
-        best = max(scores)
-        if best >= threshold:
-            return True
+    def _wait_for_relocalization_start(
+            self, expected_pose, started_at, timeout_sec):
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        with self._relocalization_condition:
+            while True:
+                status = self._last_relocalization_started
+                if (
+                    status is not None and
+                    status.get('_received_monotonic', 0.0) >= started_at and
+                    self._relocalization_status_matches_pose(
+                        status, expected_pose)
+                ):
+                    return status
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None
+                self._relocalization_condition.wait(timeout=min(0.25, remaining))
+
+    def _wait_for_relocalization_status(
+            self, trajectory_id, expected_pose, started_at, timeout_sec):
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        with self._relocalization_condition:
+            while True:
+                status = self._last_relocalization_status
+                if (
+                    status is not None and
+                    status.get('trajectory_id') == trajectory_id and
+                    status.get('_received_monotonic', 0.0) >= started_at and
+                    self._relocalization_status_matches_pose(
+                        status, expected_pose)
+                ):
+                    return status
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None
+                self._relocalization_condition.wait(timeout=min(0.25, remaining))
+
+    def _publish_initial_pose_and_wait_status(self, pose, timeout_sec):
+        pose = (
+            float(pose[0]),
+            float(pose[1]),
+            self._normalize_angle(float(pose[2])),
+        )
+        with self._relocalization_condition:
+            self._last_relocalization_started = None
+            self._last_relocalization_status = None
+        started_at = time.monotonic()
+        deadline = started_at + max(0.1, float(timeout_sec))
+        self.navigator.setInitialPoseByPoint(*pose)
+        self._last_pose_health_sample = None
+        started = self._wait_for_relocalization_start(
+            pose, started_at, deadline - time.monotonic())
+        if started is None:
+            return None, None
+        trajectory_id = started['trajectory_id']
+        status = self._wait_for_relocalization_status(
+            trajectory_id, pose, started_at, deadline - time.monotonic())
+        return status, trajectory_id
+
+    @staticmethod
+    def _matched_pose_from_status(status):
+        try:
+            matched = status['matched_pose']
+            return (
+                float(matched['x']),
+                float(matched['y']),
+                NavigationServer._normalize_angle(float(matched['yaw'])),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _wait_stable_relocalized_pose(
+            self, expected_pose, context, timeout_sec, abort_on_cancel=True):
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        stable_since = None
+        last_reason = "unknown"
+        while time.monotonic() < deadline:
+            if abort_on_cancel and self._get_state() == RobotState.CANCELLING:
+                return None
+            ok, last_reason = self._check_pose_health()
+            try:
+                pose = self.navigator.getCurrentPose()
+                distance = self._distance_xy(
+                    pose[0], pose[1], expected_pose[0], expected_pose[1])
+                yaw = abs(self._normalize_angle(pose[2] - expected_pose[2]))
+            except Exception as error:
+                last_reason = f"pose read failed: {error}"
+                time.sleep(0.1)
+                continue
+            if ok and distance <= 0.20 and yaw <= 0.20:
+                now = time.monotonic()
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= self.post_goal_self_localization_stable_sec:
+                    return tuple(float(value) for value in pose)
+            else:
+                stable_since = None
+            time.sleep(0.1)
         logger.warning(
-            "Cartographer match score %.1f%% below anchor threshold %.1f%%",
-            best, threshold)
-        return False
+            "%s did not reach a stable validated pose: %s", context, last_reason)
+        return None
+
+    def _scan_relocalization_status_ok(self, status):
+        return _scan_validated_relocalization_status_ok(
+            status,
+            self.post_goal_self_localization_min_score,
+            self.post_goal_self_localization_nontrivial_min_score,
+            self.post_goal_self_localization_max_correction_distance,
+            self.post_goal_self_localization_max_correction_yaw,
+            self.post_goal_self_localization_min_score_improvement,
+            self.post_goal_self_localization_negligible_distance,
+            self.post_goal_self_localization_negligible_yaw)
+
+    def _relocalization_transaction_is_current(
+            self, generation, trajectory_id):
+        if generation != self._current_localization_generation():
+            return False
+        with self._relocalization_condition:
+            return self._latest_relocalization_trajectory_id == trajectory_id
+
+    def _rollback_post_goal_relocalization(
+            self, previous_pose, context, generation, superseded_trajectory_id):
+        if not self._relocalization_transaction_is_current(
+                generation, superseded_trajectory_id):
+            logger.warning(
+                "%s rollback aborted: a newer relocalization request owns the pose",
+                context)
+            return False
+        logger.warning(
+            "%s: rolling back to pre-anchor pose (%.3f, %.3f, %.3f)",
+            context, *previous_pose)
+        try:
+            status, trajectory_id = self._publish_initial_pose_and_wait_status(
+                previous_pose, self.post_goal_self_localization_timeout)
+            if (
+                status is None or
+                trajectory_id is None or
+                not self._relocalization_transaction_is_current(
+                    generation, trajectory_id) or
+                not self._scan_relocalization_status_ok(status)
+            ):
+                reason = f"{context}: relocalization rollback was not scan validated"
+                self._mark_pose_untrusted(reason)
+                self._set_manual_relocalization_required(True, reason)
+                logger.error(
+                    "%s rollback rejected: no correlated, accepted scan match",
+                    context)
+                return False
+            expected_pose = self._matched_pose_from_status(status)
+            if expected_pose is None:
+                reason = f"{context}: relocalization rollback pose malformed"
+                self._mark_pose_untrusted(reason)
+                self._set_manual_relocalization_required(True, reason)
+                return False
+            restored_pose = self._wait_stable_relocalized_pose(
+                expected_pose,
+                f"{context} rollback",
+                self.post_goal_self_localization_timeout,
+                abort_on_cancel=False)
+            if restored_pose is None:
+                reason = f"{context}: relocalization rollback failed"
+                self._mark_pose_untrusted(reason)
+                self._set_manual_relocalization_required(True, reason)
+                return False
+            if not self._relocalization_transaction_is_current(
+                    generation, trajectory_id):
+                logger.warning(
+                    "%s rollback completion ignored: newer relocalization detected",
+                    context)
+                return False
+            self._save_pose_to_file(
+                *restored_pose,
+                source="post_goal_self_localization:rollback")
+            self._set_manual_relocalization_required(
+                False, f"{context}: scan-validated rollback complete")
+            self._mark_pose_trusted(f"{context}: relocalization rollback complete")
+            return True
+        except Exception as error:
+            reason = f"{context}: relocalization rollback exception"
+            self._mark_pose_untrusted(reason)
+            self._set_manual_relocalization_required(True, reason)
+            logger.error("%s rollback failed: %s", context, error)
+            return False
+
+    def _apply_scan_validated_post_goal_pose(self, target_pose, context):
+        generation = self._current_localization_generation()
+        with self._relocalization_transaction_lock:
+            if generation != self._current_localization_generation():
+                logger.info("%s skipped: newer relocalization is pending", context)
+                return None
+            return self._apply_scan_validated_post_goal_pose_locked(
+                target_pose, context, generation)
+
+    def _apply_scan_validated_post_goal_pose_locked(
+            self, target_pose, context, generation):
+        if not self._wait_initialpose_subscriber(timeout_sec=1.0):
+            logger.warning("%s skipped: initialpose subscriber unavailable", context)
+            return None
+        if not self._wait_relocalization_status_publisher(timeout_sec=1.0):
+            logger.warning(
+                "%s skipped safely: Cartographer validation publisher unavailable",
+                context)
+            return None
+
+        try:
+            previous_pose = tuple(
+                float(value) for value in self.navigator.getCurrentPose())
+        except Exception as error:
+            logger.warning("%s skipped: failed to read current pose: %s", context, error)
+            return None
+
+        logger.info(
+            "%s starts: requested=(%.3f, %.3f, %.3f) previous=(%.3f, %.3f, %.3f)",
+            context, *target_pose, *previous_pose)
+        with self._relocalization_condition:
+            baseline_trajectory_id = self._latest_relocalization_trajectory_id
+        status, trajectory_id = self._publish_initial_pose_and_wait_status(
+            target_pose, self.post_goal_self_localization_timeout)
+        if status is None:
+            logger.warning(
+                "%s rejected: no Cartographer validation result within %.1fs",
+                context, self.post_goal_self_localization_timeout)
+            return None if self._rollback_post_goal_relocalization(
+                previous_pose,
+                context,
+                generation,
+                trajectory_id if trajectory_id is not None
+                else baseline_trajectory_id) else False
+
+        if not self._scan_relocalization_status_ok(status):
+            logger.warning(
+                "%s rejected by scan gate: accepted=%s score=%s "
+                "correction=(%sm, %srad) reason=%s",
+                context,
+                status.get('accepted'),
+                status.get('score'),
+                status.get('correction_distance'),
+                status.get('correction_yaw'),
+                status.get('reason', 'unknown'))
+            return None if self._rollback_post_goal_relocalization(
+                previous_pose, context, generation, trajectory_id) else False
+
+        if not self._relocalization_transaction_is_current(
+                generation, trajectory_id):
+            logger.warning(
+                "%s result ignored: a newer relocalization request owns the pose",
+                context)
+            return False
+
+        matched_pose = self._matched_pose_from_status(status)
+        if matched_pose is None:
+            logger.warning("%s rejected: matched pose is malformed", context)
+            return None if self._rollback_post_goal_relocalization(
+                previous_pose, context, generation, trajectory_id) else False
+        stable_pose = self._wait_stable_relocalized_pose(
+            matched_pose, context, self.post_goal_self_localization_timeout)
+        if stable_pose is None:
+            return None if self._rollback_post_goal_relocalization(
+                previous_pose, context, generation, trajectory_id) else False
+        if not self._relocalization_transaction_is_current(
+                generation, trajectory_id):
+            logger.warning(
+                "%s completion ignored: newer relocalization detected", context)
+            return False
+
+        self._save_pose_to_file(
+            *stable_pose, source=f"post_goal_self_localization:{context}")
+        self._set_manual_relocalization_required(
+            False, f"{context}: scan-validated anchor applied")
+        self._mark_pose_trusted(f"{context}: scan-validated anchor applied")
+        logger.info(
+            "%s applied: score=%.3f correction=(%.3fm, %.3frad) "
+            "pose=(%.3f, %.3f, %.3f)",
+            context,
+            float(status['score']),
+            float(status['correction_distance']),
+            float(status['correction_yaw']),
+            *stable_pose)
+        return True
 
     def _post_goal_self_localize_after_single_goal(
             self, target_x, target_y, target_theta, tag=None):
@@ -2211,31 +2627,10 @@ class NavigationServer:
             logger.warning("Single goal self-localization skipped: failed to read current pose: %s", e)
             return False
 
-        if not self._wait_initialpose_subscriber(timeout_sec=1.0):
-            logger.warning(
-                "Single goal self-localization skipped: initialpose subscriber unavailable")
-            return True
-
-        logger.info(
-            "Single goal %s self-localization starts: target=(%.3f, %.3f, %.3f)",
-            tag_label, target_x, target_y, target_theta)
-        self.navigator.setInitialPoseByPoint(target_x, target_y, target_theta)
-        self._last_pose_health_sample = None
-        self._save_pose_to_file(
-            target_x, target_y, target_theta,
-            source=f"post_goal_self_localization:single:{tag_label}")
-
-        if self._wait_pose_health_after_relocalization(
-                "single goal self-localization",
-                timeout_sec=self.post_goal_self_localization_timeout):
-            logger.info(
-                "Single goal %s self-localization applied: x=%.3f, y=%.3f, theta=%.3f",
-                tag_label, target_x, target_y, target_theta)
-        else:
-            logger.warning(
-                "Single goal self-localization did not confirm within %.1fs; continuing",
-                self.post_goal_self_localization_timeout)
-        return True
+        result = self._apply_scan_validated_post_goal_pose(
+            (target_x, target_y, target_theta),
+            f"single goal {tag_label} self-localization")
+        return result
 
     def _post_goal_self_localize_after_queue_segment(
             self, idx, total, target_x, target_y, target_theta, tag=None):
@@ -2260,70 +2655,15 @@ class NavigationServer:
                 idx, total, tag_label)
             return False
 
-        log_snapshot = self._cartographer_log_snapshot()
-        if not self._cartographer_match_score_ok(log_snapshot=log_snapshot):
-            logger.warning(
-                "Queue segment %d/%d %s self-localization skipped: Cartographer score below threshold",
-                idx, total, tag_label)
-            return True
-
-        if not self._wait_initialpose_subscriber(timeout_sec=1.0):
-            logger.warning(
-                "Queue segment %d/%d %s self-localization skipped: initialpose subscriber unavailable",
-                idx, total, tag_label)
-            return True
-
         target_x = float(target_x)
         target_y = float(target_y)
-        target_theta = float(target_theta)
-        logger.info(
-            "Queue segment %d/%d %s self-localization starts: target=(%.3f, %.3f, %.3f)",
-            idx, total, tag_label, target_x, target_y, target_theta)
-        self.navigator.setInitialPoseByPoint(
-            target_x, target_y, target_theta)
-        self._last_pose_health_sample = None
-        self._save_pose_to_file(
-            target_x, target_y, target_theta,
-            source=f"post_goal_self_localization:queue_segment_{idx}")
-        deadline = time.time() + self.queue_segment_anchor_pose_timeout
-        stable_since = None
-        while time.time() < deadline:
-            if self._get_state() == RobotState.CANCELLING:
-                return False
-            ok, reason = self._check_pose_health()
-            try:
-                x_now, y_now, theta_now = self.navigator.getCurrentPose()
-            except Exception as e:
-                logger.warning(
-                    "Queue segment %d/%d %s anchor wait failed to read pose: %s",
-                    idx, total, tag_label, e)
-                time.sleep(0.12)
-                continue
-            dist_now = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
-            yaw_now = abs(self._normalize_angle(float(target_theta) - float(theta_now)))
-            if (
-                ok and
-                dist_now <= self.queue_segment_arrival_tolerance and
-                yaw_now <= self.queue_segment_final_yaw_tolerance
-            ):
-                if stable_since is None:
-                    stable_since = time.time()
-                elif time.time() - stable_since >= self.queue_segment_anchor_stable_sec:
-                    logger.info(
-                        "Queue segment %d/%d %s self-localization applied: (%.2f, %.2f, %.2f) "
-                        "dist=%.3fm yaw=%.3frad hold=%.1fs",
-                        idx, total, tag_label,
-                        target_x, target_y, target_theta,
-                        dist_now, yaw_now, self.queue_segment_anchor_stable_sec)
-                    return True
-            else:
-                stable_since = None
-            time.sleep(0.12)
-
-        logger.warning(
-            "Queue segment %d/%d %s self-localization timed out after %.1fs; continuing",
-            idx, total, tag_label, self.queue_segment_anchor_pose_timeout)
-        return True
+        target_theta = self._normalize_angle(float(target_theta))
+        result = self._apply_scan_validated_post_goal_pose(
+            (target_x, target_y, target_theta),
+            f"queue segment {idx}/{total} {tag_label} self-localization")
+        if self._get_state() == RobotState.CANCELLING:
+            return False
+        return result is not False
 
     def _maybe_anchor_queue_segment_pose(self, idx, total, target_x, target_y, target_theta, tag=None):
         return self._post_goal_self_localize_after_queue_segment(
@@ -2359,10 +2699,16 @@ class NavigationServer:
             self._yaw_from_odom(msg),
         )
 
-    def _get_latest_odom_pose(self):
+    def _get_latest_odom_pose(self, max_age=None):
         with self._odom_lock:
             msg = self._latest_odom
+            received_at = self._latest_odom_time
         if msg is None:
+            return None
+        if (
+            max_age is not None and
+            time.monotonic() - received_at > max(0.0, float(max_age))
+        ):
             return None
         return (
             float(msg.pose.pose.position.x),
@@ -2411,6 +2757,18 @@ class NavigationServer:
         return divergence, (expected_mx, expected_my, expected_myaw), wheel_travel
 
     def _maybe_correct_map_pose_from_wheel_odom(self, context, baseline):
+        generation = self._current_localization_generation()
+        with self._relocalization_transaction_lock:
+            if generation != self._current_localization_generation():
+                logger.info(
+                    "%s: odom/map correction skipped because localization changed",
+                    context)
+                return False
+            return self._maybe_correct_map_pose_from_wheel_odom_locked(
+                context, baseline)
+
+    def _maybe_correct_map_pose_from_wheel_odom_locked(
+            self, context, baseline):
         """When wheel odom and map pose diverge, re-seed Cartographer from wheel delta."""
         if not self.queue_odom_map_fusion_enabled:
             return True
@@ -2763,6 +3121,7 @@ class NavigationServer:
         self.app.add_url_rule('/nav_state', view_func=self._handle_get_nav_state, methods=['GET'])
         self.app.add_url_rule('/depth_obstacle_status', view_func=self._handle_get_depth_obstacle_status, methods=['GET'])
         self.app.add_url_rule('/current_pose', view_func=self._handle_get_current_pose, methods=['GET'])
+        self.app.add_url_rule('/current_scan', view_func=self._handle_get_current_scan, methods=['GET'])
         # 建图与地图管理
         self.app.add_url_rule('/start_mapping', view_func=self._handle_start_mapping, methods=['POST'])
         self.app.add_url_rule('/update_mapping', view_func=self._handle_update_mapping, methods=['POST'])
@@ -2899,6 +3258,22 @@ class NavigationServer:
         except Exception as e:
             return jsonify({'error': str(e)}), 500
 
+    def _handle_get_current_scan(self):
+        """Return only the newest scan; HTTP requests cannot accumulate old frames."""
+        with self._scan_lock:
+            scan = self._last_scan
+            received_at = self._last_scan_time
+        if scan is None:
+            return jsonify({'error': 'scan_not_ready'}), 503
+        return jsonify({
+            'angle_min': float(scan.angle_min),
+            'angle_increment': float(scan.angle_increment),
+            'range_min': float(scan.range_min),
+            'range_max': float(scan.range_max),
+            'ranges': list(scan.ranges),
+            'age': max(0.0, time.time() - received_at),
+        }), 200
+
     def _navigation_request_allowed(self):
         """Allow new nav after ERROR once the previous nav thread has finished."""
         return self.task_manager.request_allowed()
@@ -2915,7 +3290,8 @@ class NavigationServer:
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
         
-        self.task_manager.start_single(pose)
+        if not self.task_manager.start_single(pose):
+            return jsonify({'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success'})
     
     def _handle_follow_waypoints(self):
@@ -2946,7 +3322,8 @@ class NavigationServer:
             'home_pose': data.get('home_pose')
         }
         logger.info(f"[API] 接收到 {len(processed)} 个路径点任务")
-        self.task_manager.start_waypoints(queue_request)
+        if not self.task_manager.start_waypoints(queue_request):
+            return jsonify({'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success'})
 
     def _handle_go_home(self):
@@ -2961,7 +3338,8 @@ class NavigationServer:
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
 
-        self.task_manager.start_go_home(pose)
+        if not self.task_manager.start_go_home(pose):
+            return jsonify({'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success'})
 
     def _handle_check_reachability(self):

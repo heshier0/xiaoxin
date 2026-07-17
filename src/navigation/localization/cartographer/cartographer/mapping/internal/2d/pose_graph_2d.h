@@ -73,7 +73,14 @@ class PoseGraph2D : public PoseGraph {
 
   scan_matching::proto::RealTimeCorrelativeScanMatcherOptions CreateRelocalizationCSMOptions();
 
-  transform::Rigid3d search_traj_initial_pose(const transform::Rigid3d origin_pose, std::shared_ptr<const TrajectoryNode::Data> constant_data);
+  transform::Rigid3d search_traj_initial_pose(
+      int trajectory_id, const transform::Rigid3d& origin_pose,
+      std::shared_ptr<const TrajectoryNode::Data> constant_data);
+
+  void SetInitialRelocalizationCallback(
+      InitialRelocalizationCallback callback) override {
+    initial_relocalization_callback_ = callback;
+  }
 
   // Adds a new node with 'constant_data'. Its 'constant_data->local_pose' was
   // determined by scan matching against 'insertion_submaps.front()' and the
@@ -236,6 +243,7 @@ class PoseGraph2D : public PoseGraph {
 
   const proto::PoseGraphOptions options_;
   GlobalSlamOptimizationCallback global_slam_optimization_callback_;
+  InitialRelocalizationCallback initial_relocalization_callback_;
   mutable common::Mutex mutex_;
 
     scan_matching::RealTimeCorrelativeScanMatcher2D real_time_correlative_scan_matcher_;

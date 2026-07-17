@@ -73,6 +73,9 @@ class MapBuilderBridge {
       const TrajectoryOptions& trajectory_options);
   void FinishTrajectory(int trajectory_id);
   void RunFinalOptimization();
+  void SetInitialRelocalizationCallback(
+      ::cartographer::mapping::PoseGraphInterface::
+          InitialRelocalizationCallback callback);
   bool SerializeState(const std::string& filename);
 
   void HandleSubmapQuery(

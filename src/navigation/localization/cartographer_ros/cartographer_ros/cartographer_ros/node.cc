@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -210,6 +211,41 @@ Cartographer::Cartographer(
   // map-frame poses there pollutes the EKF/Nav2 odometry stream.
   odom_publisher_ = this->create_publisher<nav_msgs::msg::Odometry>(
       "cartographer_pose", 10);
+  relocalization_status_publisher_ =
+      this->create_publisher<std_msgs::msg::String>(
+          "/cartographer/relocalization_status", 10);
+  map_builder_bridge_->SetInitialRelocalizationCallback(
+      [this](const carto::mapping::PoseGraphInterface::
+                 InitialRelocalizationResult& result) {
+        const auto requested = carto::transform::Project2D(result.requested_pose);
+        const auto matched = carto::transform::Project2D(result.matched_pose);
+        const char* reason = result.accepted
+                                 ? "accepted"
+                                 : (result.matched ? "safety_gate" : "no_match");
+        std::ostringstream stream;
+        stream << std::setprecision(9) << std::boolalpha
+               << "{\"phase\":\"result\""
+               << ",\"trajectory_id\":" << result.trajectory_id
+               << ",\"matched\":" << result.matched
+               << ",\"accepted\":" << result.accepted
+               << ",\"reason\":\"" << reason << "\""
+               << ",\"score\":" << result.score
+               << ",\"origin_score\":" << result.origin_score
+               << ",\"correction_distance\":"
+               << result.correction_distance
+               << ",\"correction_yaw\":" << result.correction_yaw
+               << ",\"requested_pose\":{\"x\":"
+               << requested.translation().x() << ",\"y\":"
+               << requested.translation().y() << ",\"yaw\":"
+               << requested.rotation().angle() << "}"
+               << ",\"matched_pose\":{\"x\":"
+               << matched.translation().x() << ",\"y\":"
+               << matched.translation().y() << ",\"yaw\":"
+               << matched.rotation().angle() << "}}";
+        std_msgs::msg::String message;
+        message.data = stream.str();
+        relocalization_status_publisher_->publish(message);
+      });
 
   auto submap_query_callback =
     [this](const std::shared_ptr<rmw_request_id_t> request_header,
@@ -717,10 +753,27 @@ void Cartographer::HandleStartTrajectory(
   }
 }
 
-void Cartographer::StartTrajectoryWithDefaultTopics(const TrajectoryOptions& options) {
+int Cartographer::StartTrajectoryWithDefaultTopics(
+    const TrajectoryOptions& options) {
   carto::common::MutexLocker lock(&mutex_);
   CHECK(ValidateTrajectoryOptions(options));
-  AddTrajectory(options, DefaultSensorTopics());
+  return AddTrajectory(options, DefaultSensorTopics());
+}
+
+void Cartographer::PublishInitialRelocalizationStarted(
+    const int trajectory_id, const Rigid3d& requested_pose) {
+  const auto requested = carto::transform::Project2D(requested_pose);
+  std::ostringstream stream;
+  stream << std::setprecision(9)
+         << "{\"phase\":\"started\""
+         << ",\"trajectory_id\":" << trajectory_id
+         << ",\"requested_pose\":{\"x\":"
+         << requested.translation().x() << ",\"y\":"
+         << requested.translation().y() << ",\"yaw\":"
+         << requested.rotation().angle() << "}}";
+  std_msgs::msg::String message;
+  message.data = stream.str();
+  relocalization_status_publisher_->publish(message);
 }
 
 std::vector<

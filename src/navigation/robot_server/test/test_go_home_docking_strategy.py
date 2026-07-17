@@ -1,5 +1,7 @@
+import ast
 import math
 import sys
+import threading
 import types
 import xml.etree.ElementTree as ET
 from enum import Enum
@@ -26,6 +28,23 @@ from robot_server.navigation_task_manager import (
     NavigationTaskManager,
     is_near_docked_pose,
 )
+
+
+HTTP_SERVER_PATH = (
+    Path(__file__).resolve().parents[1] / "robot_server" / "http_server.py")
+
+
+def load_http_server_method(name, **namespace):
+    tree = ast.parse(HTTP_SERVER_PATH.read_text(encoding="utf-8"))
+    server_class = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "NavigationServer")
+    method = next(
+        node for node in server_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == name)
+    exec(compile(ast.Module(body=[method], type_ignores=[]),
+                 str(HTTP_SERVER_PATH), "exec"), namespace)
+    return namespace[name]
 
 
 class RobotState(Enum):
@@ -382,6 +401,374 @@ def test_docking_direct_cmd_uses_raw_cmd_vel_when_bypass_is_active():
     assert len(manager.server.cmd_vel_pub.messages) == 0
     assert len(manager.server.raw_cmd_vel_pub.messages) == 1
     assert manager.server.raw_cmd_vel_pub.messages[-1].angular.z == pytest_approx(0.12)
+
+
+def test_dock_departure_completes_at_twenty_cm_without_timeout(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    poses = iter(((0.0, 0.0, 0.0), (0.10, 0.0, 0.0), (0.20, 0.0, 0.0)))
+    max_ages = []
+
+    def read_odom(max_age=None):
+        max_ages.append(max_age)
+        return next(poses)
+
+    manager._get_latest_odom_pose = read_odom
+
+    def fail_if_time_is_read():
+        raise AssertionError("dock departure must not use a time deadline")
+
+    task_module = sys.modules[NavigationTaskManager.__module__]
+    monkeypatch.setattr(task_module, "time", types.SimpleNamespace(
+        time=fail_if_time_is_read,
+        sleep=lambda _duration: None))
+
+    assert manager._direct_forward(
+        0.45, 0.10, "Dock safety clearance",
+        completion_distance=0.20, timeout_enabled=False, use_odom=True)
+    assert [message.linear.x for message in manager.server.cmd_vel_pub.messages] == [
+        0.10, 0.0, 0.0, 0.0]
+    assert max_ages == [0.5, 0.5, 0.5]
+
+
+def test_dock_departure_cancel_is_persistent_and_stops_robot():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.active.set()
+
+    manager.cancel()
+
+    assert manager._cancel_requested.is_set()
+    assert manager.server.state == RobotState.CANCELLING
+    assert manager.server.navigator.cancel_count == 1
+    assert [message.linear.x for message in manager.server.cmd_vel_pub.messages] == [
+        0.0, 0.0, 0.0]
+
+
+def test_cancel_while_idle_returns_to_idle_without_latching_cancel():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.state = RobotState.IDLE
+
+    manager.cancel()
+
+    assert not manager._cancel_requested.is_set()
+    assert manager.server.state == RobotState.IDLE
+    assert manager.server.navigator.cancel_count == 1
+
+
+def test_cancel_during_departure_is_recorded_as_canceled():
+    manager = make_manager((0.0, 0.0, 0.0))
+
+    def canceled_departure():
+        manager._cancel_requested.set()
+        return False
+
+    manager.server._ensure_undocked = canceled_departure
+
+    manager.run_navigation_task(
+        "SINGLE", {"x": 1.0, "y": 0.0, "theta": 0.0})
+
+    assert manager.server.finished[-1] == (TaskResult.CANCELED, "SINGLE")
+    assert manager.server.navigator.goals == []
+    assert not manager._cancel_requested.is_set()
+
+
+def test_cancel_during_successful_departure_prevents_single_and_queue_goals():
+    requests = (
+        ("SINGLE", {"x": 1.0, "y": 0.0, "theta": 0.0}),
+        ("WAYPOINTS", {
+            "waypoints": [{"x": 1.0, "y": 0.0, "theta": 0.0}],
+            "home_pose": None,
+        }),
+    )
+    for mode, data in requests:
+        manager = make_manager((0.0, 0.0, 0.0))
+
+        def canceled_but_clear():
+            manager._cancel_requested.set()
+            manager.server.state = RobotState.CANCELLING
+            return True
+
+        manager.server._ensure_undocked = canceled_but_clear
+
+        manager.run_navigation_task(mode, data)
+
+        assert manager.server.navigator.goals == []
+        assert manager.server.finished[-1] == (TaskResult.CANCELED, mode)
+
+
+def test_cancel_during_successful_departure_prevents_go_home_dispatch():
+    manager = make_manager((0.0, 0.0, 0.0))
+    docking_calls = []
+
+    def canceled_but_clear():
+        manager._cancel_requested.set()
+        manager.server.state = RobotState.CANCELLING
+        return True
+
+    manager.server._ensure_undocked = canceled_but_clear
+    manager._complete_go_home_docking = lambda pose: docking_calls.append(pose)
+
+    manager.run_go_home_task({"x": 0.0, "y": 0.0, "theta": 0.0})
+
+    assert docking_calls == []
+    assert manager.server.navigator.goals == []
+
+
+def test_preexisting_cancel_prevents_nav2_goal_even_without_departure():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager._cancel_requested.set()
+    manager.server.state = RobotState.CANCELLING
+    manager.server._ensure_undocked = lambda: True
+
+    manager.run_navigation_task(
+        "SINGLE", {"x": 1.0, "y": 0.0, "theta": 0.0})
+
+    assert manager.server.navigator.goals == []
+    assert manager.server.finished[-1] == (TaskResult.CANCELED, "SINGLE")
+
+
+def test_cancel_stops_nav2_before_slow_direct_stop():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.active.set()
+    calls = []
+    manager.server.navigator.cancelTask = lambda: calls.append("nav2")
+    manager.server._stop_bag_record = lambda: calls.append("bag")
+    manager._stop_direct_cmd = lambda: calls.append("direct")
+
+    manager.cancel()
+
+    assert calls == ["nav2", "bag", "direct"]
+
+
+def test_cancel_returns_while_nav2_goal_dispatch_is_blocked():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.active.set()
+    dispatch_started = threading.Event()
+    dispatch_release = threading.Event()
+    dispatch_result = []
+
+    def blocked_action():
+        dispatch_started.set()
+        assert dispatch_release.wait(timeout=2.0)
+        manager.server.navigator.goals.append("late_goal")
+        return True
+
+    dispatch_thread = threading.Thread(
+        target=lambda: dispatch_result.append(
+            manager._dispatch_nav2_action(blocked_action)))
+    dispatch_thread.start()
+    assert dispatch_started.wait(timeout=1.0)
+
+    cancel_thread = threading.Thread(target=manager.cancel)
+    cancel_thread.start()
+    cancel_thread.join(timeout=1.0)
+
+    assert not cancel_thread.is_alive()
+    assert manager._cancel_requested.is_set()
+
+    dispatch_release.set()
+    dispatch_thread.join(timeout=2.0)
+
+    assert not dispatch_thread.is_alive()
+    assert dispatch_result == [None]
+    assert manager.server.navigator.cancel_count >= 2
+
+
+def test_nav2_goal_and_cancel_responses_have_finite_waits():
+    navigator_path = (
+        Path(__file__).resolve().parents[1] /
+        "robot_server" / "robot_navigator.py")
+    text = navigator_path.read_text(encoding="utf-8")
+
+    assert "_wait_for_future(send_goal_future, timeout_sec=8.0)" in text
+    assert "send_goal_future.add_done_callback(cancel_late_goal)" in text
+    assert "_wait_for_future(future, timeout_sec=2.0)" in text
+
+
+def test_task_remains_busy_until_cleanup_finishes():
+    manager = make_manager((0.0, 0.0, 0.0))
+    cleanup_started = threading.Event()
+    cleanup_release = threading.Event()
+
+    def block_cleanup():
+        cleanup_started.set()
+        assert cleanup_release.wait(timeout=2.0)
+
+    manager.server._stop_bag_record = block_cleanup
+
+    assert manager.start_single({"x": 0.0, "y": 0.0, "theta": 0.0})
+    assert cleanup_started.wait(timeout=2.0)
+    assert manager.active.is_set()
+    assert not manager.request_allowed()
+
+    cleanup_release.set()
+    manager.nav_thread.join(timeout=2.0)
+
+    assert not manager.nav_thread.is_alive()
+    assert not manager.active.is_set()
+    assert manager.request_allowed()
+
+
+def test_nav2_goal_starts_only_after_dock_departure_succeeds():
+    manager = make_manager((1.0, 2.0, 0.3))
+    events = []
+    original_go_to_pose = manager.server.navigator.goToPoseByPoint
+
+    manager.server._ensure_undocked = lambda: events.append("departure") or True
+
+    def record_goal(*args, **kwargs):
+        events.append("nav2")
+        return original_go_to_pose(*args, **kwargs)
+
+    manager.server.navigator.goToPoseByPoint = record_goal
+
+    manager.run_navigation_task(
+        "SINGLE", {"x": 1.0, "y": 2.0, "theta": 0.3})
+
+    assert events[:2] == ["departure", "nav2"]
+
+
+def test_dock_departure_pose_failure_always_stops_robot(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    poses = iter(((0.0, 0.0, 0.0), (0.10, 0.0, 0.0), None))
+    manager._get_latest_odom_pose = lambda max_age=None: next(poses)
+    task_module = sys.modules[NavigationTaskManager.__module__]
+    monkeypatch.setattr(task_module, "time", types.SimpleNamespace(
+        time=lambda: 0.0,
+        sleep=lambda _duration: None))
+
+    assert not manager._direct_forward(
+        0.45, 0.10, "Dock safety clearance",
+        completion_distance=0.20, timeout_enabled=False, use_odom=True)
+    assert [message.linear.x for message in manager.server.cmd_vel_pub.messages] == [
+        0.10, 0.0, 0.0, 0.0]
+
+
+def test_dock_departure_missing_start_pose_stops_robot():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager._get_latest_odom_pose = lambda max_age=None: None
+
+    assert not manager._direct_forward(
+        0.45, 0.10, "Dock safety clearance",
+        completion_distance=0.20, timeout_enabled=False, use_odom=True)
+    assert [message.linear.x for message in manager.server.cmd_vel_pub.messages] == [
+        0.0, 0.0, 0.0]
+
+
+def test_dock_departure_rejects_stale_odom():
+    get_odom_pose = load_http_server_method(
+        "_get_latest_odom_pose",
+        time=types.SimpleNamespace(monotonic=lambda: 10.0))
+    msg = types.SimpleNamespace(pose=types.SimpleNamespace(
+        pose=types.SimpleNamespace(
+            position=types.SimpleNamespace(x=1.0, y=2.0))))
+    server = types.SimpleNamespace(
+        _odom_lock=threading.Lock(),
+        _latest_odom=msg,
+        _latest_odom_time=9.0,
+        _yaw_from_odom=lambda _msg: 0.3)
+
+    assert get_odom_pose(server, max_age=0.5) is None
+    server._latest_odom_time = 9.7
+    assert get_odom_pose(server, max_age=0.5) == (1.0, 2.0, 0.3)
+
+
+def test_dock_departure_ignores_stale_charge_signal():
+    is_charge_active = load_http_server_method(
+        "_is_charge_signal_active",
+        time=types.SimpleNamespace(monotonic=lambda: 10.0))
+    server = types.SimpleNamespace(
+        _charge_signal_lock=threading.Lock(),
+        _charge_signal_active=True,
+        _charge_signal_time=7.0)
+
+    assert not is_charge_active(server, max_age=2.0)
+    assert is_charge_active(server)  # Persistent status remains available elsewhere.
+    server._charge_signal_time = 9.0
+    assert is_charge_active(server, max_age=2.0)
+
+
+def test_navigation_does_not_take_over_active_auto_docking_departure():
+    ensure_undocked = load_http_server_method(
+        "_ensure_undocked",
+        logger=types.SimpleNamespace(
+            info=lambda *_args: None,
+            warning=lambda *_args: None,
+            error=lambda *_args: None))
+
+    class FakeDockingClient:
+        def __init__(self):
+            self.calls = 0
+
+        def get_status(self):
+            self.calls += 1
+            return "LEAVE_CHARGER"
+
+    docking_client = FakeDockingClient()
+    server = types.SimpleNamespace(docking_client=docking_client)
+
+    assert not ensure_undocked(server)
+    assert docking_client.calls == 1
+
+
+def test_dock_departure_clamps_completion_to_forty_five_cm():
+    charge_max_ages = []
+    direct_calls = []
+    ensure_undocked = load_http_server_method(
+        "_ensure_undocked",
+        DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE=2.0,
+        DOCK_CLEARANCE_MIN_DISTANCE=0.60,
+        DOCK_CLEARANCE_MAX_DISTANCE=0.45,
+        DOCK_CLEARANCE_SPEED=0.10,
+        LEAVE_CHARGER_DISPLAY_SEC=2.0,
+        RobotState=RobotState,
+        time=types.SimpleNamespace(time=lambda: 100.0),
+        logger=types.SimpleNamespace(
+            info=lambda *_args: None,
+            warning=lambda *_args: None,
+            error=lambda *_args: None))
+    server = types.SimpleNamespace(
+        docking_client=types.SimpleNamespace(get_status=lambda: "CHARGING"),
+        queue_departure_distance=0.80,
+        _leaving_charger_display_until=0.0,
+        _is_charge_signal_active=lambda max_age=None: (
+            charge_max_ages.append(max_age) or True),
+        _dock_clearance_fallback_required=lambda: False,
+        _set_state=lambda _state: None,
+        _direct_forward=lambda *args, **kwargs: (
+            direct_calls.append((args, kwargs)) or True))
+
+    assert ensure_undocked(server)
+    assert charge_max_ages == [2.0]
+    assert len(direct_calls) == 1
+    args, kwargs = direct_calls[0]
+    assert args[:2] == (0.45, 0.10)
+    assert kwargs == {
+        "completion_distance": 0.45,
+        "timeout_enabled": False,
+        "use_odom": True,
+    }
+
+
+def test_dock_departure_policy_uses_twenty_cm_without_timeout():
+    server_path = HTTP_SERVER_PATH
+    text = server_path.read_text(encoding="utf-8")
+    body = text.split("def _ensure_undocked", 1)[1].split("\n    def ", 1)[0]
+
+    assert 'ROBOT_DOCK_CLEARANCE_MIN_DISTANCE", "0.20"' in text
+    assert 'ROBOT_DOCK_CLEARANCE_MAX_DISTANCE", "0.45"' in text
+    assert 'ROBOT_DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE", "2.0"' in text
+    assert "completion_distance=completion_distance" in body
+    assert "timeout_enabled=False" in body
+    assert "use_odom=True" in body
+    assert 'docking_status == "LEAVE_CHARGER"' in body
+    assert "self.docking_client.leave_charger()" not in body
+
+    site_config = (
+        Path(__file__).resolve().parents[2] /
+        "slam_control" / "config" / "robot_site.env.sh"
+    ).read_text(encoding="utf-8")
+    assert 'ROBOT_DOCK_CLEARANCE_MIN_DISTANCE:=0.20' in site_config
+    assert 'ROBOT_DOCK_CLEARANCE_MAX_DISTANCE:=0.45' in site_config
 
 
 def test_close_to_dock_facing_tag0_backs_away_before_turning(monkeypatch):

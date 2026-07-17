@@ -17,6 +17,7 @@
 #ifndef CARTOGRAPHER_MAPPING_POSE_GRAPH_INTERFACE_H_
 #define CARTOGRAPHER_MAPPING_POSE_GRAPH_INTERFACE_H_
 
+#include <functional>
 #include <vector>
 
 #include "cartographer/common/optional.h"
@@ -79,9 +80,23 @@ class PoseGraphInterface {
     common::optional<transform::Rigid3d> fixed_frame_origin_in_map;
   };
 
+  struct InitialRelocalizationResult {
+    int trajectory_id;
+    bool matched;
+    bool accepted;
+    float score;
+    float origin_score;
+    double correction_distance;
+    double correction_yaw;
+    transform::Rigid3d requested_pose;
+    transform::Rigid3d matched_pose;
+  };
+
   using GlobalSlamOptimizationCallback =
       std::function<void(const std::map<int /* trajectory_id */, SubmapId>&,
                          const std::map<int /* trajectory_id */, NodeId>&)>;
+  using InitialRelocalizationCallback =
+      std::function<void(const InitialRelocalizationResult&)>;
 
   PoseGraphInterface() {}
   virtual ~PoseGraphInterface() {}
@@ -141,6 +156,13 @@ class PoseGraphInterface {
   // problem is solved.
   virtual void SetGlobalSlamOptimizationCallback(
       GlobalSlamOptimizationCallback callback) = 0;
+
+  // Reports the first-scan validation result after a trajectory is seeded.
+  // Non-2D pose graph implementations may keep the default no-op behavior.
+  virtual void SetInitialRelocalizationCallback(
+      InitialRelocalizationCallback callback) {
+    (void)callback;
+  }
 };
 
 }  // namespace mapping

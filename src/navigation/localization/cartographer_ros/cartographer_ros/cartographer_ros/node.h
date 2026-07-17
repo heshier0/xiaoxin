@@ -48,6 +48,7 @@
 #include <sensor_msgs/msg/multi_echo_laser_scan.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/transform_listener.h>
 
@@ -71,7 +72,10 @@ class Cartographer : public rclcpp::Node
   void RunFinalOptimization();
 
   // Starts the first trajectory with the default topics.
-  void StartTrajectoryWithDefaultTopics(const TrajectoryOptions& options);
+  int StartTrajectoryWithDefaultTopics(const TrajectoryOptions& options);
+  void PublishInitialRelocalizationStarted(
+      int trajectory_id,
+      const cartographer::transform::Rigid3d& requested_pose);
 
   // Returns unique SensorIds for multiple input bag files based on
   // their TrajectoryOptions.
@@ -182,6 +186,7 @@ class Cartographer : public rclcpp::Node
   ::rclcpp::Publisher<::visualization_msgs::msg::MarkerArray>::SharedPtr constraint_list_publisher_;
   ::rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr scan_matched_point_cloud_publisher_;
   ::rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_publisher_;
+  ::rclcpp::Publisher<std_msgs::msg::String>::SharedPtr relocalization_status_publisher_;
 
   ::rclcpp::Service<cartographer_ros_msgs::srv::SubmapQuery>::SharedPtr submap_query_server_;
   ::rclcpp::Service<cartographer_ros_msgs::srv::StartTrajectory>::SharedPtr start_trajectory_server_;
