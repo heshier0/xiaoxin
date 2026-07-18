@@ -1,7 +1,6 @@
 from setuptools import setup
 import os
 from glob import glob
-from datetime import datetime
 
 import xml.etree.ElementTree as ET
 
@@ -12,12 +11,6 @@ tree = ET.parse('package.xml')
 root = tree.getroot()
 version = root.find('version').text
 
-# Generate version file with timestamp
-version_file = 'VERSION'
-with open(version_file, 'w') as f:
-    f.write(f"Version: {version}\n")
-    f.write(f"Build Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-
 setup(
     name=package_name,
     version=version,
@@ -26,8 +19,7 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/'+package_name ]),
         ('share/' + package_name, ['package.xml']),
-        ('../', ['VERSION']),
-        
+
         # 包含launch目录下的所有launch文件
         (os.path.join('share', package_name, 'launch'), 
          glob('launch/*.py')),
@@ -57,6 +49,7 @@ setup(
             'wheel_odom_from_foot = slam_control.wheel_odom_from_foot:main',
             'imu_gyro_bias_filter = slam_control.imu_gyro_bias_filter:main',
             'rotation_safety_filter = slam_control.rotation_safety_filter:main',
+            'velocity_command_mux = slam_control.velocity_command_mux:main',
         ],
     },
 )

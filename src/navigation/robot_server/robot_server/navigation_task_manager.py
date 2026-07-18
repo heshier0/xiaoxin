@@ -337,7 +337,7 @@ class NavigationTaskManager:
                         else:
                             logger.error(
                                 "Single goal self-localization failed; "
-                                "blocking subsequent navigation until localization recovers.")
+                                "final pose validation did not pass.")
                             nav_result = self.TaskResult.FAILED
                     elif localized is not True:
                         if server._get_state() == self.RobotState.CANCELLING:
@@ -1987,18 +1987,8 @@ class NavigationTaskManager:
             f"queue_segment_{idx}_arrival_mismatch: {dist:.2f}m yaw={yaw_err:.2f}rad from {tag_label}")
         return self.TaskResult.FAILED
 
-    def _wait_for_queue_recovery_scan(self, after_time, timeout=0.8):
-        deadline = time.time() + max(0.0, timeout)
-        while time.time() < deadline:
-            with self._scan_lock:
-                scan_time = self._last_scan_time
-            if scan_time >= after_time:
-                return True
-            time.sleep(0.05)
-        return False
-
     def _queue_recovery_spin_delta(self, recovery_count):
-        spin_dist = self.queue_stuck_post_backup_spin_dist or self.queue_stuck_spin_dist
+        spin_dist = self.queue_stuck_spin_dist
         if spin_dist <= 0.0:
             return 0.0, "disabled"
 
@@ -2197,44 +2187,12 @@ class NavigationTaskManager:
             self.navigator.clearAllCostmaps()
             time.sleep(0.2)
 
-            backup_ok = False
-            backup_timeout = self.queue_stuck_backup_timeout
-            if self.queue_stuck_backup_dist > 0.0 and self.queue_stuck_backup_speed > 0.0:
-                expected_backup_time = self.queue_stuck_backup_dist / self.queue_stuck_backup_speed
-                backup_timeout = min(self.queue_stuck_backup_timeout, expected_backup_time + 2.0)
-            if self.queue_stuck_backup_dist > 0.0 and self.navigator.backup(
-                backup_dist=self.queue_stuck_backup_dist,
-                backup_speed=self.queue_stuck_backup_speed,
-                time_allowance=int(math.ceil(backup_timeout))
-            ):
-                backup_result = self._wait_current_task_result(
-                    f"queue_segment_{idx}_stuck_backup",
-                    timeout_sec=backup_timeout,
-                    drift_recovery=False)
-                backup_ok = backup_result == self.TaskResult.SUCCEEDED
-                logger.info(
-                    "Queue segment %d/%d stuck backup result: %s (timeout=%.1fs)",
-                    idx, total, backup_result, backup_timeout)
-            else:
-                logger.warning("Queue segment %d/%d stuck backup was rejected", idx, total)
-
-            if backup_ok:
-                scan_ready = self._wait_for_queue_recovery_scan(after_time=time.time(), timeout=0.8)
-                if not scan_ready:
-                    logger.warning(
-                        "Queue segment %d/%d did not receive a fresh scan after backup; recovery spin may alternate.",
-                        idx, total)
-
             spin_ok = False
             spin_delta, spin_reason = self._queue_recovery_spin_delta(recovery_count)
-            should_spin = (
-                abs(spin_delta) > 0.0 and
-                (backup_ok or self.queue_stuck_spin_dist > 0.0)
-            )
-            if should_spin:
+            if abs(spin_delta) > 0.0:
                 logger.info(
-                    "Queue segment %d/%d recovery spin %.2f rad after backup=%s: %s",
-                    idx, total, spin_delta, backup_ok, spin_reason)
+                    "Queue segment %d/%d recovery spin %.2f rad: %s",
+                    idx, total, spin_delta, spin_reason)
                 if self.navigator.spin(
                     spin_dist=float(spin_delta),
                     time_allowance=int(math.ceil(self.queue_stuck_spin_timeout))
@@ -2252,7 +2210,7 @@ class NavigationTaskManager:
 
             self.navigator.clearAllCostmaps()
             time.sleep(max(0.0, self.queue_segment_retry_delay))
-            return backup_ok or spin_ok
+            return spin_ok
         except Exception as e:
             logger.error("Queue segment %d/%d stuck recovery exception: %s", idx, total, e)
             try:

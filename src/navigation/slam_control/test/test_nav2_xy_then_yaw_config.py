@@ -24,6 +24,9 @@ RPP_CONTROLLER_FILE = (
 CONTROLLER_SERVER_FILE = (
     REPO_ROOT / "src/navigation/pnc/nav2_controller/src/controller_server.cpp"
 )
+NAVIGATION_TASK_MANAGER_FILE = (
+    REPO_ROOT / "src/navigation/robot_server/robot_server/navigation_task_manager.py"
+)
 
 
 def _controller_params():
@@ -94,7 +97,18 @@ def test_regular_navigation_uses_early_bidirectional_spin_recovery():
         assert children[spin_index + 1].attrib["service_name"] == (
             "local_costmap/clear_entirely_local_costmap"
         )
-        assert tree.find(".//RoundRobin[@name='RecoveryActions']/BackUp") is not None
+        assert tree.find(".//BackUp") is None
+
+
+def test_packaged_navigation_bts_never_auto_backup():
+    for path in BT_DIR.glob("*.xml"):
+        assert ET.parse(path).find(".//BackUp") is None, path.name
+
+
+def test_queue_stuck_recovery_never_auto_backs_up():
+    text = NAVIGATION_TASK_MANAGER_FILE.read_text(encoding="utf-8")
+
+    assert "self.navigator.backup(" not in text
 
 
 def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
@@ -124,7 +138,7 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     assert follow_path["rotate_to_goal_heading"] is False
     assert follow_path["rotate_to_heading_min_angle"] == 0.35
     assert follow_path["rotate_to_heading_angular_vel"] == 0.20
-    assert follow_path["max_angular_accel"] == 0.50
+    assert follow_path["max_angular_accel"] == 1.50
 
 
 def test_go_home_reuses_the_single_rpp_controller():
@@ -211,11 +225,13 @@ def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
 
     assert topics == [
         "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw", "/scan",
+        "/cmd_vel_controller", "/cmd_vel_recovery", "/cmd_vel_alignment",
         "/cmd_vel_nav", "/cmd_vel_pre_collision", "/cmd_vel_collision", "/cmd_vel",
         "/local_costmap/costmap", "/local_costmap/published_footprint",
         "/global_costmap/costmap", "/global_costmap/published_footprint", "/plan",
         "/task_goal", "/map", "/depth_obstacles/points",
         "/depth_obstacle_filter/status", "/bypass_events",
+        "/cartographer/relocalization_status",
         "/parameter_events",
     ]
 
@@ -265,6 +281,16 @@ def test_rpp_can_disable_terminal_goal_rotation_independently():
 def test_task_yaw_alignment_defaults_to_safe_cmd_vel_chain():
     text = HTTP_SERVER_FILE.read_text(encoding="utf-8")
 
-    assert 'DIRECT_CMD_TOPIC = os.environ.get("ROBOT_DIRECT_CMD_TOPIC", "/cmd_vel_nav")' in text
+    assert 'DIRECT_CMD_TOPIC = os.environ.get("ROBOT_DIRECT_CMD_TOPIC", "/cmd_vel_alignment")' in text
+    assert 'DIRECT_CMD_TOPIC = "/cmd_vel_alignment"' in text
     assert 'SINGLE_FINAL_ACCEPT_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_ACCEPT_DISTANCE", "0.14"))' in text
     assert 'SINGLE_FINAL_YAW_ALIGN_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_ALIGN_DISTANCE", "0.14"))' in text
+
+
+def test_velocity_commands_have_one_writer_into_smoother():
+    text = NAVIGATION_LAUNCH_FILE.read_text(encoding="utf-8")
+
+    assert "[('cmd_vel', '/cmd_vel_controller')]" in text
+    assert "[('cmd_vel', '/cmd_vel_recovery')]" in text
+    assert "'output_topic': '/cmd_vel_nav'" in text
+    assert "('cmd_vel', '/cmd_vel_nav')," in text

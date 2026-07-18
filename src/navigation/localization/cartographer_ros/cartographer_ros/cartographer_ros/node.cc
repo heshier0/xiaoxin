@@ -217,6 +217,16 @@ Cartographer::Cartographer(
   map_builder_bridge_->SetInitialRelocalizationCallback(
       [this](const carto::mapping::PoseGraphInterface::
                  InitialRelocalizationResult& result) {
+        std::uint64_t request_id = 0;
+        {
+          carto::common::MutexLocker lock(&relocalization_status_mutex_);
+          const auto request =
+              relocalization_request_ids_.find(result.trajectory_id);
+          if (request != relocalization_request_ids_.end()) {
+            request_id = request->second;
+            relocalization_request_ids_.erase(request);
+          }
+        }
         const auto requested = carto::transform::Project2D(result.requested_pose);
         const auto matched = carto::transform::Project2D(result.matched_pose);
         const char* reason = result.accepted
@@ -226,6 +236,7 @@ Cartographer::Cartographer(
         stream << std::setprecision(9) << std::boolalpha
                << "{\"phase\":\"result\""
                << ",\"trajectory_id\":" << result.trajectory_id
+               << ",\"request_id\":" << request_id
                << ",\"matched\":" << result.matched
                << ",\"accepted\":" << result.accepted
                << ",\"reason\":\"" << reason << "\""
@@ -761,12 +772,18 @@ int Cartographer::StartTrajectoryWithDefaultTopics(
 }
 
 void Cartographer::PublishInitialRelocalizationStarted(
-    const int trajectory_id, const Rigid3d& requested_pose) {
+    const int trajectory_id, const Rigid3d& requested_pose,
+    const std::uint64_t request_id) {
+  {
+    carto::common::MutexLocker lock(&relocalization_status_mutex_);
+    relocalization_request_ids_[trajectory_id] = request_id;
+  }
   const auto requested = carto::transform::Project2D(requested_pose);
   std::ostringstream stream;
   stream << std::setprecision(9)
          << "{\"phase\":\"started\""
          << ",\"trajectory_id\":" << trajectory_id
+         << ",\"request_id\":" << request_id
          << ",\"requested_pose\":{\"x\":"
          << requested.translation().x() << ",\"y\":"
          << requested.translation().y() << ",\"yaw\":"

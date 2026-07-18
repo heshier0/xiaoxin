@@ -46,6 +46,10 @@ def generate_launch_description():
         'nav2_params_depth_obstacles.yaml'
         if use_depth_obstacles else 'nav2_params_origin.yaml'
     )
+    alignment_cmd_topic = os.environ.get(
+        'ROBOT_DIRECT_CMD_TOPIC', '/cmd_vel_alignment')
+    if alignment_cmd_topic in {'cmd_vel_nav', '/cmd_vel_nav'}:
+        alignment_cmd_topic = '/cmd_vel_alignment'
 
     namespace = LaunchConfiguration('namespace')
     use_sim_time = LaunchConfiguration('use_sim_time')
@@ -185,7 +189,7 @@ def generate_launch_description():
                 plugin='nav2_controller::ControllerServer',
                 name='controller_server',
                 parameters=[configured_params],
-                remappings=remappings + [('cmd_vel', 'cmd_vel_nav')]),
+                remappings=remappings + [('cmd_vel', '/cmd_vel_controller')]),
             ComposableNode(
                 package='nav2_smoother',
                 plugin='nav2_smoother::SmootherServer',
@@ -211,7 +215,7 @@ def generate_launch_description():
                 plugin='behavior_server::BehaviorServer',
                 name='behavior_server',
                 parameters=[configured_params],
-                remappings=remappings),
+                remappings=remappings + [('cmd_vel', '/cmd_vel_recovery')]),
             ComposableNode(
                 package='nav2_bt_navigator',
                 plugin='nav2_bt_navigator::BtNavigator',
@@ -229,8 +233,10 @@ def generate_launch_description():
                 plugin='nav2_velocity_smoother::VelocitySmoother',
                 name='velocity_smoother',
                 parameters=[configured_params],
-                remappings=remappings +
-                           [('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', 'cmd_vel_pre_collision')]),
+                remappings=remappings + [
+                    ('cmd_vel', '/cmd_vel_nav'),
+                    ('cmd_vel_smoothed', 'cmd_vel_pre_collision'),
+                ]),
             ComposableNode(
                 package='nav2_lifecycle_manager',
                 plugin='nav2_lifecycle_manager::LifecycleManager',
@@ -256,6 +262,21 @@ def generate_launch_description():
             'dock_yaw_hold_gain': 0.35,
             'dock_yaw_hold_max': 0.05,
             'charge_confirm_required': 3,
+        }],
+        output='screen',
+    )
+
+    velocity_command_mux_node = Node(
+        package='slam_control',
+        executable='velocity_command_mux',
+        name='velocity_command_mux',
+        parameters=[{
+            'controller_topic': '/cmd_vel_controller',
+            'recovery_topic': '/cmd_vel_recovery',
+            'alignment_topic': alignment_cmd_topic,
+            'output_topic': '/cmd_vel_nav',
+            'source_timeout': 0.5,
+            'publish_rate': 20.0,
         }],
         output='screen',
     )
@@ -308,6 +329,7 @@ def generate_launch_description():
     ld.add_action(declare_sim_cmd)
 
     ld.add_action(auto_docking_node)
+    ld.add_action(velocity_command_mux_node)
     ld.add_action(simple_odom_node)
     ld.add_action(collision_monitor_node)
     ld.add_action(rotation_safety_filter_node)

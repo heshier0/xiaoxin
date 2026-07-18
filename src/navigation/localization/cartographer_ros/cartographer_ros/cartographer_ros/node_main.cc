@@ -20,6 +20,7 @@
 #include "cartographer_ros/ros_log_sink.h"
 #include "gflags/gflags.h"
 
+#include <cstdint>
 #include <rclcpp/rclcpp.hpp>
 
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
@@ -131,8 +132,11 @@ void Reset_InitPose_callback(geometry_msgs::msg::PoseWithCovarianceStamped::Shar
   {
     const int trajectory_id =
         node->StartTrajectoryWithDefaultTopics(trajectory_options);
+    const std::uint64_t request_id =
+        static_cast<std::uint64_t>(msg->header.stamp.sec) * 1000000000ULL +
+        static_cast<std::uint64_t>(msg->header.stamp.nanosec);
     node->PublishInitialRelocalizationStarted(
-        trajectory_id, requested_pose);
+        trajectory_id, requested_pose, request_id);
   }
 }
 

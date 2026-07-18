@@ -142,6 +142,10 @@ class BasicNavigator(Node):
         pose.pose.orientation.z = qz
         pose.pose.orientation.w = qw
         self.setInitialPose(pose)
+        return (
+            int(pose.header.stamp.sec) * 1_000_000_000
+            + int(pose.header.stamp.nanosec)
+        )
 
     # TODO 从/odom获取数据
 

@@ -17,6 +17,7 @@
 #ifndef CARTOGRAPHER_ROS_CARTOGRAPHER_ROS_NODE_H
 #define CARTOGRAPHER_ROS_CARTOGRAPHER_ROS_NODE_H
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
@@ -75,7 +76,8 @@ class Cartographer : public rclcpp::Node
   int StartTrajectoryWithDefaultTopics(const TrajectoryOptions& options);
   void PublishInitialRelocalizationStarted(
       int trajectory_id,
-      const cartographer::transform::Rigid3d& requested_pose);
+      const cartographer::transform::Rigid3d& requested_pose,
+      std::uint64_t request_id);
 
   // Returns unique SensorIds for multiple input bag files based on
   // their TrajectoryOptions.
@@ -187,6 +189,9 @@ class Cartographer : public rclcpp::Node
   ::rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr scan_matched_point_cloud_publisher_;
   ::rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_publisher_;
   ::rclcpp::Publisher<std_msgs::msg::String>::SharedPtr relocalization_status_publisher_;
+  cartographer::common::Mutex relocalization_status_mutex_;
+  std::unordered_map<int, std::uint64_t> relocalization_request_ids_
+      GUARDED_BY(relocalization_status_mutex_);
 
   ::rclcpp::Service<cartographer_ros_msgs::srv::SubmapQuery>::SharedPtr submap_query_server_;
   ::rclcpp::Service<cartographer_ros_msgs::srv::StartTrajectory>::SharedPtr start_trajectory_server_;

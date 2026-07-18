@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 import os
 
+from concurrent.futures import ThreadPoolExecutor
 from threading import Thread
 
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout, QHBoxLayout,
@@ -100,6 +101,7 @@ class MapEditor(QMainWindow):
     signal_show_critical = pyqtSignal(str, str)  # (title, message)
     signal_show_info = pyqtSignal(str, str)  # (title, message)
     signal_depth_status = pyqtSignal(str, str, str)  # (text, style, tooltip)
+    signal_poll_result = pyqtSignal(str, object)
     
     def __init__(self, ip=None):
         super().__init__()
@@ -160,6 +162,10 @@ class MapEditor(QMainWindow):
         self.signal_show_critical.connect(self._on_show_critical)
         self.signal_show_info.connect(self._on_show_info)
         self.signal_depth_status.connect(self._on_depth_status)
+        self.signal_poll_result.connect(self._on_poll_result)
+        self._poll_executor = ThreadPoolExecutor(
+            max_workers=3, thread_name_prefix="map-edit-http")
+        self._poll_futures = {}
 
         # 新增：定时器用于轮询导航状态
         self.status_timer = QTimer()
@@ -176,10 +182,10 @@ class MapEditor(QMainWindow):
         self.last_map_time = 0
         self.last_scan_time = 0
         
-        # 新增：定时重绘计时器 (2Hz)，统一控制UI刷新率，减轻CPU负担
+        # 定时重绘计时器，统一控制 UI 刷新率
         self.render_timer = QTimer()
         self.render_timer.timeout.connect(self.map_label.update)
-        self.render_timer.start(500)  # 50ms = 20fps
+        self.render_timer.start(50)  # 20fps
 
         self.api_base_url = f"http://{self.default_ip}:{self.api_port}"
         # 导航状态缓存：轮询失败时保持上次成功结果，避免误报「无法连接服务器」
@@ -190,16 +196,16 @@ class MapEditor(QMainWindow):
         self._last_depth_popup_error = None
 
         # 定时轮询机器人位置（通过 HTTP /current_pose），不依赖 rosbridge 话题订阅
-        # 500ms 一次，保证启动后自动出现位置，不受 Cartographer 启动时序影响
+        # 5Hz，保证位置显示流畅且不依赖 Cartographer 启动时序
         self.pose_poll_timer = QTimer()
         self.pose_poll_timer.timeout.connect(self._poll_robot_pose)
-        self.pose_poll_timer.start(500)
+        self.pose_poll_timer.start(200)
 
         # Pull the latest scan snapshot over HTTP. Unlike a websocket stream,
         # polling cannot replay an old backlog behind a large /map message.
         self.scan_poll_timer = QTimer()
         self.scan_poll_timer.timeout.connect(self._poll_laser_scan)
-        self.scan_poll_timer.start(500)
+        self.scan_poll_timer.start(200)
 
         # ROS Bridge Client
         self.ros_client = None
@@ -512,50 +518,95 @@ class MapEditor(QMainWindow):
         """线程安全：显示信息对话框"""
         QMessageBox.information(self, title, message)
 
+    def _submit_poll(self, name, fetch):
+        """Run one HTTP poll off the UI thread, without building a backlog."""
+        future = self._poll_futures.get(name)
+        if future is not None and not future.done():
+            return
+        future = self._poll_executor.submit(fetch)
+        self._poll_futures[name] = future
+
+        def publish_result(done):
+            try:
+                result = done.result()
+            except Exception:
+                result = None
+            try:
+                self.signal_poll_result.emit(name, result)
+            except RuntimeError:
+                pass
+
+        future.add_done_callback(publish_result)
+
+    @pyqtSlot(str, object)
+    def _on_poll_result(self, name, result):
+        if result is None:
+            return
+        if name == 'pose':
+            self._apply_robot_pose(result)
+        elif name == 'scan':
+            self._apply_laser_scan(result)
+        elif name == 'status':
+            depth, nav = result
+            if depth is not None:
+                self._apply_depth_status(*depth)
+            if nav is not None:
+                self._apply_nav_status(*nav)
+
     def _poll_robot_pose(self):
-        """每500ms通过HTTP /current_pose获取机器人在map坐标系下的实时位置"""
+        """Schedule the latest robot pose fetch without blocking Qt."""
+        self._submit_poll('pose', self._fetch_robot_pose)
+
+    def _fetch_robot_pose(self):
         try:
             resp = requests.get(
                 f"http://{self.default_ip}:{self.api_port}/current_pose",
                 timeout=0.4
             )
             if resp.status_code != 200:
-                return
-            data = resp.json()
-            pose = data.get('pose') or {}
-            if not pose:
-                self.robot_pose = None
-                self.map_label.update_robot_pose(None)
-                if hasattr(self, 'coord_label'):
-                    self.coord_label.setText(data.get('reason') or "未重定位")
-                return
-            x = float(pose.get('x', 0.0))
-            y = float(pose.get('y', 0.0))
-            theta = float(pose.get('theta', 0.0))
-            if not all(math.isfinite(v) for v in (x, y, theta)):
-                return
-            self.robot_pose = [x, y, theta]
-            if hasattr(self, 'coord_label'):
-                self.coord_label.setText(f"{x:.2f}, {y:.2f}, {theta:.2f}")
-            self.map_label.update_robot_pose(self.robot_pose)
+                return None
+            return resp.json()
         except Exception:
-            pass
+            return None
+
+    def _apply_robot_pose(self, data):
+        pose = data.get('pose') or {}
+        if not pose:
+            self.robot_pose = None
+            self.map_label.update_robot_pose(None)
+            if hasattr(self, 'coord_label'):
+                self.coord_label.setText(data.get('reason') or "未重定位")
+            return
+        x = float(pose.get('x', 0.0))
+        y = float(pose.get('y', 0.0))
+        theta = float(pose.get('theta', 0.0))
+        if not all(math.isfinite(v) for v in (x, y, theta)):
+            return
+        self.robot_pose = [x, y, theta]
+        if hasattr(self, 'coord_label'):
+            self.coord_label.setText(f"{x:.2f}, {y:.2f}, {theta:.2f}")
+        self.map_label.update_robot_pose(self.robot_pose)
 
     def _poll_laser_scan(self):
+        self._submit_poll('scan', self._fetch_laser_scan)
+
+    def _fetch_laser_scan(self):
         try:
             resp = requests.get(
                 f"http://{self.default_ip}:{self.api_port}/current_scan",
                 timeout=0.4,
             )
             if resp.status_code != 200:
-                return
-            scan = resp.json()
-            if float(scan.get('age', float('inf'))) > 1.0:
-                self.map_label.update_laser_scan([])
-                return
-            self.laser_scan_callback(scan)
+                return None
+            return resp.json()
         except Exception:
-            pass
+            return None
+
+    def _apply_laser_scan(self, scan):
+        if float(scan.get('age', float('inf'))) > 1.0:
+            self.map_label.update_laser_scan([])
+            return
+        self.laser_scan_callback(scan)
 
     def odom_callback(self, msg):
         current_time = time.time()
@@ -1029,14 +1080,14 @@ class MapEditor(QMainWindow):
         if tooltip:
             self.depth_status_label.setToolTip(tooltip)
 
-    def poll_depth_status(self):
+    def _fetch_depth_status(self):
         try:
             resp = requests.get(
                 f"{self.api_base_url}/depth_obstacle_status",
                 timeout=self._nav_api_timeout,
             )
             if resp.status_code != 200:
-                return
+                return None
             payload = resp.json()
             text, style = self._format_depth_status_display(payload)
             detail_bits = []
@@ -1046,10 +1097,9 @@ class MapEditor(QMainWindow):
             ):
                 if key in payload:
                     detail_bits.append(f"{key}={payload[key]}")
-            tooltip = " | ".join(detail_bits) if detail_bits else None
-            self._apply_depth_status(text, style, tooltip)
+            return text, style, " | ".join(detail_bits) if detail_bits else None
         except Exception:
-            pass
+            return None
 
     def _handle_navigation_api_failure(self, res, action_label):
         error_info = res.get('error', '未知错误') if res else '无法连接服务器'
@@ -1098,20 +1148,23 @@ class MapEditor(QMainWindow):
         self.signal_show_critical.emit("错误", f"{action_label}失败: {error_info}")
 
     def poll_navigation_state(self):
-        """从服务器获取当前导航状态；失败时保留上次成功状态。"""
-        self.poll_depth_status()
+        """Schedule status requests without blocking the Qt event loop."""
+        self._submit_poll('status', self._fetch_navigation_state)
+
+    def _fetch_navigation_state(self):
+        depth = self._fetch_depth_status()
         try:
             resp = requests.get(
                 f"{self.api_base_url}/nav_state",
                 timeout=self._nav_api_timeout,
             )
             if resp.status_code != 200:
-                return
-            text, style = self._format_nav_status(resp.json())
-            self._apply_nav_status(text, style)
+                return depth, None
+            nav = self._format_nav_status(resp.json())
         except Exception:
             # 短暂超时/繁忙时不改状态栏，继续显示上次真实状态
-            pass
+            nav = None
+        return depth, nav
 
     def update_logs(self):
         """从服务器获取最近日志并更新"""
@@ -1699,6 +1752,7 @@ class MapEditor(QMainWindow):
     
     def closeEvent(self, event):
         """关闭窗口时清理ROS资源"""
+        self._poll_executor.shutdown(wait=False, cancel_futures=True)
         try:
             if self.ros_client:
                 self.ros_client.terminate()

@@ -74,6 +74,12 @@ def test_post_goal_anchor_is_safe_by_default_and_transactional():
             'def _post_goal_self_localize_after_single_goal', 1)[0]
 
     assert 'ROBOT_POST_GOAL_SELF_LOCALIZATION_ENABLED", "false"' in text
+    assert 'ROBOT_POSE_PERSISTENCE_ENABLED", "true"' in text
+    assert 'ROBOT_AUTO_RESTORE_LAST_POSE", "true"' in text
+    assert 'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC", "30.0"' in text
+    assert 'SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE = max(\n    0.50,' in text
+    assert 'self.post_goal_self_localization_enabled = False' in text
+    assert 'self.queue_odom_map_fusion_enabled = False' in text
     assert '/cartographer/relocalization_status' in text
     assert "phase == 'started'" in text
     assert "status.get('trajectory_id') == trajectory_id" in text
@@ -84,7 +90,26 @@ def test_post_goal_anchor_is_safe_by_default_and_transactional():
     assert '_scan_relocalization_status_ok(status)' in text.split(
         'def _rollback_post_goal_relocalization', 1)[1].split(
             'def _apply_scan_validated_post_goal_pose', 1)[0]
-    assert 'self._set_manual_relocalization_required(True, reason)' in text
+    rollback_body = text.split(
+        'def _rollback_post_goal_relocalization', 1)[1].split(
+            'def _apply_scan_validated_post_goal_pose', 1)[0]
+    assert '_set_manual_relocalization_required(True' not in rollback_body
+    assert rollback_body.count(
+        '_set_manual_relocalization_required(False, reason)') == 4
+    assert 'return None if self._rollback_post_goal_relocalization' not in apply_body
+    apply_entry = text.split(
+        'def _apply_scan_validated_post_goal_pose(self,', 1)[1].split(
+            'def _apply_scan_validated_post_goal_pose_locked', 1)[0]
+    assert 'post-goal Cartographer trajectory re-seeding is "' in apply_entry
+    assert '"disabled"' in apply_entry
+    assert 'return None' in apply_entry
+    assert '_relocalization_transaction_lock' not in apply_entry
+    odom_fusion_entry = text.split(
+        'def _maybe_correct_map_pose_from_wheel_odom(self,', 1)[1].split(
+            'def _maybe_correct_map_pose_from_wheel_odom_locked', 1)[0]
+    assert 'trajectory re-seeding is disabled' in odom_fusion_entry
+    assert 'return True' in odom_fusion_entry
+    assert 'setInitialPoseByPoint' not in odom_fusion_entry
     assert text.count('scan-validated anchor applied")') >= 2
     assert 'scan-validated rollback complete")' in text
     assert 'if self._manual_relocalization_required:' in text
@@ -120,25 +145,82 @@ def test_cartographer_and_server_share_the_same_anchor_safety_limits():
 
 def test_stale_relocalization_workers_cannot_commit_trusted_pose():
     text = HTTP_SERVER.read_text(encoding='utf-8')
-    guard = (
-        'generation is not None and '
-        'generation != self._current_localization_generation()'
-    )
     switch_body = text.split(
         'def _switch_to_navigation_localization_if_needed_locked', 1)[1].split(
             'def _apply_manual_initial_pose', 1)[0]
     manual_body = text.split(
         'def _apply_manual_initial_pose_locked', 1)[1].split(
             'def _cache_reported_pose', 1)[0]
+    manual_handler = text.split(
+        'def _handle_set_initial_pose', 1)[1].split(
+            'def _handle_get_nav_state', 1)[0]
+    restore_body = text.split(
+        'def _restore_initial_pose_when_ready_locked', 1)[1].split(
+            'def _wait_startup_global_localization_ready', 1)[0]
+    save_body = text.split(
+        'def _save_pose_to_file', 1)[1].split(
+            'def _restore_initial_pose_when_ready', 1)[0]
+    transition_body = text.split(
+        'def _begin_localization_transition', 1)[1].split(
+            'def _mark_pose_untrusted', 1)[0]
+    untrusted_body = text.split(
+        'def _mark_pose_untrusted', 1)[1].split(
+            'def _mark_pose_trusted', 1)[0]
+    pose_save_loop = text.split(
+        'def _pose_save_loop', 1)[1].split(
+            'def _dock_startup_recovery_loop', 1)[0]
 
-    assert switch_body.index(guard) < switch_body.index(
+    assert switch_body.index(
+        'commit_generation != self._current_localization_generation()') < switch_body.index(
         'status = self._get_localization_status()')
-    assert switch_body.rindex(guard) < switch_body.rindex(
-        '_mark_pose_trusted')
-    assert manual_body.rindex(guard) < manual_body.rindex(
-        '_mark_pose_trusted')
-    assert manual_body.rindex(guard) < manual_body.rindex(
-        '_set_manual_relocalization_required(False')
+    assert switch_body.count(
+        '_commit_navigation_localization_ready(') == 3
+    assert (
+        'if commit_generation == self._current_localization_generation():'
+        in switch_body
+    )
+    assert manual_body.rindex(
+        'commit_generation != self._current_localization_generation()') < manual_body.rindex(
+        '_commit_navigation_localization_ready(')
+    assert manual_body.rindex(
+        '_commit_navigation_localization_ready(') < manual_body.rindex(
+        '_set_manual_relocalization_required(')
+    assert manual_body.index(
+        '_publish_initial_pose_and_wait_status(') < manual_body.index(
+            '_commit_navigation_localization_ready(')
+    assert manual_body.index(
+        '_scan_relocalization_seed_pose_ok(') < manual_body.index(
+            '_commit_navigation_localization_ready(')
+    assert manual_body.index(
+        '_commit_navigation_localization_ready(') < manual_body.index(
+            '_save_pose_to_file(')
+    assert 'generation=commit_generation' in manual_body
+    assert '_save_pose_to_file(' not in manual_handler
+    assert restore_body.index(
+        '_publish_initial_pose_and_wait_status(') < restore_body.index(
+            '_switch_to_navigation_localization_if_needed(')
+    assert restore_body.index(
+        '_scan_relocalization_seed_pose_ok(') < restore_body.index(
+            '_switch_to_navigation_localization_if_needed(')
+    assert restore_body.index(
+        '_switch_to_navigation_localization_if_needed(') < restore_body.index(
+            '_save_pose_to_file(')
+    assert 'generation=generation' in restore_body
+    assert '_publish_initial_pose_and_wait_status(' in switch_body
+    assert '_scan_relocalization_seed_pose_ok(' in switch_body
+    assert switch_body.index(
+        '_scan_relocalization_seed_pose_ok(') < switch_body.rindex(
+            '_commit_navigation_localization_ready(')
+    assert 'self._pose_trusted.clear()' in transition_body
+    assert 'self._pose_save_enabled.clear()' in transition_body
+    assert 'self._pose_trusted.clear()' in untrusted_body
+    assert 'self._pose_save_enabled.clear()' in untrusted_body
+    assert 'generation = self._current_localization_generation()' in pose_save_loop
+    assert 'generation=generation' in pose_save_loop
+    assert 'generation != self._localization_generation' in save_body
+    assert 'not self._navigation_localization_ready.is_set()' in save_body
+    assert 'not self._pose_trusted.is_set()' in save_body
+    assert 'os.replace(temporary_file, POSE_SAVE_FILE)' in save_body
 
 
 def test_continuous_constraints_accept_accurate_predictions_and_gate_moves():

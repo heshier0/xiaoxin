@@ -48,8 +48,6 @@
 	    <Wait wait_duration="0.2" />
           </Sequence>
 
-          <BackUp backup_dist="0.12" backup_speed="0.04"/>
-
 	  <Sequence name="SmallSpinAndClear">
             <Spin spin_dist="0.20"/>
             <ClearEntireCostmap name="ClearLocalCostmap-AfterSpin" service_name="local_costmap/clear_entirely_local_costmap"/>
