@@ -10,24 +10,34 @@ from pathlib import Path
 if "geometry_msgs.msg" not in sys.modules:
     geometry_msgs = types.ModuleType("geometry_msgs")
     geometry_msgs.msg = types.ModuleType("geometry_msgs.msg")
+    sys.modules["geometry_msgs"] = geometry_msgs
+    sys.modules["geometry_msgs.msg"] = geometry_msgs.msg
+else:
+    geometry_msgs = sys.modules["geometry_msgs"]
 
+if not hasattr(geometry_msgs.msg, "PoseStamped"):
     class PoseStamped:
         pass
 
-    class Twist:
-        def __init__(self):
-            self.linear = types.SimpleNamespace(x=0.0)
-            self.angular = types.SimpleNamespace(z=0.0)
-
     geometry_msgs.msg.PoseStamped = PoseStamped
-    geometry_msgs.msg.Twist = Twist
-    sys.modules["geometry_msgs"] = geometry_msgs
-    sys.modules["geometry_msgs.msg"] = geometry_msgs.msg
+
+
+class Twist:
+    def __init__(self):
+        self.linear = types.SimpleNamespace(x=0.0)
+        self.angular = types.SimpleNamespace(z=0.0)
+
+
+geometry_msgs.msg.Twist = Twist
 
 from robot_server.navigation_task_manager import (
     NavigationTaskManager,
     is_near_docked_pose,
 )
+
+# Other collected tests install a minimal Twist stub first. Keep this module's
+# production reference deterministic regardless of pytest collection order.
+sys.modules[NavigationTaskManager.__module__].Twist = Twist
 
 
 HTTP_SERVER_PATH = (
@@ -129,6 +139,26 @@ class FakeServer:
         self.queue_home_proximity_distance = 0.45
         self.queue_home_yaw_tolerance = 0.75
         self.queue_departure_enabled = False
+        self.queue_stuck_backup_enabled = True
+        self.queue_stuck_backup_distance = 0.20
+        self.queue_stuck_backup_speed = 0.035
+        self.queue_stuck_backup_timeout = 10.0
+        self.queue_stuck_direct_backup_enabled = True
+        self.queue_stuck_backup_rear_x = -0.24223
+        self.queue_stuck_backup_footprint_padding = 0.055
+        self.queue_stuck_backup_safety_margin = 0.03
+        self.queue_stuck_backup_sensor_max_age = 0.35
+        self.queue_stuck_backup_precheck_samples = 3
+        self.queue_diag_half_width = 0.297805
+        self.queue_stuck_laser_offset_x = 0.29374
+        self.queue_stuck_laser_offset_y = -0.003
+        self.queue_stuck_laser_cos_yaw = 1.0
+        self.queue_stuck_laser_sin_yaw = 0.0
+        self.queue_stuck_laser_flip_y = True
+        self._scan_lock = threading.Lock()
+        self._last_scan = None
+        self._last_scan_monotonic = 0.0
+        self._scan_generation = 0
         self.queue_home_landing_tolerance = 0.25
         self.queue_home_landing_skip_yaw = True
         self.queue_home_landing_skip_anchor = True
@@ -242,6 +272,27 @@ class FakeServer:
 
 def make_manager(pose):
     return NavigationTaskManager(FakeServer(pose), RobotState, TaskResult)
+
+
+def make_full_scan(obstacle=None):
+    count = 721
+    angle_min = -math.pi
+    angle_increment = 2.0 * math.pi / (count - 1)
+    ranges = [5.0] * count
+    if obstacle is not None:
+        x, y = obstacle
+        raw_x = float(x) - 0.29374
+        raw_y = -(float(y) - (-0.003))
+        angle = math.atan2(raw_y, raw_x)
+        index = round((angle - angle_min) / angle_increment)
+        ranges[max(0, min(count - 1, index))] = math.hypot(raw_x, raw_y)
+    return types.SimpleNamespace(
+        ranges=ranges,
+        angle_min=angle_min,
+        angle_increment=angle_increment,
+        range_min=0.05,
+        range_max=10.0,
+    )
 
 
 def test_home_pre_dock_is_behind_tag0_open_side():
@@ -672,6 +723,43 @@ def test_dock_departure_rejects_stale_odom():
     assert get_odom_pose(server, max_age=0.5) == (1.0, 2.0, 0.3)
 
 
+def test_queue_direct_backup_scan_guard_is_fail_closed(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    server = manager.server
+    task_module = sys.modules[NavigationTaskManager.__module__]
+    monkeypatch.setattr(task_module.time, "monotonic", lambda: 100.0)
+
+    server._last_scan = make_full_scan()
+    server._last_scan_monotonic = 99.9
+    server._scan_generation = 1
+
+    safe, reason, _ = manager._queue_escape_backup_safety(0.20)
+    assert safe and reason == "clear"
+
+    server._last_scan_monotonic = 99.0
+    assert manager._queue_escape_backup_safety(0.20)[1] == "scan_stale"
+
+    server._last_scan = make_full_scan(obstacle=(-0.40, 0.0))
+    server._last_scan_monotonic = 99.9
+    assert manager._queue_escape_backup_safety(0.20)[1].startswith(
+        "rear_scan_blocked")
+
+
+def test_queue_direct_backup_stops_when_sensor_guard_changes(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.queue_stuck_backup_timeout = 10.0
+    manager._get_latest_odom_pose = lambda max_age=None: (0.0, 0.0, 0.0)
+    monkeypatch.setattr(manager, "_wait_queue_escape_backup_precheck", lambda _distance: True)
+    checks = iter(((True, "clear", 1), (False, "rear_scan_blocked", 2)))
+    monkeypatch.setattr(manager, "_queue_escape_backup_safety", lambda _distance: next(checks))
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert not manager._run_queue_direct_backup(0.20, 0.035, "test escape")
+    assert [message.linear.x for message in manager.server.cmd_vel_pub.messages] == [
+        0.0, 0.0, 0.0, -0.035, 0.0, 0.0, 0.0]
+
+
 def test_dock_departure_ignores_stale_charge_signal():
     is_charge_active = load_http_server_method(
         "_is_charge_signal_active",
@@ -1085,6 +1173,271 @@ def test_queue_segment_arrival_triggers_post_goal_self_localization():
         "theta": 0.3,
         "tag": "tag_1",
     }]
+
+
+def test_queue_tf_recovery_requires_consecutive_healthy_samples(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.queue_tf_recovery_timeout_sec = 5.0
+    manager.server.queue_tf_recovery_healthy_samples = 3
+    checks = iter([
+        (True, ""),
+        (False, "TF map->base_link is stale (2.10s)"),
+        (True, ""),
+        (True, ""),
+        (True, ""),
+    ])
+    untrusted = []
+    manager.server._check_pose_health = lambda: next(checks)
+    manager.server._mark_pose_untrusted = untrusted.append
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    result = manager._recover_queue_tf_health(
+        "queue_segment_1_runtime",
+        "TF map->base_link is stale (2.10s)")
+
+    assert result == TaskResult.SUCCEEDED
+    assert manager.server.navigator.cancel_count == 1
+    assert untrusted == []
+
+    unsettled = make_manager((0.0, 0.0, 0.0))
+    unsettled.server.queue_tf_recovery_timeout_sec = 0.5
+    unsettled.server.queue_tf_recovery_healthy_samples = 1
+    unsettled.server.queue_segment_action_idle_timeout = 0.0
+    unsettled.server._check_pose_health = lambda: (True, "")
+    unsettled.server._mark_pose_untrusted = lambda _reason: None
+    unsettled.server.navigator.isTaskComplete = lambda: False
+
+    result = unsettled._recover_queue_tf_health(
+        "queue_segment_1_runtime",
+        "TF map->base_link unavailable")
+
+    assert result == TaskResult.FAILED
+    assert unsettled.server.navigator.cancel_count == 1
+    assert unsettled.server.navigator.goals == []
+
+
+def test_queue_tf_recovery_timeout_marks_pose_untrusted(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.queue_tf_recovery_timeout_sec = 1.0
+    manager.server.queue_tf_recovery_healthy_samples = 3
+    untrusted = []
+    manager.server._check_pose_health = lambda: (
+        False, "TF map->base_link unavailable")
+    manager.server._mark_pose_untrusted = untrusted.append
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    result = manager._recover_queue_tf_health(
+        "queue_segment_1_runtime",
+        "TF map->base_link unavailable")
+
+    assert result == TaskResult.FAILED
+    assert len(untrusted) == 1
+    assert "TF map->base_link unavailable" in untrusted[0]
+
+
+def test_queue_tf_retries_do_not_exceed_segment_attempt_budget(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.queue_start_max_goal_distance = 100.0
+    manager.server.queue_start_goal_distance_warn_only = True
+    manager.server.queue_segment_max_attempts = 2
+    manager.server.queue_tf_recovery_timeout_sec = 5.0
+    manager.server.queue_tf_recovery_healthy_samples = 3
+    manager.server.queue_segment_nav_arrival_verify = False
+    manager.server.queue_segment_refine_enabled = False
+    manager.server.queue_segment_finalize_enabled = True
+    manager.server.queue_continue_on_segment_failure = False
+    manager.server._mark_pose_untrusted = lambda _reason: None
+
+    navigator = manager.server.navigator
+    navigator.active = False
+
+    def dispatch(*args, **kwargs):
+        navigator.goals.append((args, kwargs))
+        navigator.active = True
+        return True
+
+    def cancel():
+        navigator.cancel_count += 1
+        navigator.active = False
+
+    navigator.goToPoseByPoint = dispatch
+    navigator.cancelTask = cancel
+    navigator.isTaskComplete = lambda: not navigator.active
+
+    health_checks = iter(
+        [(False, "TF map->base_link is stale (2.10s)")] + [(True, "")] * 3 +
+        [(False, "TF map->base_link is stale (2.20s)")] + [(True, "")] * 3)
+    manager.server._check_pose_health = lambda: next(health_checks)
+    manager.server._snapshot_odom_map_baseline = lambda: None
+    monkeypatch.setattr(manager, "_wait_queue_segment_idle", lambda *_args: True)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    result = manager._run_queue_waypoints_sequentially([{
+        "x": 1.0,
+        "y": 0.0,
+        "theta": 0.0,
+        "tag": "tag_1",
+    }])
+
+    assert result == TaskResult.FAILED
+    assert len(navigator.goals) == 2
+
+
+def test_waypoint_summary_is_finalized_on_cancel_and_exception(monkeypatch):
+    waypoint = {"x": 1.0, "y": 0.0, "theta": 0.0, "tag": "tag_1"}
+
+    canceled = make_manager((0.0, 0.0, 0.0))
+    canceled._cancel_requested.set()
+    canceled.run_navigation_task(
+        "WAYPOINTS", {"waypoints": [waypoint], "home_pose": None})
+    assert canceled._get_last_queue_summary()["status"] == "canceled"
+
+    failed = make_manager((0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        failed,
+        "_prepare_queue_waypoints",
+        lambda _data: (_ for _ in ()).throw(RuntimeError("queue test failure")))
+    failed.run_navigation_task(
+        "WAYPOINTS", {"waypoints": [waypoint], "home_pose": None})
+    assert failed._get_last_queue_summary()["status"] == "failed"
+
+
+def test_waypoint_summary_preserves_partial_success(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    waypoint = {"x": 1.0, "y": 0.0, "theta": 0.0, "tag": "tag_1"}
+
+    def run_partial(_waypoints):
+        summary = manager._get_last_queue_summary()
+        summary["skipped"].append({"index": 1, "label": "tag_1"})
+        manager._set_last_queue_summary(summary)
+        return TaskResult.SUCCEEDED
+
+    monkeypatch.setattr(manager, "_prepare_queue_waypoints", lambda _data: [waypoint])
+    monkeypatch.setattr(manager, "_run_queue_waypoints_sequentially", run_partial)
+    monkeypatch.setattr(manager, "_maybe_refine_queue_final_waypoint", lambda _waypoint: None)
+
+    manager.run_navigation_task(
+        "WAYPOINTS", {"waypoints": [waypoint], "home_pose": None})
+
+    summary = manager._get_last_queue_summary()
+    assert summary["status"] == "partial_succeeded"
+    assert summary["skipped"] == [{"index": 1, "label": "tag_1"}]
+
+
+def test_queue_stuck_recovery_uses_guarded_direct_backup_after_nav2_failure(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.queue_stuck_timeout = 8.0
+    manager.server.queue_stuck_max_recoveries = 2
+    manager.server.queue_stuck_spin_timeout = 12.0
+    manager.server.queue_stuck_backup_enabled = True
+    manager.server.queue_stuck_backup_distance = 0.20
+    manager.server.queue_stuck_backup_speed = 0.035
+    manager.server.queue_stuck_backup_timeout = 10.0
+    manager.server.queue_segment_retry_delay = 0.0
+    calls = []
+
+    manager.server.navigator.clearAllCostmaps = lambda: calls.append("clear")
+    manager.server.navigator.spin = (
+        lambda **kwargs: calls.append(("spin", kwargs)) or True)
+    manager.server.navigator.backup = (
+        lambda **kwargs: calls.append(("backup", kwargs)) or True)
+    monkeypatch.setattr(manager, "_run_queue_direct_backup", (
+        lambda distance, speed, label: calls.append(
+            ("direct_backup", distance, speed, label)) or True))
+    monkeypatch.setattr(manager, "_wait_for_new_queue_scan", lambda *_args: True)
+    monkeypatch.setattr(
+        manager,
+        "_wait_current_task_result",
+        lambda _context, **_kwargs: TaskResult.FAILED)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._run_queue_stuck_recovery(9, 17, 1, 1) == (True, True)
+    backup_call = next(call for call in calls if call[0] == "backup")
+    assert backup_call[1] == {
+        "backup_dist": 0.20,
+        "backup_speed": 0.035,
+        "time_allowance": 10,
+    }
+    assert next(call for call in calls if call[0] == "direct_backup")[1:3] == (
+        0.20, 0.035)
+    assert not any(call[0] == "spin" for call in calls if isinstance(call, tuple))
+
+
+def test_failed_stuck_backup_stops_queue_without_dispatching_next_waypoint(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.queue_start_max_goal_distance = 100.0
+    manager.server.queue_start_goal_distance_warn_only = True
+    manager.server.queue_segment_max_attempts = 1
+    manager.server.queue_stuck_timeout = 8.0
+    manager.server.queue_stuck_min_move = 0.025
+    manager.server.queue_stuck_min_yaw = 0.05
+    manager.server.queue_stuck_max_recoveries = 1
+    manager.server.queue_stuck_spin_timeout = 12.0
+    manager.server.queue_stuck_backup_enabled = True
+    manager.server.queue_stuck_backup_distance = 0.20
+    manager.server.queue_stuck_backup_speed = 0.035
+    manager.server.queue_stuck_backup_timeout = 10.0
+    manager.server.queue_stuck_direct_backup_enabled = False
+    manager.server.queue_segment_retry_delay = 0.0
+    manager.server.queue_doorway_centering_max_attempts = 0
+    manager.server.queue_continue_on_segment_failure = True
+    manager.server.queue_max_consecutive_failures = 10
+    navigator = manager.server.navigator
+    navigator.active = False
+    backup_calls = []
+
+    def dispatch(*args, **kwargs):
+        navigator.goals.append((args, kwargs))
+        navigator.active = True
+        return True
+
+    def cancel():
+        navigator.cancel_count += 1
+        navigator.active = False
+
+    navigator.goToPoseByPoint = dispatch
+    navigator.cancelTask = cancel
+    navigator.isTaskComplete = lambda: not navigator.active
+    navigator.clearAllCostmaps = lambda: None
+    navigator.spin = lambda **_kwargs: True
+    navigator.backup = (
+        lambda **kwargs: backup_calls.append(kwargs) or True)
+    monkeypatch.setattr(manager, "_wait_queue_segment_idle", lambda *_args: True)
+    monkeypatch.setattr(
+        manager, "_snapshot_odom_map_baseline", lambda: None, raising=False)
+    monkeypatch.setattr(
+        manager, "_check_pose_health", lambda: (True, ""), raising=False)
+    monkeypatch.setattr(
+        manager, "_maybe_correct_map_pose_from_wheel_odom", lambda *_args: True,
+        raising=False)
+    monkeypatch.setattr(manager, "_is_queue_segment_stuck", lambda *_args: True)
+    monkeypatch.setattr(manager, "_log_queue_doorway_diagnostic", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        manager, "_queue_recovery_spin_delta", lambda _count: (0.18, "test"))
+    monkeypatch.setattr(
+        manager, "_wait_current_task_result", lambda *_args, **_kwargs: TaskResult.FAILED)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    result = manager._run_queue_waypoints_sequentially([
+        {"x": 1.0, "y": 0.0, "theta": 0.0, "tag": "tag_9"},
+        {"x": 2.0, "y": 0.0, "theta": 0.0, "tag": "tag_10"},
+    ])
+
+    summary = manager._get_last_queue_summary()
+    assert result == TaskResult.FAILED
+    assert len(navigator.goals) == 1
+    assert backup_calls == [{
+        "backup_dist": 0.20,
+        "backup_speed": 0.035,
+        "time_allowance": 10,
+    }]
+    assert summary["skipped"] == []
+    assert summary["failed"][0]["reason"] == "blocked_obstacle"
 
 
 def pytest_approx(value):

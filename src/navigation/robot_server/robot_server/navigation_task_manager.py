@@ -91,6 +91,8 @@ class NavigationTaskManager:
         self.active = threading.Event()
         self._cancel_requested = threading.Event()
         self._lifecycle_lock = threading.RLock()
+        self._last_queue_summary = None
+        self._last_queue_summary_lock = threading.Lock()
 
     def __getattr__(self, name):
         return getattr(self.server, name)
@@ -185,6 +187,18 @@ class NavigationTaskManager:
         self.active.set()
         server._set_navigation_phase("nav2")
         nav_result = self.TaskResult.FAILED
+        if mode == 'WAYPOINTS':
+            raw_waypoints = (
+                data.get('waypoints') or data.get('pose') or []
+                if isinstance(data, dict) else data
+            )
+            self._set_last_queue_summary({
+                'total': len(raw_waypoints) if isinstance(raw_waypoints, (list, tuple)) else 0,
+                'completed': [],
+                'failed': [],
+                'skipped': [],
+                'status': 'running',
+            })
         try:
             if self._cancel_requested.is_set():
                 nav_result = self.TaskResult.CANCELED
@@ -372,10 +386,27 @@ class NavigationTaskManager:
                 return
         except Exception as e:
             logger.exception("Nav task error: %s", e)
-            nav_result = self.TaskResult.FAILED
+            nav_result = (
+                self.TaskResult.CANCELED
+                if self._cancel_requested.is_set() or
+                server._get_state() == self.RobotState.CANCELLING
+                else self.TaskResult.FAILED
+            )
             server._set_state(self.RobotState.IDLE)
         finally:
             with self._lifecycle_lock:
+                if mode == 'WAYPOINTS':
+                    summary = self._get_last_queue_summary()
+                    if summary is not None:
+                        if nav_result == self.TaskResult.CANCELED:
+                            summary['status'] = 'canceled'
+                        elif nav_result != self.TaskResult.SUCCEEDED:
+                            summary['status'] = 'failed'
+                        elif summary.get('skipped'):
+                            summary['status'] = 'partial_succeeded'
+                        else:
+                            summary['status'] = 'succeeded'
+                        self._set_last_queue_summary(summary)
                 server._record_navigation_finished(nav_result, mode=mode)
                 server._stop_bag_record()
                 server._sync_idle_or_charging_state()
@@ -1638,6 +1669,171 @@ class NavigationTaskManager:
             'doorway_points': doorway_points,
         }
 
+    def _queue_escape_backup_safety(self, remaining_distance):
+        """Fail closed unless the complete new rear sweep is sensor-clear."""
+        now = time.monotonic()
+        with self._scan_lock:
+            scan = self._last_scan
+            scan_time = getattr(self, '_last_scan_monotonic', 0.0)
+            scan_generation = getattr(self, '_scan_generation', 0)
+
+        max_age = self.queue_stuck_backup_sensor_max_age
+        if scan is None or scan_generation <= 0 or now - scan_time > max_age:
+            return False, 'scan_stale', scan_generation
+
+        ranges = tuple(scan.ranges)
+        angle_increment = float(scan.angle_increment)
+        coverage = abs(angle_increment) * max(0, len(ranges) - 1)
+        if len(ranges) < 100 or coverage < 6.0:
+            return False, 'scan_incomplete', scan_generation
+
+        padding = self.queue_stuck_backup_footprint_padding
+        margin = self.queue_stuck_backup_safety_margin
+        rear_edge = self.queue_stuck_backup_rear_x - padding
+        sweep_min_x = rear_edge - max(0.0, float(remaining_distance)) - margin
+        sweep_max_x = rear_edge + margin
+        sweep_half_width = self.queue_diag_half_width + padding + margin
+        valid_points = 0
+        angle = float(scan.angle_min)
+        for raw_range in ranges:
+            if math.isfinite(raw_range) and scan.range_min <= raw_range <= scan.range_max:
+                valid_points += 1
+                lx = float(raw_range) * math.cos(angle)
+                ly = float(raw_range) * math.sin(angle)
+                if self.queue_stuck_laser_flip_y:
+                    ly = -ly
+                x = (
+                    self.queue_stuck_laser_offset_x
+                    + self.queue_stuck_laser_cos_yaw * lx
+                    - self.queue_stuck_laser_sin_yaw * ly
+                )
+                y = (
+                    self.queue_stuck_laser_offset_y
+                    + self.queue_stuck_laser_sin_yaw * lx
+                    + self.queue_stuck_laser_cos_yaw * ly
+                )
+                if sweep_min_x <= x <= sweep_max_x and abs(y) <= sweep_half_width:
+                    return (
+                        False,
+                        f'rear_scan_blocked_x{x:.3f}_y{y:.3f}',
+                        scan_generation,
+                    )
+            angle += angle_increment
+
+        if valid_points < 100:
+            return False, 'scan_too_sparse', scan_generation
+        return True, 'clear', scan_generation
+
+    def _wait_queue_escape_backup_precheck(self, distance):
+        required = self.queue_stuck_backup_precheck_samples
+        deadline = time.monotonic() + max(
+            1.5, required * self.queue_stuck_backup_sensor_max_age * 2.0)
+        safe_samples = 0
+        last_scan_generation = -1
+        last_reason = 'sensor_not_ready'
+
+        while time.monotonic() < deadline:
+            ok, reason, scan_generation = (
+                self._queue_escape_backup_safety(distance))
+            if scan_generation != last_scan_generation:
+                last_scan_generation = scan_generation
+                safe_samples = safe_samples + 1 if ok else 0
+                last_reason = reason
+                if safe_samples >= required:
+                    return True
+            time.sleep(0.05)
+
+        logger.warning(
+            "Queue direct backup precheck rejected after %d/%d safe samples: %s",
+            safe_samples, required, last_reason)
+        return False
+
+    def _run_queue_direct_backup(self, distance, speed, label):
+        """Low-speed escape used only when Nav2 BackUp cannot leave its start cell."""
+        if bool(getattr(self.server, '_docking_collision_bypass_active', False)):
+            logger.error("%s refused while docking collision bypass is active", label)
+            return False
+
+        self._stop_queue_escape_cmd()
+        if not self._wait_queue_escape_backup_precheck(distance):
+            return False
+
+        start_pose = self._get_latest_odom_pose(max_age=0.5)
+        if start_pose is None:
+            logger.error("%s cannot read fresh starting odometry", label)
+            return False
+        start_x, start_y, start_yaw = map(float, start_pose)
+        deadline = time.monotonic() + self.queue_stuck_backup_timeout
+        speed = abs(float(speed))
+        distance = max(0.0, float(distance))
+
+        logger.warning(
+            "%s starting sensor-guarded direct backup %.2f m at %.3f m/s",
+            label, distance, speed)
+        try:
+            while time.monotonic() < deadline:
+                if (
+                    self._cancel_requested.is_set() or
+                    self._get_state() == self.RobotState.CANCELLING
+                ):
+                    return False
+                pose = self._get_latest_odom_pose(max_age=0.5)
+                if pose is None:
+                    logger.error("%s lost fresh odometry", label)
+                    return False
+                x_now, y_now, yaw_now = map(float, pose)
+                dx = x_now - start_x
+                dy = y_now - start_y
+                backward = -(dx * math.cos(start_yaw) + dy * math.sin(start_yaw))
+                lateral = abs(-dx * math.sin(start_yaw) + dy * math.cos(start_yaw))
+                yaw_error = abs(self._normalize_angle(yaw_now - start_yaw))
+                if backward >= distance:
+                    logger.info(
+                        "%s completed: backward=%.3f m lateral=%.3f m yaw=%.3f rad",
+                        label, backward, lateral, yaw_error)
+                    return True
+                if backward < -0.02 or lateral > 0.04 or yaw_error > 0.08:
+                    logger.error(
+                        "%s odometry departed escape corridor: backward=%.3f lateral=%.3f yaw=%.3f",
+                        label, backward, lateral, yaw_error)
+                    return False
+
+                remaining = distance - max(0.0, backward)
+                safe, reason, _ = self._queue_escape_backup_safety(remaining)
+                if not safe:
+                    logger.warning("%s stopped by sensor guard: %s", label, reason)
+                    return False
+
+                cmd = Twist()
+                cmd.linear.x = -speed
+                self.cmd_vel_pub.publish(cmd)
+                time.sleep(0.1)
+
+            logger.error("%s timed out before moving %.2f m", label, distance)
+            return False
+        finally:
+            self._stop_queue_escape_cmd()
+
+    def _stop_queue_escape_cmd(self):
+        for _ in range(3):
+            cmd = Twist()
+            self.cmd_vel_pub.publish(cmd)
+            time.sleep(0.05)
+
+    def _wait_for_new_queue_scan(self, previous_generation, timeout=1.0):
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while time.monotonic() < deadline:
+            with self._scan_lock:
+                generation = getattr(self, '_scan_generation', 0)
+                scan_time = getattr(self, '_last_scan_monotonic', 0.0)
+            if (
+                generation > previous_generation and
+                time.monotonic() - scan_time <= self.queue_stuck_backup_sensor_max_age
+            ):
+                return True
+            time.sleep(0.05)
+        return False
+
     def _queue_side_clearances(self):
         snapshot = self._queue_clearance_snapshot()
         if snapshot is None:
@@ -2132,6 +2328,89 @@ class NavigationTaskManager:
         with self._last_queue_summary_lock:
             return dict(self._last_queue_summary) if self._last_queue_summary else None
 
+    @staticmethod
+    def _is_queue_tf_health_error(reason):
+        reason = str(reason)
+        return reason.startswith("TF map->base_link") and (
+            "unavailable" in reason or "stale" in reason)
+
+    def _recover_queue_tf_health(self, context, initial_reason):
+        """Stop Nav2 and require stable TF before retrying the current segment."""
+        self.navigator.cancelTask()
+        msg = f"{context}: {initial_reason}"
+        if not self._is_queue_tf_health_error(initial_reason):
+            self._mark_pose_untrusted(msg)
+            logger.warning("Navigation cancelled because localization is unhealthy: %s", msg)
+            return self.TaskResult.FAILED
+
+        interval_sec = 0.5
+        max_checks = max(
+            1, int(math.ceil(self.queue_tf_recovery_timeout_sec / interval_sec)))
+        required_healthy = max(1, int(self.queue_tf_recovery_healthy_samples))
+        healthy_samples = 0
+        last_reason = initial_reason
+        logger.warning(
+            "%s; robot stopped. Waiting up to %.1fs for %d consecutive healthy TF samples.",
+            msg, self.queue_tf_recovery_timeout_sec, required_healthy)
+
+        for _ in range(max_checks):
+            if (
+                self._cancel_requested.is_set() or
+                self._get_state() == self.RobotState.CANCELLING
+            ):
+                return self.TaskResult.CANCELED
+            time.sleep(interval_sec)
+            if (
+                self._cancel_requested.is_set() or
+                self._get_state() == self.RobotState.CANCELLING
+            ):
+                return self.TaskResult.CANCELED
+
+            ok, reason = self._check_pose_health()
+            if ok:
+                healthy_samples += 1
+                if healthy_samples >= required_healthy:
+                    cancel_deadline = time.time() + max(
+                        0.0,
+                        float(getattr(
+                            self.server, 'queue_segment_action_idle_timeout', 3.0)))
+                    while (
+                        not self.navigator.isTaskComplete() and
+                        time.time() < cancel_deadline
+                    ):
+                        if (
+                            self._cancel_requested.is_set() or
+                            self._get_state() == self.RobotState.CANCELLING
+                        ):
+                            return self.TaskResult.CANCELED
+                        time.sleep(0.1)
+                    if not self.navigator.isTaskComplete():
+                        logger.error(
+                            "%s: TF recovered but the canceled Nav2 action did not settle; "
+                            "refusing to dispatch another goal.", context)
+                        return self.TaskResult.FAILED
+                    logger.info(
+                        "%s: TF recovered for %d consecutive samples; retrying current segment.",
+                        context, healthy_samples)
+                    return self.TaskResult.SUCCEEDED
+                continue
+
+            healthy_samples = 0
+            last_reason = reason
+            if not self._is_queue_tf_health_error(reason):
+                failure = f"{context}: {reason}"
+                self._mark_pose_untrusted(failure)
+                logger.warning(
+                    "Navigation cancelled because localization is unhealthy: %s", failure)
+                return self.TaskResult.FAILED
+
+        failure = f"{context}: {last_reason}"
+        self._mark_pose_untrusted(failure)
+        logger.warning(
+            "Navigation cancelled because TF did not recover within %.1fs: %s",
+            self.queue_tf_recovery_timeout_sec, failure)
+        return self.TaskResult.FAILED
+
     def _queue_skip_or_fail_segment(
             self, idx, total, waypoint, result, summary, consecutive_failures, reason):
         label = self._queue_waypoint_label(idx, waypoint)
@@ -2144,6 +2423,13 @@ class NavigationTaskManager:
             'reason': reason,
         }
         summary['failed'].append(failure)
+
+        if reason == "blocked_obstacle":
+            logger.error(
+                "Queue segment %d/%d %s is blocked after bounded spin/backup recovery; "
+                "stopping queue without skipping later waypoints.",
+                idx, total, label)
+            return False
 
         if not self.queue_continue_on_segment_failure:
             logger.error(
@@ -2169,7 +2455,8 @@ class NavigationTaskManager:
             idx, total, label, result)
         return True
 
-    def _run_queue_stuck_recovery(self, idx, total, attempt, recovery_count):
+    def _run_queue_stuck_recovery(
+            self, idx, total, attempt, recovery_count, allow_direct_backup=True):
         logger.warning(
             "Queue segment %d/%d attempt %d stuck for %.1fs; running recovery %d/%d.",
             idx,
@@ -2184,12 +2471,56 @@ class NavigationTaskManager:
             while not self.navigator.isTaskComplete() and time.time() < cancel_deadline:
                 time.sleep(0.1)
 
-            self.navigator.clearAllCostmaps()
-            time.sleep(0.2)
+            recovery_ok = False
+            direct_backup_attempted = False
+            if (
+                self.queue_stuck_backup_enabled and
+                not self._cancel_requested.is_set() and
+                self._get_state() != self.RobotState.CANCELLING
+            ):
+                logger.warning(
+                    "Queue segment %d/%d trying Nav2 backup %.2f m at %.3f m/s.",
+                    idx, total,
+                    self.queue_stuck_backup_distance,
+                    self.queue_stuck_backup_speed)
+                if self.navigator.backup(
+                    backup_dist=self.queue_stuck_backup_distance,
+                    backup_speed=self.queue_stuck_backup_speed,
+                    time_allowance=int(math.ceil(self.queue_stuck_backup_timeout))
+                ):
+                    backup_result = self._wait_current_task_result(
+                        f"queue_segment_{idx}_stuck_backup",
+                        timeout_sec=self.queue_stuck_backup_timeout,
+                        drift_recovery=False)
+                    recovery_ok = backup_result == self.TaskResult.SUCCEEDED
+                    logger.info(
+                        "Queue segment %d/%d Nav2 backup result: %s",
+                        idx, total, backup_result)
+                else:
+                    logger.warning(
+                        "Queue segment %d/%d Nav2 backup was rejected", idx, total)
 
-            spin_ok = False
-            spin_delta, spin_reason = self._queue_recovery_spin_delta(recovery_count)
-            if abs(spin_delta) > 0.0:
+                if (
+                    not recovery_ok and
+                    allow_direct_backup and
+                    self.queue_stuck_direct_backup_enabled and
+                    not self._cancel_requested.is_set() and
+                    self._get_state() != self.RobotState.CANCELLING
+                ):
+                    direct_backup_attempted = True
+                    recovery_ok = self._run_queue_direct_backup(
+                        self.queue_stuck_backup_distance,
+                        self.queue_stuck_backup_speed,
+                        f"Queue segment {idx}/{total} escape")
+
+            if not recovery_ok:
+                self.navigator.clearAllCostmaps()
+                time.sleep(0.2)
+                spin_delta, spin_reason = self._queue_recovery_spin_delta(recovery_count)
+            else:
+                spin_delta, spin_reason = 0.0, 'backup_succeeded'
+
+            if not recovery_ok and abs(spin_delta) > 0.0:
                 logger.info(
                     "Queue segment %d/%d recovery spin %.2f rad: %s",
                     idx, total, spin_delta, spin_reason)
@@ -2201,23 +2532,31 @@ class NavigationTaskManager:
                         f"queue_segment_{idx}_stuck_spin",
                         timeout_sec=self.queue_stuck_spin_timeout,
                         drift_recovery=False)
-                    spin_ok = spin_result == self.TaskResult.SUCCEEDED
+                    recovery_ok = spin_result == self.TaskResult.SUCCEEDED
                     logger.info(
                         "Queue segment %d/%d stuck spin result: %s",
                         idx, total, spin_result)
                 else:
                     logger.warning("Queue segment %d/%d stuck spin was rejected", idx, total)
 
+            with self._scan_lock:
+                previous_scan_generation = getattr(self, '_scan_generation', 0)
             self.navigator.clearAllCostmaps()
+            if recovery_ok and not self._wait_for_new_queue_scan(previous_scan_generation):
+                logger.error(
+                    "Queue segment %d/%d recovery succeeded but no fresh scan arrived after clearing.",
+                    idx, total)
+                recovery_ok = False
             time.sleep(max(0.0, self.queue_segment_retry_delay))
-            return spin_ok
+            return recovery_ok, direct_backup_attempted
         except Exception as e:
             logger.error("Queue segment %d/%d stuck recovery exception: %s", idx, total, e)
             try:
                 self.navigator.cancelTask()
             except Exception:
                 pass
-            return False
+            self._stop_queue_escape_cmd()
+            return False, False
 
     def _run_queue_waypoints_sequentially(self, waypoints, allow_structured=True):
         """Run queue goals one-by-one to avoid closed-loop paths confusing local control."""
@@ -2263,10 +2602,12 @@ class NavigationTaskManager:
             segment_result = self.TaskResult.FAILED
             stuck_recoveries_used = 0
             nav2_failure_recoveries_used = 0
+            direct_backup_used = False
             doorway_centering_used = 0
             recovery_retry_budget = 0
             attempt = 1
             segment_odom_baseline = None
+            segment_failure_reason = "segment navigation failed"
             while attempt <= self.queue_segment_max_attempts + recovery_retry_budget:
                 if not self._wait_queue_segment_idle(idx, total):
                     return self.TaskResult.CANCELED
@@ -2282,6 +2623,7 @@ class NavigationTaskManager:
                     lambda: self.navigator.goToPoseByPoint(x, y, theta))
                 stuck_recovery_ran = False
                 task_failed_by_stuck = False
+                tf_recovery_ran = False
 
                 if accepted is None:
                     return self.TaskResult.CANCELED
@@ -2296,8 +2638,17 @@ class NavigationTaskManager:
                         if self._get_state() == self.RobotState.CANCELLING:
                             self.navigator.cancelTask()
                             return self.TaskResult.CANCELED
-                        if not self._recover_from_pose_drift(f"queue_segment_{idx}_runtime"):
-                            return self.TaskResult.FAILED
+                        pose_ok, pose_reason = self._check_pose_health()
+                        if not pose_ok:
+                            recovery_result = self._recover_queue_tf_health(
+                                f"queue_segment_{idx}_runtime", pose_reason)
+                            if recovery_result == self.TaskResult.CANCELED:
+                                return self.TaskResult.CANCELED
+                            if recovery_result != self.TaskResult.SUCCEEDED:
+                                return self.TaskResult.FAILED
+                            segment_result = self.TaskResult.FAILED
+                            tf_recovery_ran = True
+                            break
                         if not self._maybe_correct_map_pose_from_wheel_odom(
                                 f"queue_segment_{idx}_odom_fusion", segment_odom_baseline):
                             return self.TaskResult.FAILED
@@ -2325,6 +2676,7 @@ class NavigationTaskManager:
                                 self.navigator.cancelTask()
                                 segment_result = self.TaskResult.FAILED
                                 task_failed_by_stuck = True
+                                segment_failure_reason = "blocked_obstacle"
                                 break
                             if doorway_centering_used < self.queue_doorway_centering_max_attempts:
                                 centering_ok = self._run_queue_doorway_centering_assist(
@@ -2337,14 +2689,19 @@ class NavigationTaskManager:
                                     stuck_recovery_ran = True
                                     break
                             stuck_recoveries_used += 1
-                            recovery_ok = self._run_queue_stuck_recovery(
-                                idx, total, attempt, stuck_recoveries_used)
+                            recovery_ok, direct_attempted = self._run_queue_stuck_recovery(
+                                idx, total, attempt, stuck_recoveries_used,
+                                allow_direct_backup=not direct_backup_used)
+                            direct_backup_used = direct_backup_used or direct_attempted
+                            if self._get_state() == self.RobotState.CANCELLING:
+                                return self.TaskResult.CANCELED
                             if not recovery_ok:
                                 logger.error(
                                     "Queue segment %d/%d stuck recovery did not succeed.",
                                     idx, total)
                                 segment_result = self.TaskResult.FAILED
                                 task_failed_by_stuck = True
+                                segment_failure_reason = "blocked_obstacle"
                                 break
                             recovery_retry_budget += 1
                             segment_result = self.TaskResult.FAILED
@@ -2352,11 +2709,24 @@ class NavigationTaskManager:
                             break
                         time.sleep(0.5)
 
-                    if not stuck_recovery_ran and not task_failed_by_stuck:
+                    if (
+                        not stuck_recovery_ran and
+                        not task_failed_by_stuck and
+                        not tf_recovery_ran
+                    ):
                         segment_result = self.navigator.getResult()
                         logger.info(
                             "Queue segment %d/%d attempt %d/%d finished: %s",
                             idx, total, attempt, max_attempts_for_log, segment_result)
+
+                if tf_recovery_ran:
+                    attempt += 1
+                    if attempt > self.queue_segment_max_attempts:
+                        logger.error(
+                            "Queue segment %d/%d TF recovered, but segment retry budget %d is exhausted.",
+                            idx, total, self.queue_segment_max_attempts)
+                        break
+                    continue
 
                 if stuck_recovery_ran:
                     attempt += 1
@@ -2366,6 +2736,8 @@ class NavigationTaskManager:
                     break
                 if segment_result == self.TaskResult.CANCELED:
                     return self.TaskResult.CANCELED
+                if task_failed_by_stuck and segment_failure_reason == "blocked_obstacle":
+                    break
 
                 elapsed = time.time() - segment_started_at
                 path_available = self._queue_target_has_path(x, y, theta)
@@ -2393,16 +2765,22 @@ class NavigationTaskManager:
                             recovery_retry_budget += 1
                             attempt += 1
                             continue
-                    recovery_ok = self._run_queue_stuck_recovery(
-                        idx, total, attempt, nav2_failure_recoveries_used)
+                    recovery_ok, direct_attempted = self._run_queue_stuck_recovery(
+                        idx, total, attempt, nav2_failure_recoveries_used,
+                        allow_direct_backup=not direct_backup_used)
+                    direct_backup_used = direct_backup_used or direct_attempted
+                    if self._get_state() == self.RobotState.CANCELLING:
+                        return self.TaskResult.CANCELED
                     if recovery_ok:
                         recovery_retry_budget += 1
                         attempt += 1
                         continue
                     logger.warning(
                         "Queue segment %d/%d Nav2-failure recovery did not complete; "
-                        "falling back to normal segment failure handling.",
+                        "stopping queue as blocked_obstacle.",
                         idx, total)
+                    segment_failure_reason = "blocked_obstacle"
+                    break
 
                 can_retry = (
                     attempt < self.queue_segment_max_attempts and
@@ -2423,7 +2801,7 @@ class NavigationTaskManager:
                 consecutive_failures += 1
                 if self._queue_skip_or_fail_segment(
                         idx, total, waypoint, segment_result, summary,
-                        consecutive_failures, "segment navigation failed"):
+                        consecutive_failures, segment_failure_reason):
                     self._set_last_queue_summary(summary)
                     continue
                 summary['status'] = 'failed'

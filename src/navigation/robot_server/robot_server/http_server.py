@@ -162,6 +162,10 @@ QUEUE_SEGMENT_REFINE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_REFINE_
 QUEUE_SEGMENT_SETTLE_SEC = float(os.environ.get("ROBOT_QUEUE_SEGMENT_SETTLE_SEC", "1.2"))
 QUEUE_SEGMENT_ACTION_IDLE_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_SEGMENT_ACTION_IDLE_TIMEOUT", "3.0"))
 QUEUE_SEGMENT_MAX_ATTEMPTS = int(os.environ.get("ROBOT_QUEUE_SEGMENT_MAX_ATTEMPTS", "3"))
+QUEUE_TF_RECOVERY_TIMEOUT_SEC = float(
+    os.environ.get("ROBOT_QUEUE_TF_RECOVERY_TIMEOUT_SEC", "5.0"))
+QUEUE_TF_RECOVERY_HEALTHY_SAMPLES = int(
+    os.environ.get("ROBOT_QUEUE_TF_RECOVERY_HEALTHY_SAMPLES", "3"))
 QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW = float(os.environ.get("ROBOT_QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW", "3.0"))
 QUEUE_SEGMENT_RETRY_DELAY = float(os.environ.get("ROBOT_QUEUE_SEGMENT_RETRY_DELAY", "1.5"))
 # Queue segment finalize: aligned with Nav2 (~0.15m) and cmd_vel yaw settle in logs.
@@ -199,6 +203,20 @@ QUEUE_STUCK_GOAL_DISTANCE_SKIP = float(os.environ.get("ROBOT_QUEUE_STUCK_GOAL_DI
 QUEUE_STUCK_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_STUCK_MAX_RECOVERIES", "4"))
 QUEUE_STUCK_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_DIST", "0.18"))
 QUEUE_STUCK_SPIN_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_TIMEOUT", "12.0"))
+QUEUE_STUCK_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_BACKUP_ENABLED", "true")
+QUEUE_STUCK_BACKUP_DISTANCE = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DISTANCE", "0.20"))
+QUEUE_STUCK_BACKUP_SPEED = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.035"))
+QUEUE_STUCK_BACKUP_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "10.0"))
+QUEUE_STUCK_DIRECT_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_DIRECT_BACKUP_ENABLED", "true")
+QUEUE_STUCK_BACKUP_REAR_X = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_REAR_X", "-0.24223"))
+QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING = float(
+    os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING", "0.055"))
+QUEUE_STUCK_BACKUP_SAFETY_MARGIN = float(
+    os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SAFETY_MARGIN", "0.03"))
+QUEUE_STUCK_BACKUP_SENSOR_MAX_AGE = float(
+    os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SENSOR_MAX_AGE", "0.35"))
+QUEUE_STUCK_BACKUP_PRECHECK_SAMPLES = int(
+    os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_PRECHECK_SAMPLES", "3"))
 QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND = float(os.environ.get("ROBOT_QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND", "0.04"))
 QUEUE_STUCK_SCAN_MAX_AGE = float(os.environ.get("ROBOT_QUEUE_STUCK_SCAN_MAX_AGE", "0.6"))
 QUEUE_STUCK_LASER_OFFSET_X = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_X", "0.29374"))
@@ -302,7 +320,7 @@ SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE = max(
     float(os.environ.get(
         "ROBOT_SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE", "0.50")))
 LOCALIZATION_SWITCH_SETTLE_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_SETTLE_SEC", "2.0"))
-POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "1.20"))
+POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "2.0"))
 POSE_HEALTH_MAP_MARGIN_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAP_MARGIN_M", "0.20"))
 POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "0.75"))
 POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "1.2"))
@@ -441,6 +459,8 @@ class NavigationServer:
         self._scan_lock = threading.Lock()
         self._last_scan = None
         self._last_scan_time = 0.0
+        self._last_scan_monotonic = 0.0
+        self._scan_generation = 0
         self.require_depth_obstacles = REQUIRE_DEPTH_OBSTACLES
         self._depth_status_lock = threading.Lock()
         self._depth_status = None
@@ -519,6 +539,9 @@ class NavigationServer:
         self.queue_segment_settle_sec = QUEUE_SEGMENT_SETTLE_SEC
         self.queue_segment_action_idle_timeout = QUEUE_SEGMENT_ACTION_IDLE_TIMEOUT
         self.queue_segment_max_attempts = max(1, QUEUE_SEGMENT_MAX_ATTEMPTS)
+        self.queue_tf_recovery_timeout_sec = max(0.5, QUEUE_TF_RECOVERY_TIMEOUT_SEC)
+        self.queue_tf_recovery_healthy_samples = max(
+            1, QUEUE_TF_RECOVERY_HEALTHY_SAMPLES)
         self.queue_segment_early_failure_retry_window = QUEUE_SEGMENT_EARLY_FAILURE_RETRY_WINDOW
         self.queue_segment_retry_delay = QUEUE_SEGMENT_RETRY_DELAY
         self.queue_segment_arrival_tolerance = max(0.02, QUEUE_SEGMENT_ARRIVAL_TOLERANCE)
@@ -575,6 +598,23 @@ class NavigationServer:
         self.queue_stuck_max_recoveries = max(0, QUEUE_STUCK_MAX_RECOVERIES)
         self.queue_stuck_spin_dist = max(0.0, QUEUE_STUCK_SPIN_DIST)
         self.queue_stuck_spin_timeout = max(1.0, QUEUE_STUCK_SPIN_TIMEOUT)
+        self.queue_stuck_backup_enabled = QUEUE_STUCK_BACKUP_ENABLED
+        self.queue_stuck_backup_distance = max(
+            0.05, min(0.30, QUEUE_STUCK_BACKUP_DISTANCE))
+        self.queue_stuck_backup_speed = max(
+            0.01, min(0.05, QUEUE_STUCK_BACKUP_SPEED))
+        self.queue_stuck_backup_timeout = max(
+            1.0, min(30.0, QUEUE_STUCK_BACKUP_TIMEOUT))
+        self.queue_stuck_direct_backup_enabled = QUEUE_STUCK_DIRECT_BACKUP_ENABLED
+        self.queue_stuck_backup_rear_x = min(-0.05, QUEUE_STUCK_BACKUP_REAR_X)
+        self.queue_stuck_backup_footprint_padding = max(
+            0.0, min(0.15, QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING))
+        self.queue_stuck_backup_safety_margin = max(
+            0.0, min(0.10, QUEUE_STUCK_BACKUP_SAFETY_MARGIN))
+        self.queue_stuck_backup_sensor_max_age = max(
+            0.10, min(1.0, QUEUE_STUCK_BACKUP_SENSOR_MAX_AGE))
+        self.queue_stuck_backup_precheck_samples = max(
+            1, min(5, QUEUE_STUCK_BACKUP_PRECHECK_SAMPLES))
         self.queue_stuck_side_clearance_deadband = max(0.0, QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND)
         self.queue_stuck_scan_max_age = max(0.05, QUEUE_STUCK_SCAN_MAX_AGE)
         self.queue_stuck_laser_offset_x = QUEUE_STUCK_LASER_OFFSET_X
@@ -2139,6 +2179,8 @@ class NavigationServer:
         with self._scan_lock:
             self._last_scan = msg
             self._last_scan_time = time.time()
+            self._last_scan_monotonic = time.monotonic()
+            self._scan_generation += 1
 
     def _cmd_vel_callback(self, msg):
         linear = float(msg.linear.x)

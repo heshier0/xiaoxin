@@ -26,7 +26,6 @@
 
 	  <Sequence name="ControllerRecovery">
             <ClearEntireCostmap name="ClearLocalCostmap-Controller" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Controller" service_name="global_costmap/clear_entirely_global_costmap"/>
 	    <Fallback name="EarlySmallSpin">
 	      <Spin spin_dist="0.20"/>
 	      <Spin spin_dist="-0.20"/>
@@ -42,9 +41,8 @@
 	
         <RoundRobin name="RecoveryActions">
 
-          <Sequence name="ClearBothCostmaps">
+          <Sequence name="ClearLocalCostmap">
             <ClearEntireCostmap name="ClearLocalCostmap-Recovery" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-Recovery" service_name="global_costmap/clear_entirely_global_costmap"/>
 	    <Wait wait_duration="0.2" />
           </Sequence>
 

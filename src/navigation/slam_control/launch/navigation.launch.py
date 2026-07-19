@@ -145,19 +145,23 @@ def generate_launch_description():
         description='log level')
     declare_nav2_cpu_affinity_cmd = DeclareLaunchArgument(
         'nav2_cpu_affinity',
-        default_value='1-2',
-        description='CPU affinity for the multithreaded Nav2 component container.')
+        default_value='0-2',
+        description=(
+            'CPU affinity for the multithreaded Nav2 component container; '
+            'kept separate from collision_monitor and Cartographer.'))
     declare_collision_monitor_cpu_affinity_cmd = DeclareLaunchArgument(
         'collision_monitor_cpu_affinity',
         default_value='3',
         description='CPU affinity for collision_monitor.')
     declare_rotation_safety_cpu_affinity_cmd = DeclareLaunchArgument(
         'rotation_safety_cpu_affinity',
-        default_value='4',
-        description='CPU affinity for rotation_safety_filter.')
+        default_value='5',
+        description=(
+            'CPU affinity for rotation_safety_filter; avoids '
+            'Cartographer CPU 4.'))
     declare_auto_docking_cpu_affinity_cmd = DeclareLaunchArgument(
         'auto_docking_cpu_affinity',
-        default_value='4',
+        default_value='5',
         description='CPU affinity for the mostly idle auto_docking_node.')
 
     # sim 模式下启动一个假的里程计节点

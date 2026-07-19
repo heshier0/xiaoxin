@@ -14,6 +14,9 @@ DEPTH_PARAMS_FILE = (
 NAVIGATION_LAUNCH_FILE = (
     REPO_ROOT / "src/navigation/slam_control/launch/navigation.launch.py"
 )
+LOCALIZATION_LAUNCH_FILE = (
+    REPO_ROOT / "src/navigation/slam_control/launch/localization.launch.py"
+)
 HTTP_SERVER_FILE = REPO_ROOT / "src/navigation/robot_server/robot_server/http_server.py"
 OPEN_SERVER_FILE = REPO_ROOT / "src/navigation/robot_server/robot_server/open_server.py"
 DEPTH_CHECK_SCRIPT = REPO_ROOT / "tools/check_depth_obstacle_pipeline.sh"
@@ -105,10 +108,39 @@ def test_packaged_navigation_bts_never_auto_backup():
         assert ET.parse(path).find(".//BackUp") is None, path.name
 
 
-def test_queue_stuck_recovery_never_auto_backs_up():
-    text = NAVIGATION_TASK_MANAGER_FILE.read_text(encoding="utf-8")
+def test_queue_stuck_recovery_uses_bounded_slow_backup():
+    server_text = HTTP_SERVER_FILE.read_text(encoding="utf-8")
+    manager_text = NAVIGATION_TASK_MANAGER_FILE.read_text(encoding="utf-8")
 
-    assert "self.navigator.backup(" not in text
+    assert '_env_flag("ROBOT_QUEUE_STUCK_BACKUP_ENABLED", "true")' in server_text
+    assert 'os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DISTANCE", "0.20")' in server_text
+    assert 'os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.035")' in server_text
+    assert 'os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "10.0")' in server_text
+    assert "0.05, min(0.30, QUEUE_STUCK_BACKUP_DISTANCE)" in server_text
+    assert "0.01, min(0.05, QUEUE_STUCK_BACKUP_SPEED)" in server_text
+    assert "1.0, min(30.0, QUEUE_STUCK_BACKUP_TIMEOUT)" in server_text
+    assert "self.navigator.backup(" in manager_text
+    assert "backup_dist=self.queue_stuck_backup_distance" in manager_text
+    assert "backup_speed=self.queue_stuck_backup_speed" in manager_text
+    assert 'ROBOT_QUEUE_STUCK_DIRECT_BACKUP_ENABLED", "true"' in server_text
+    assert "def _queue_escape_backup_safety(" in manager_text
+    assert "coverage < 6.0" in manager_text
+    assert "self.cmd_vel_pub.publish(cmd)" in manager_text
+
+
+def test_single_navigation_preserves_global_obstacles_during_controller_recovery():
+    tree = ET.parse(BT_DIR / "single.xml")
+    controller_recovery = tree.find(".//Sequence[@name='ControllerRecovery']")
+    assert controller_recovery is not None
+    assert not any(
+        node.attrib.get("service_name") ==
+        "global_costmap/clear_entirely_global_costmap"
+        for node in controller_recovery.findall("./ClearEntireCostmap")
+    )
+    assert tree.find(
+        ".//Sequence[@name='PlannerRecovery']/ClearEntireCostmap"
+        "[@service_name='global_costmap/clear_entirely_global_costmap']"
+    ) is not None
 
 
 def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
@@ -188,18 +220,30 @@ def test_navigation_launch_uses_depth_params_only_when_explicitly_enabled():
     assert "nav2_params_depth_obstacles.yaml" in text
 
 
-def test_navigation_processes_are_split_across_high_performance_cores():
+def test_navigation_cpu_affinities_reserve_three_cores_for_nav2():
     text = NAVIGATION_LAUNCH_FILE.read_text(encoding="utf-8")
 
     expected_defaults = {
-        "nav2_cpu_affinity": "1-2",
+        "nav2_cpu_affinity": "0-2",
         "collision_monitor_cpu_affinity": "3",
-        "rotation_safety_cpu_affinity": "4",
-        "auto_docking_cpu_affinity": "4",
+        "rotation_safety_cpu_affinity": "5",
+        "auto_docking_cpu_affinity": "5",
     }
     for name, default in expected_defaults.items():
         assert f"'{name}',\n        default_value='{default}'" in text
         assert f"prefix=['taskset -c ', {name}]" in text
+
+    assert len({0, 1, 2}) >= 3
+    assert {0, 1, 2}.isdisjoint({3, 4, 6})
+
+
+def test_cartographer_defaults_to_two_cpu_cores():
+    text = LOCALIZATION_LAUNCH_FILE.read_text(encoding="utf-8")
+
+    assert "LaunchConfiguration('cpu_affinity', default='4,6')" in text
+    assert "'cpu_affinity',\n            default_value='4,6'" in text
+    assert "high-performance CPU 4 plus lightly loaded CPU 6" in text
+    assert "prefix=['taskset -c ', cpu_affinity]" in text
 
 
 def test_depth_pipeline_health_check_covers_topic_tf_and_costmap():

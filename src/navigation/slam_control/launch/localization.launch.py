@@ -25,7 +25,7 @@ from slam_control.site_paths import default_cartographer_map_prefix
 
 def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time', default='false')
-    cpu_affinity = LaunchConfiguration('cpu_affinity', default='4')
+    cpu_affinity = LaunchConfiguration('cpu_affinity', default='4,6')
     wheel_ekf_cpu_affinity = LaunchConfiguration('wheel_ekf_cpu_affinity', default='1')
     wheel_base_m = LaunchConfiguration('wheel_base_m', default='0.298')
     foot_state_topic = LaunchConfiguration('foot_state_topic', default='/foot_state')
@@ -122,8 +122,12 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'cpu_affinity',
-            default_value='4',
-            description='CPU affinity for Cartographer; CPU1-4 are high-performance cores on the robot.'),
+            default_value='4,6',
+            description=(
+                'CPU affinity for Cartographer; defaults to primary '
+                'high-performance CPU 4 plus lightly loaded CPU 6 so '
+                'constraint building does not delay TF publication.'),
+        ),
         DeclareLaunchArgument(
             'wheel_ekf_cpu_affinity',
             default_value='1',
