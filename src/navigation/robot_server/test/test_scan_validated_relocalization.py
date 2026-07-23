@@ -95,7 +95,8 @@ def test_post_goal_anchor_is_safe_by_default_and_transactional():
             'def _apply_scan_validated_post_goal_pose', 1)[0]
     assert '_set_manual_relocalization_required(True' not in rollback_body
     assert rollback_body.count(
-        '_set_manual_relocalization_required(False, reason)') == 4
+        '_set_manual_relocalization_required(False, reason)') == 1
+    assert rollback_body.count('return _fail_current_rollback(') == 5
     assert 'return None if self._rollback_post_goal_relocalization' not in apply_body
     apply_entry = text.split(
         'def _apply_scan_validated_post_goal_pose(self,', 1)[1].split(
@@ -130,17 +131,28 @@ def test_map_editor_polls_latest_scan_instead_of_streaming_backlog():
     assert 'def _handle_get_current_scan' in server_text
     assert 'def _poll_laser_scan' in editor
     assert "'/scan', 'sensor_msgs/LaserScan'" not in editor
+    assert "result.get('status') == 'pending'" in editor
+    assert '位置误差不超过10厘米' in editor
+    assert '方向误差不超过45度' in editor
 
 
-def test_cartographer_and_server_share_the_same_anchor_safety_limits():
+def test_manual_candidate_floor_does_not_relax_automatic_acceptance():
     text = POSE_GRAPH_2D.read_text(encoding='utf-8')
+    server = HTTP_SERVER.read_text(encoding='utf-8')
 
+    assert 'kMinInitialRelocalizationCandidateScore = 0.40' in text
     assert 'kMinInitialRelocalizationScoreFloor = 0.62' in text
     assert 'kMinNontrivialInitialRelocalizationScore = 0.65' in text
     assert 'kMaxAcceptedCorrectionDistance = 0.50' in text
     assert 'kMaxAcceptedCorrectionYaw = 0.30' in text
     assert 'kMinScoreImprovement = 0.03' in text
+    assert 'kMinInitialRelocalizationCandidateScore,\n      &score' in text
     assert 'report_result(matched, accepted' in text
+    assert 'ROBOT_MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE", "0.40"' in server
+    assert 'ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE", "0.10"' in server
+    assert 'ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW", "0.7853981634"' in server
+    assert 'self.manual_relocalization_max_correction_distance = min(' in server
+    assert 'self.manual_relocalization_max_correction_yaw = min(' in server
 
 
 def test_stale_relocalization_workers_cannot_commit_trusted_pose():
@@ -151,6 +163,8 @@ def test_stale_relocalization_workers_cannot_commit_trusted_pose():
     manual_body = text.split(
         'def _apply_manual_initial_pose_locked', 1)[1].split(
             'def _cache_reported_pose', 1)[0]
+    manual_apply_body = manual_body.split(
+        'def _rollback_manual_initial_pose', 1)[0]
     manual_handler = text.split(
         'def _handle_set_initial_pose', 1)[1].split(
             'def _handle_get_nav_state', 1)[0]
@@ -179,23 +193,29 @@ def test_stale_relocalization_workers_cannot_commit_trusted_pose():
         'if commit_generation == self._current_localization_generation():'
         in switch_body
     )
-    assert manual_body.rindex(
-        'commit_generation != self._current_localization_generation()') < manual_body.rindex(
+    assert manual_apply_body.rindex(
+        'commit_generation != self._current_localization_generation()') < manual_apply_body.rindex(
         '_commit_navigation_localization_ready(')
-    assert manual_body.rindex(
-        '_commit_navigation_localization_ready(') < manual_body.rindex(
+    assert manual_apply_body.rindex(
+        '_commit_navigation_localization_ready(') < manual_apply_body.rindex(
         '_set_manual_relocalization_required(')
-    assert manual_body.index(
-        '_publish_initial_pose_and_wait_status(') < manual_body.index(
+    assert manual_apply_body.index(
+        '_publish_initial_pose_and_wait_status(') < manual_apply_body.index(
             '_commit_navigation_localization_ready(')
-    assert manual_body.index(
-        '_scan_relocalization_seed_pose_ok(') < manual_body.index(
-            '_commit_navigation_localization_ready(')
-    assert manual_body.index(
-        '_commit_navigation_localization_ready(') < manual_body.index(
+    assert '_scan_relocalization_seed_pose_ok(' not in manual_apply_body
+    assert manual_apply_body.count(
+        '_publish_initial_pose_and_wait_status(') == 2
+    assert '_manual_relocalization_candidate_ok(' in manual_apply_body
+    assert '_manual_relocalization_within_tolerance(' in manual_apply_body
+    assert '_rollback_manual_initial_pose(' in manual_apply_body
+    assert '_manual_relocalization_candidate_ok(' not in switch_body
+    assert manual_apply_body.index(
+        '_commit_navigation_localization_ready(') < manual_apply_body.index(
             '_save_pose_to_file(')
-    assert 'generation=commit_generation' in manual_body
+    assert 'generation=commit_generation' in manual_apply_body
     assert '_save_pose_to_file(' not in manual_handler
+    assert '"status": "pending"' not in manual_handler
+    assert "'status': 'pending'" in manual_handler
     assert restore_body.index(
         '_publish_initial_pose_and_wait_status(') < restore_body.index(
             '_switch_to_navigation_localization_if_needed(')
@@ -221,6 +241,11 @@ def test_stale_relocalization_workers_cannot_commit_trusted_pose():
     assert 'not self._navigation_localization_ready.is_set()' in save_body
     assert 'not self._pose_trusted.is_set()' in save_body
     assert 'os.replace(temporary_file, POSE_SAVE_FILE)' in save_body
+    rollback_body = text.split(
+        'def _rollback_post_goal_relocalization', 1)[1].split(
+            'def _apply_scan_validated_post_goal_pose', 1)[0]
+    assert 'generation=generation' in rollback_body
+    assert 'with self._localization_generation_lock:' in rollback_body
 
 
 def test_continuous_constraints_accept_accurate_predictions_and_gate_moves():

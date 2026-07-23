@@ -1454,8 +1454,18 @@ class MapEditor(QMainWindow):
             }
             response = requests.post(url, json=payload, timeout=5)
             if response.status_code == 200:
-                self.statusBar().showMessage(f"初始位姿设定成功: x={x:.2f}, y={y:.2f}, theta={theta:.2f}")
-                QMessageBox.information(self, "成功", "初始位姿已设定。")
+                result = response.json()
+                if result.get('status') == 'pending':
+                    self.statusBar().showMessage(
+                        "重定位请求已提交，正在进行扫描匹配验证")
+                    QMessageBox.information(
+                        self, "验证中",
+                        "重定位请求已提交。仅位置误差不超过10厘米、"
+                        "方向误差不超过45度的匹配结果会生效。")
+                else:
+                    self.statusBar().showMessage(
+                        f"初始位姿设定成功: x={x:.2f}, y={y:.2f}, theta={theta:.2f}")
+                    QMessageBox.information(self, "成功", "初始位姿已设定。")
             else:
                 QMessageBox.warning(self, "失败", f"设定初始位姿失败: {response.text}")
         except Exception as e:

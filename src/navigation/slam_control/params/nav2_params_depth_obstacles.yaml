@@ -456,7 +456,7 @@ velocity_smoother:
     # 须 ≥ RPP desired_linear_vel；略留角速度余量
     max_velocity: [0.28, 0.0, 0.52]        # 最大速度 [vx, vy, w]（m/s, m/s, rad/s）
     # 历史：min_velocity: [0.0, 0.0, -0.3]
-    min_velocity: [0.0, 0.0, -0.5]       # 最小速度（含倒车、反转）
+    min_velocity: [-0.05, 0.0, -0.5]     # 允许低速倒车恢复与反向旋转
     # 历史：max_accel: [0.5, 0.0, 0.5]
     max_accel: [0.45, 0.0, 0.90]           # 最大加速度
     # 历史：max_decel: [-0.5, 0.0, -0.5]

@@ -128,6 +128,16 @@ def test_queue_stuck_recovery_uses_bounded_slow_backup():
     assert "self.cmd_vel_pub.publish(cmd)" in manager_text
 
 
+def test_velocity_smoother_preserves_the_guarded_reverse_command():
+    for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
+        with params_file.open("r", encoding="utf-8") as stream:
+            params = yaml.safe_load(stream)
+        min_velocity = params["velocity_smoother"]["ros__parameters"][
+            "min_velocity"
+        ]
+        assert min_velocity[0] <= -0.05
+
+
 def test_single_navigation_preserves_global_obstacles_during_controller_recovery():
     tree = ET.parse(BT_DIR / "single.xml")
     controller_recovery = tree.find(".//Sequence[@name='ControllerRecovery']")

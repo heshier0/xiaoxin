@@ -306,8 +306,10 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
     return origin_pose;
   }
 
-  // Dedicated thresholds for first-scan relocalization (not loop-closure
-  // min_score). Only negligible corrections may use the lower matcher floor.
+  // Expose the same 0.40-quality candidate used by the 8816d89 map-edit
+  // workflow.  Only the HTTP manual path consumes rejected candidates; the
+  // strict automatic acceptance gates below remain unchanged.
+  constexpr double kMinInitialRelocalizationCandidateScore = 0.40;
   constexpr double kMinInitialRelocalizationScoreFloor = 0.62;
   constexpr double kMinNontrivialInitialRelocalizationScore = 0.65;
   constexpr double kMinScoreImprovement = 0.03;
@@ -335,7 +337,7 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
   const bool matched = fast_matcher.Match(
       origin_pose_2d,
       constant_data->filtered_gravity_aligned_point_cloud,
-      min_initial_relocalization_score,
+      kMinInitialRelocalizationCandidateScore,
       &score,
       &pose_estimate);
 
@@ -378,6 +380,8 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
 
   LOG(WARNING) << "Rejected initial local relocalization pose: matched="
                << matched << ", score=" << score
+               << ", candidate_floor="
+               << kMinInitialRelocalizationCandidateScore
                << ", matcher_floor=" << min_initial_relocalization_score
                << ", nontrivial_min_score="
                << kMinNontrivialInitialRelocalizationScore
