@@ -915,6 +915,26 @@ void ControllerServer::computeAndPublishVelocity()
       }
   }
 
+  if (generic_realtime_avoidance_only_) {
+    // In generic mode obstacle handling belongs to RPP + the costmaps. Avoid
+    // scanning and classifying the same LaserScan again in this downstream
+    // server: that result was ignored and consumed part of the 15 Hz budget.
+    scene_mode_ = SCENE_OPEN;
+    scene_progress_pose_valid_ = false;
+    doorway_centerline_mode_active_ = false;
+    doorway_centerline_heading_ = 0.0;
+    doorway_transit_active_ = false;
+    doorway_transit_heading_ = 0.0;
+    setDoorwayTransitCollisionAllowance(false);
+    doorway_escape_phase_ = 0;
+    doorway_escape_direction_ = 0;
+    if (!progress_ok) {
+      throw nav2_core::PlannerException("Failed to make progress");
+    }
+    publishVelocity(cmd_vel_2d);
+    return;
+  }
+
   auto rear_clear_for_backup = [&]() {
     std::lock_guard<std::mutex> lock(ultrasonic_mutex_);
     if (latest_ultrasonic_ == nullptr || latest_ultrasonic_->data.size() < 5) {
@@ -1288,24 +1308,6 @@ void ControllerServer::computeAndPublishVelocity()
       min_right_clearance < SIDE_CENTERING_DISTANCE;
     const bool side_close = left_close || right_close;
 
-    if (generic_realtime_avoidance_only_) {
-      // Obstacle avoidance belongs to the controller and local costmap. The
-      // downstream collision monitor remains the final slowdown/stop layer.
-      scene_mode_ = SCENE_OPEN;
-      scene_progress_pose_valid_ = false;
-      doorway_centerline_mode_active_ = false;
-      doorway_centerline_heading_ = 0.0;
-      doorway_transit_active_ = false;
-      doorway_transit_heading_ = 0.0;
-      setDoorwayTransitCollisionAllowance(false);
-      doorway_escape_phase_ = 0;
-      doorway_escape_direction_ = 0;
-      if (!progress_ok) {
-        throw nav2_core::PlannerException("Failed to make progress");
-      }
-      publishVelocity(cmd_vel_2d);
-      return;
-    }
     const bool escape_cooldown_active = current_time < doorway_escape_cooldown_until_;
     const double front_path_clearance = std::isfinite(min_front_path_clearance) ?
       min_front_path_clearance : 10.0;

@@ -67,3 +67,6 @@ def test_depth_filter_reports_false_obstacle_geometry_and_clusters_points():
     assert 'max_input_points_per_frame' in text
     assert 'min_cluster_raw_points' in text
     assert 'min_cluster_voxels' in text
+    assert 'source_rotation_correction_degrees' in text
+    assert 'corrected_x' in text
+    assert 'corrected_y' in text

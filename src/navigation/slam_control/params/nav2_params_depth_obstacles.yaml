@@ -284,7 +284,7 @@ global_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint
       footprint_padding: 0.055             # 与局部及旋转安全外廓一致
  
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]  # 图层插件列表
+      plugins: ["static_layer", "obstacle_layer", "depth_obstacle_layer", "inflation_layer"]  # 图层插件列表
      
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"  # 静态地图层
@@ -307,6 +307,28 @@ global_costmap:
           raytrace_min_range: 0.05         # 射线清除最小距离（米）
           observation_persistence: 0.35     # 观测保留时间（秒）
           expected_update_rate: 0.20
+
+      # 将 lower 深度障碍同时送入全局规划。RPP 只负责沿路径控制，只有
+      # SmacPlanner 看见动态障碍后，才可能规划出绕过人的新路径。
+      # 全局地图只需二维占据标记，使用 ObstacleLayer 避免第二套体素计算。
+      depth_obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        footprint_clearing_enabled: True
+        observation_sources: depth_points
+        depth_points:
+          topic: /depth_obstacles/points
+          data_type: "PointCloud2"
+          marking: True
+          clearing: True
+          obstacle_min_range: 0.45
+          obstacle_max_range: 2.2
+          raytrace_min_range: 0.0
+          raytrace_max_range: 2.5
+          min_obstacle_height: 0.12
+          max_obstacle_height: 1.2
+          expected_update_rate: 0.0
+          observation_persistence: 0.50
 
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"  # 膨胀层

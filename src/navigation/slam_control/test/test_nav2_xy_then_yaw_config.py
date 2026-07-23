@@ -75,7 +75,7 @@ def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
         )
 
 
-def test_regular_navigation_uses_early_bidirectional_spin_recovery():
+def test_regular_navigation_waits_for_replan_without_erasing_obstacle():
     for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
         with params_file.open("r", encoding="utf-8") as stream:
             params = yaml.safe_load(stream)
@@ -86,20 +86,11 @@ def test_regular_navigation_uses_early_bidirectional_spin_recovery():
         recovery = tree.find(".//Sequence[@name='ControllerRecovery']")
         assert recovery is not None
         assert recovery.find("./BackUp") is None
-
-        spin_fallback = recovery.find("./Fallback[@name='EarlySmallSpin']")
-        assert spin_fallback is not None
-        assert [node.attrib.get("spin_dist") for node in spin_fallback.findall("./Spin")] == [
-            "0.20",
-            "-0.20",
-        ]
-
-        children = list(recovery)
-        spin_index = children.index(spin_fallback)
-        assert children[spin_index + 1].tag == "ClearEntireCostmap"
-        assert children[spin_index + 1].attrib["service_name"] == (
-            "local_costmap/clear_entirely_local_costmap"
-        )
+        assert recovery.find(".//Spin") is None
+        assert recovery.find(".//ClearEntireCostmap") is None
+        wait = recovery.find("./Wait")
+        assert wait is not None
+        assert wait.attrib["wait_duration"] == "1.0"
         assert tree.find(".//BackUp") is None
 
 
@@ -221,6 +212,18 @@ def test_opt_in_depth_costmap_is_non_blocking():
     assert depth["depth_points"]["clearing"] is True
     assert depth["depth_points"]["expected_update_rate"] == 0.0
 
+    global_costmap = params["global_costmap"]["global_costmap"]["ros__parameters"]
+    assert global_costmap["plugins"] == [
+        "static_layer",
+        "obstacle_layer",
+        "depth_obstacle_layer",
+        "inflation_layer",
+    ]
+    global_depth = global_costmap["depth_obstacle_layer"]
+    assert global_depth["plugin"] == "nav2_costmap_2d::ObstacleLayer"
+    assert global_depth["depth_points"]["topic"] == "/depth_obstacles/points"
+    assert global_depth["depth_points"]["observation_persistence"] == 0.50
+
 
 def test_navigation_launch_uses_depth_params_only_when_explicitly_enabled():
     text = NAVIGATION_LAUNCH_FILE.read_text(encoding="utf-8")
@@ -322,6 +325,17 @@ def test_controller_server_does_not_override_nav2_for_ordinary_obstacles():
     branch = branch.split("scene_mode_ = SCENE_OPEN;", 1)[0]
 
     assert "publishZeroVelocity()" not in branch
+
+
+def test_generic_avoidance_skips_unused_scan_scene_classification():
+    text = CONTROLLER_SERVER_FILE.read_text(encoding="utf-8")
+
+    generic_branch = text.index("if (generic_realtime_avoidance_only_) {")
+    scan_processing = text.index(
+        "std::lock_guard<std::mutex> lock(scan_mutex_);",
+        generic_branch,
+    )
+    assert generic_branch < scan_processing
 
 
 def test_rpp_can_disable_terminal_goal_rotation_independently():

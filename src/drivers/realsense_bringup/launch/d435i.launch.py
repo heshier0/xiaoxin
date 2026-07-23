@@ -213,6 +213,13 @@ def _realsense_include(camera_cfg, usb_port_override=None, serial_no=None):
 def _depth_obstacle_filter_parameters(camera_cfg):
     params = dict(camera_cfg['depth_obstacle_filter'])
     params.pop('enabled', None)
+    realsense = camera_cfg.get('realsense', {})
+    rotation = (
+        float(realsense.get('rotation_filter.rotation', 0.0))
+        if realsense.get('rotation_filter.enable', False)
+        else 0.0
+    )
+    params.setdefault('source_rotation_correction_degrees', -rotation)
     return params
 
 

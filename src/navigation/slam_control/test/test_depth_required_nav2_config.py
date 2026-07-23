@@ -20,6 +20,14 @@ def test_depth_mode_loads_non_blocking_voxel_layer():
         == 0.0
     )
 
+    global_costmap = params['global_costmap']['global_costmap']['ros__parameters']
+    assert 'depth_obstacle_layer' in global_costmap['plugins']
+    depth = global_costmap['depth_obstacle_layer']['depth_points']
+    assert depth['topic'] == '/depth_obstacles/points'
+    assert depth['data_type'] == 'PointCloud2'
+    assert depth['marking'] is True
+    assert depth['clearing'] is True
+
 
 def test_require_depth_cannot_start_without_depth_costmap_mode():
     text = (SLAM_ROOT / 'launch/navigation.launch.py').read_text(

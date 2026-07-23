@@ -127,6 +127,12 @@ public:
     min_cluster_raw_points_ = declare_parameter<int>("min_cluster_raw_points", 30);
     min_cluster_voxels_ = declare_parameter<int>("min_cluster_voxels", 3);
     transform_timeout_ = declare_parameter<double>("transform_timeout", 0.1);
+    const double source_rotation_correction_degrees = declare_parameter<double>(
+      "source_rotation_correction_degrees", 0.0);
+    const double source_rotation_correction_radians =
+      source_rotation_correction_degrees * std::acos(-1.0) / 180.0;
+    source_rotation_correction_cos_ = std::cos(source_rotation_correction_radians);
+    source_rotation_correction_sin_ = std::sin(source_rotation_correction_radians);
 
     if (voxel_size_ <= 0.0 || cluster_leaf_ <= 0.0 || input_stride_ <= 0 ||
       max_input_points_per_frame_ <= 0 || debug_log_period_sec_ <= 0.0 ||
@@ -168,8 +174,8 @@ public:
         std::chrono::duration<double>(1.0 / status_publish_hz_)),
       std::bind(&DepthObstacleFilter::publish_status, this));
     RCLCPP_INFO(
-      get_logger(), "Filtering depth points into %s in %s",
-      output_topic_.c_str(), target_frame_.c_str());
+      get_logger(), "Filtering depth points into %s in %s (source XY correction %.1f deg)",
+      output_topic_.c_str(), target_frame_.c_str(), source_rotation_correction_degrees);
   }
 
 private:
@@ -410,7 +416,14 @@ private:
           continue;
         }
 
-        const tf2::Vector3 point = rotation * tf2::Vector3(*x, *y, *z) + translation;
+        // RealSense rotation_filter rotates image coordinates used to create the
+        // point cloud but does not rotate the optical TF. Undo it before TF.
+        const double corrected_x =
+          source_rotation_correction_cos_ * *x - source_rotation_correction_sin_ * *y;
+        const double corrected_y =
+          source_rotation_correction_sin_ * *x + source_rotation_correction_cos_ * *y;
+        const tf2::Vector3 point =
+          rotation * tf2::Vector3(corrected_x, corrected_y, *z) + translation;
         if (point.z() < min_z_) {
           ++ground_band_points;
           continue;
@@ -563,6 +576,8 @@ private:
   int min_cluster_raw_points_;
   int min_cluster_voxels_;
   double transform_timeout_;
+  double source_rotation_correction_cos_;
+  double source_rotation_correction_sin_;
   double rate_credit_{1.0};
   uint64_t input_msg_count_{0};
   uint64_t output_msg_count_{0};

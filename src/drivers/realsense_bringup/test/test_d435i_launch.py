@@ -113,6 +113,7 @@ def test_lower_camera_depth_filter_uses_base_link_roi_and_voxel_grid():
         'input_stride': 4,
         'max_input_points_per_frame': 25000,
         'debug_log_period_sec': 5.0,
+        'status_publish_hz': 1.0,
         'self_mask_max_x': 0.5,
         'self_mask_half_width': 0.38,
         'self_mask_max_z': 0.4,
@@ -120,6 +121,22 @@ def test_lower_camera_depth_filter_uses_base_link_roi_and_voxel_grid():
         'min_cluster_raw_points': 30,
         'min_cluster_voxels': 3,
         'transform_timeout': 0.1,
+        'source_rotation_correction_degrees': -180.0,
+    }
+
+
+def test_depth_filter_does_not_correct_pointcloud_when_image_rotation_is_disabled():
+    module = _load_launch_module()
+    camera = {
+        'realsense': {
+            'rotation_filter.enable': False,
+            'rotation_filter.rotation': 180.0,
+        },
+        'depth_obstacle_filter': {'enabled': True},
+    }
+
+    assert module._depth_obstacle_filter_parameters(camera) == {
+        'source_rotation_correction_degrees': -0.0,
     }
 
 
