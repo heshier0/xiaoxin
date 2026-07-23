@@ -213,8 +213,8 @@
     <axis
       xyz="-0.046202 0 0.99893" />
     <limit
-      lower="-1.57"
-      upper="1.57"
+      lower="-1.57079632679"
+      upper="1.57079632679"
       effort="1000"
       velocity="10" />
   </joint>
@@ -329,8 +329,8 @@
     <axis
       xyz="0.0 0.0 1.0" />
     <limit
-      lower="-1.57"
-      upper="1.57"
+      lower="-1.57079632679"
+      upper="1.57079632679"
       effort="1000"
       velocity="10" />
   </joint>

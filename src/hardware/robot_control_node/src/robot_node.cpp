@@ -915,8 +915,8 @@ double RobotNode::ticks_to_rad(int32_t ticks) const {
 
 double RobotNode::rotate_wrist_raw_to_rad(int16_t raw) const {
     static constexpr double kPi = 3.14159265358979323846;
-    static constexpr double kRotateWristMinRad = -kPi;
-    static constexpr double kRotateWristMaxRad = kPi;
+    static constexpr double kRotateWristMinRad = -kPi / 2.0;
+    static constexpr double kRotateWristMaxRad = kPi / 2.0;
     static constexpr double kRotateWristMinRaw = 500.0;
     static constexpr double kRotateWristMaxRaw = 3800.0;
     const double clamped = std::clamp(static_cast<double>(raw), kRotateWristMinRaw, kRotateWristMaxRaw);

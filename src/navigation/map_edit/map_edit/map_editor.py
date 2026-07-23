@@ -836,6 +836,33 @@ class MapEditor(QMainWindow):
         btn_load = QPushButton("加载工位")
         btn_load.clicked.connect(self.load_points)
         file_layout.addWidget(btn_load, 0, 1)
+
+        btn_open_pgm = QPushButton("打开本地 PGM")
+        btn_open_pgm.clicked.connect(self.open_local_pgm)
+        file_layout.addWidget(btn_open_pgm, 1, 0)
+
+        btn_save_pgm = QPushButton("保存本地 PGM")
+        btn_save_pgm.clicked.connect(self.save_local_pgm)
+        file_layout.addWidget(btn_save_pgm, 1, 1)
+
+        self.btn_pgm_edit = QPushButton("像素编辑：关")
+        self.btn_pgm_edit.setCheckable(True)
+        self.btn_pgm_edit.toggled.connect(self.set_pgm_edit_mode)
+        file_layout.addWidget(self.btn_pgm_edit, 2, 0)
+
+        pgm_tools = QHBoxLayout()
+        self.pgm_tool_combo = QComboBox()
+        self.pgm_tool_combo.addItem("绘制（黑）", "draw")
+        self.pgm_tool_combo.addItem("擦除（白）", "erase")
+        self.pgm_tool_combo.currentIndexChanged.connect(self.update_pgm_brush)
+        self.pgm_brush_size = QSpinBox()
+        self.pgm_brush_size.setRange(1, 50)
+        self.pgm_brush_size.setValue(5)
+        self.pgm_brush_size.valueChanged.connect(self.update_pgm_brush)
+        pgm_tools.addWidget(self.pgm_tool_combo)
+        pgm_tools.addWidget(QLabel("笔刷"))
+        pgm_tools.addWidget(self.pgm_brush_size)
+        file_layout.addLayout(pgm_tools, 2, 1)
         
         file_group.setLayout(file_layout)
         control_layout.addWidget(file_group)
@@ -1484,6 +1511,55 @@ class MapEditor(QMainWindow):
             res = self.call_api('/change_map', data={'map_name': self.file_name})
             if res and res.get('error'):
                 QMessageBox.critical(self, "切换地图失败", f"{res.get('error')}")
+
+    def open_local_pgm(self):
+        """仅从本机打开 PGM，不向机器人发送地图切换请求。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开本地 PGM", self.base_dir.rstrip(os.sep), "PGM 文件 (*.pgm)")
+        if not path:
+            return
+        image = QImage(path).convertToFormat(QImage.Format_Grayscale8)
+        if image.isNull():
+            QMessageBox.warning(self, "打开失败", f"无法读取 PGM 文件：{path}")
+            return
+        self.map_label.original_pixmap = QPixmap.fromImage(image)
+        self.map_label.pgm_history.clear()
+        self.local_pgm_path = path
+        self.map_label.update()
+        self.statusBar().showMessage(f"已打开本地 PGM：{path}")
+
+    def save_local_pgm(self):
+        """将当前画布写入本机 PGM；不上传、不同步也不调用机器人 API。"""
+        if not self.map_label.original_pixmap:
+            QMessageBox.warning(self, "提示", "请先打开或加载一张地图")
+            return
+        default_path = getattr(self, 'local_pgm_path', '')
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存本地 PGM", default_path, "PGM 文件 (*.pgm)")
+        if not path:
+            return
+        if not path.lower().endswith('.pgm'):
+            path += '.pgm'
+        image = self.map_label.original_pixmap.toImage().convertToFormat(QImage.Format_Grayscale8)
+        if not image.save(path, 'PGM'):
+            QMessageBox.warning(self, "保存失败", f"无法写入 PGM 文件：{path}")
+            return
+        self.local_pgm_path = path
+        self.statusBar().showMessage(f"已保存本地 PGM：{path}")
+
+    def set_pgm_edit_mode(self, enabled):
+        self.map_label.set_pgm_edit_mode(enabled)
+        self.btn_pgm_edit.setText("像素编辑：开" if enabled else "像素编辑：关")
+        if enabled:
+            self.statusBar().showMessage("像素编辑：左键绘制，右键拖拽平移，Ctrl+Z 撤销")
+
+    def update_pgm_brush(self):
+        self.map_label.set_pgm_brush(
+            self.pgm_tool_combo.currentData(), self.pgm_brush_size.value())
+
+    def undo_pgm_edit(self):
+        if self.map_label.undo_pgm_edit():
+            self.statusBar().showMessage("已撤销上一次像素编辑")
     
     def update_map_display(self):
         """仅触发重绘，不修改原始地图，保留缩放状态"""
@@ -1733,7 +1809,9 @@ class MapEditor(QMainWindow):
             return
         
         key = event.key()
-        if key == Qt.Key_W or key == Qt.Key_Up:
+        if event.modifiers() & Qt.ControlModifier and key == Qt.Key_Z:
+            self.undo_pgm_edit()
+        elif key == Qt.Key_W or key == Qt.Key_Up:
             print("[cmd_vel]W")
             self.start_moving(0.2, 0.0)
         elif key == Qt.Key_S or key == Qt.Key_Down:

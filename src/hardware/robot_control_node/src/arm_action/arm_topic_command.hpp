@@ -23,8 +23,8 @@ inline constexpr int ARM_ANGLE_LIMITS[2][4][2] = {
     {{-44, 134}, {0, 89}, {-89, 89}, {-89, 0}},
     {{-134, 44}, {-89, 0}, {-89, 89}, {0, 89}},
 };
-inline constexpr int ROTATE_WRIST_MIN_DEG = -180;
-inline constexpr int ROTATE_WRIST_MAX_DEG = 180;
+inline constexpr int ROTATE_WRIST_MIN_DEG = -90;
+inline constexpr int ROTATE_WRIST_MAX_DEG = 90;
 inline constexpr int ROTATE_WRIST_MIN_RAW = 500;
 inline constexpr int ROTATE_WRIST_MAX_RAW = 3800;
 

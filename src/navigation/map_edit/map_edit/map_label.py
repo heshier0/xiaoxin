@@ -41,6 +41,13 @@ class MapLabel(QLabel):
         self.dragging_point = None
         self.is_setting_pose = False
 
+        # 本地 PGM 像素编辑状态；关闭时保留原有的点位与地图拖拽操作。
+        self.pgm_edit_mode = False
+        self.pgm_tool = 'draw'
+        self.pgm_brush_size = 5
+        self.pgm_history = []
+        self.pgm_history_limit = 20
+
         
     def set_map_info(self, resolution, origin):
         """设置地图分辨率和原点"""
@@ -76,6 +83,47 @@ class MapLabel(QLabel):
     def set_right_click_callback(self, callback):
         """设置右键点击回调函数"""
         self.map_right_clicked = callback
+
+    def set_pgm_edit_mode(self, enabled):
+        self.pgm_edit_mode = enabled
+        self.setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
+
+    def set_pgm_brush(self, tool, size):
+        self.pgm_tool = tool
+        self.pgm_brush_size = size
+
+    def undo_pgm_edit(self):
+        if not self.pgm_history:
+            return False
+        self.original_pixmap = self.pgm_history.pop()
+        self.update()
+        return True
+
+    def _save_pgm_history(self):
+        if self.original_pixmap:
+            self.pgm_history.append(self.original_pixmap.copy())
+            del self.pgm_history[:-self.pgm_history_limit]
+
+    def _paint_pgm(self, pos):
+        if not self.original_pixmap:
+            return
+        scaled_width = self.original_pixmap.width() * self.current_scale
+        scaled_height = self.original_pixmap.height() * self.current_scale
+        map_x = (self.width() - scaled_width) / 2 + self.offset.x()
+        map_y = (self.height() - scaled_height) / 2 + self.offset.y()
+        image_x = int((pos.x() - map_x) / self.current_scale)
+        image_y = int((pos.y() - map_y) / self.current_scale)
+        if not (0 <= image_x < self.original_pixmap.width() and
+                0 <= image_y < self.original_pixmap.height()):
+            return
+
+        color = Qt.black if self.pgm_tool == 'draw' else Qt.white
+        radius = self.pgm_brush_size
+        painter = QPainter(self.original_pixmap)
+        painter.fillRect(image_x - radius, image_y - radius,
+                         radius * 2 + 1, radius * 2 + 1, color)
+        painter.end()
+        self.update()
 
     def paintEvent(self, event):
         """重绘事件：绘制地图和所有点"""
@@ -488,6 +536,17 @@ class MapLabel(QLabel):
             super().mousePressEvent(event)
             return
 
+        if self.pgm_edit_mode:
+            if event.button() == Qt.LeftButton:
+                self._save_pgm_history()
+                self._paint_pgm(event.pos())
+            elif event.button() == Qt.RightButton:
+                self.dragging = True
+                self.last_pos = event.pos()
+                self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+
         if event.button() == Qt.LeftButton:
             # 1. 检查是否点击了某个现有的点
             clicked_point = self._find_point_at(event.pos())
@@ -531,6 +590,17 @@ class MapLabel(QLabel):
 
     def mouseMoveEvent(self, event):
         """鼠标移动事件：处理拖拽地图、点位或指定右键点位方向"""
+        if self.pgm_edit_mode:
+            if event.buttons() & Qt.LeftButton:
+                self._paint_pgm(event.pos())
+            elif self.dragging and event.buttons() & Qt.RightButton:
+                delta = event.pos() - self.last_pos
+                self.offset += delta
+                self.last_pos = event.pos()
+                self.update()
+            event.accept()
+            return
+
         if self.dragging and self.original_pixmap:
             # 计算移动增量并更新偏移
             delta = event.pos() - self.last_pos
@@ -596,6 +666,13 @@ class MapLabel(QLabel):
 
     def mouseReleaseEvent(self, event):
         """鼠标释放事件：结束拖拽或确认右键点位"""
+        if self.pgm_edit_mode:
+            if event.button() == Qt.RightButton:
+                self.dragging = False
+                self.setCursor(Qt.CrossCursor)
+            event.accept()
+            return
+
         if event.button() == Qt.LeftButton:
             if self.dragging:
                 self.dragging = False
