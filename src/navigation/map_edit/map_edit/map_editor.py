@@ -1487,7 +1487,7 @@ class MapEditor(QMainWindow):
                         "重定位请求已提交，正在进行扫描匹配验证")
                     QMessageBox.information(
                         self, "验证中",
-                        "重定位请求已提交。仅位置误差不超过10厘米、"
+                        "重定位请求已提交。仅位置误差不超过1.2米、"
                         "方向误差不超过45度的匹配结果会生效。")
                 else:
                     self.statusBar().showMessage(
