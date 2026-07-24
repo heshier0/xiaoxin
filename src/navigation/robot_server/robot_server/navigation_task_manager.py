@@ -16,7 +16,7 @@ def depth_obstacle_status_error(
         required, status, status_age,
         max_age=DEPTH_STATUS_MAX_AGE,
         max_front_corridor_points=3, min_closest_x=0.8,
-        require_clear_on_start=True):
+        require_clear_on_start=False):
     if not required:
         return None
 

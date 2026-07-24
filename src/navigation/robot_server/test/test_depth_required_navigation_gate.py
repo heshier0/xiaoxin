@@ -28,11 +28,11 @@ def _ready(required, status, age):
     return predicate(required, status, age)
 
 
-def _error(required, status, age):
+def _error(required, status, age, **kwargs):
     predicate = getattr(
         navigation_task_manager, 'depth_obstacle_status_error', None)
     assert callable(predicate), 'depth_obstacle_status_error is missing'
-    return predicate(required, status, age)
+    return predicate(required, status, age, **kwargs)
 
 
 def test_default_mode_can_run_without_depth_status():
@@ -70,7 +70,7 @@ def test_required_mode_accepts_fresh_healthy_depth():
     assert _ready(True, status, 4.5) is True
 
 
-def test_required_mode_reports_false_obstacle_in_clear_scene_gate():
+def test_required_mode_allows_nav2_to_handle_obstacles_by_default():
     corridor = {
         'healthy': True,
         'front_corridor_points': 4,
@@ -82,8 +82,20 @@ def test_required_mode_reports_false_obstacle_in_clear_scene_gate():
         'closest_x': 0.7,
     }
 
-    assert _error(True, corridor, 0.5) == 'depth_false_obstacle'
-    assert _error(True, too_close, 0.5) == 'depth_false_obstacle'
+    assert _error(True, corridor, 0.5) is None
+    assert _error(True, too_close, 0.5) is None
+
+
+def test_explicit_clear_scene_diagnostic_reports_false_obstacle():
+    status = {
+        'healthy': True,
+        'front_corridor_points': 4,
+        'closest_x': 0.7,
+    }
+
+    assert _error(
+        True, status, 0.5, require_clear_on_start=True,
+    ) == 'depth_false_obstacle'
 
 
 def test_all_navigation_handlers_use_depth_required_gate():
@@ -102,6 +114,7 @@ def test_robot_server_defaults_to_required_depth_without_external_startup_env():
 
     assert 'REQUIRE_DEPTH_OBSTACLES", "true"' in text
     assert 'RECORD_RAW_DEPTH_POINTS", "false"' in text
+    assert 'ROBOT_DEPTH_SANITY_REQUIRE_CLEAR_ON_START", "false"' in text
 
 
 def test_raw_depth_debug_topics_are_configurable():

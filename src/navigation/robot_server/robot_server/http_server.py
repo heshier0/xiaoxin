@@ -138,7 +138,7 @@ DEPTH_SANITY_FRONT_CORRIDOR_MAX_POINTS = int(os.environ.get(
 DEPTH_SANITY_CLOSEST_X_MIN = float(os.environ.get(
     "ROBOT_DEPTH_SANITY_CLOSEST_X_MIN", "0.80"))
 DEPTH_SANITY_REQUIRE_CLEAR_ON_START = _env_flag(
-    "ROBOT_DEPTH_SANITY_REQUIRE_CLEAR_ON_START", "true")
+    "ROBOT_DEPTH_SANITY_REQUIRE_CLEAR_ON_START", "false")
 DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"))
 
 QUEUE_START_SKIP_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_SKIP_DISTANCE", "0.60"))
@@ -832,6 +832,11 @@ class NavigationServer:
             self._set_localization_mode("navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
             self._pose_restore_done.set()
 
+        threading.Thread(
+            target=self._startup_localization_recovery_loop,
+            name="StartupLocalizationRecovery",
+            daemon=True).start()
+
         if not POSE_PERSISTENCE_ENABLED:
             logger.info("Pose persistence disabled; periodic last_known save skipped")
         else:
@@ -867,6 +872,15 @@ class NavigationServer:
                     x, y, theta, source="auto", generation=generation)
             except Exception as e:
                 logger.debug("Pose save skipped: %s", e)
+
+    def _startup_localization_recovery_loop(self):
+        """Recover startup localization without depending on an HTTP client poll."""
+        while not self._navigation_localization_ready.wait(0.5):
+            try:
+                self._try_recover_startup_localization_ready(
+                    "background startup recovery")
+            except Exception as error:
+                logger.warning("Startup localization recovery monitor failed: %s", error)
 
     def _dock_startup_recovery_loop(self):
         interval = max(0.5, STARTUP_DOCK_RECOVERY_CHECK_INTERVAL_SEC)
