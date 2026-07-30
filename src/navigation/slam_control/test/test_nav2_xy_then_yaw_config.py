@@ -97,6 +97,22 @@ def test_regular_navigation_uses_early_bidirectional_spin():
         assert tree.find(".//BackUp") is None
 
 
+def test_go_home_uses_early_bidirectional_spin():
+    tree = ET.parse(BT_DIR / "go_home.xml")
+    recovery = tree.find(".//Sequence[@name='GoHomeControllerRecovery']")
+
+    assert recovery is not None
+    assert recovery.find("./BackUp") is None
+    spins = recovery.findall("./Fallback[@name='GoHomeEarlySmallSpin']/Spin")
+    assert [spin.attrib["spin_dist"] for spin in spins] == ["0.20", "-0.20"]
+    assert recovery.find(
+        "./ClearEntireCostmap[@name='ClearLocalCostmap-GoHomeAfterEarlySpin']"
+    ) is not None
+    wait = recovery.find("./Wait")
+    assert wait is not None
+    assert wait.attrib["wait_duration"] == "0.2"
+
+
 def test_packaged_navigation_bts_never_auto_backup():
     for path in BT_DIR.glob("*.xml"):
         assert ET.parse(path).find(".//BackUp") is None, path.name

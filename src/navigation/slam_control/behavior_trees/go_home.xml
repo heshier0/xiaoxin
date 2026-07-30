@@ -22,7 +22,12 @@
           <Sequence name="GoHomeControllerRecovery">
             <ClearEntireCostmap name="ClearLocalCostmap-GoHomeController" service_name="local_costmap/clear_entirely_local_costmap"/>
             <ClearEntireCostmap name="ClearGlobalCostmap-GoHomeController" service_name="global_costmap/clear_entirely_global_costmap"/>
-            <Wait wait_duration="0.3"/>
+            <Fallback name="GoHomeEarlySmallSpin">
+              <Spin spin_dist="0.20"/>
+              <Spin spin_dist="-0.20"/>
+            </Fallback>
+            <ClearEntireCostmap name="ClearLocalCostmap-GoHomeAfterEarlySpin" service_name="local_costmap/clear_entirely_local_costmap"/>
+            <Wait wait_duration="0.2"/>
           </Sequence>
         </RecoveryNode>
       </PipelineSequence>
