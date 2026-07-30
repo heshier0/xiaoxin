@@ -1,0 +1,8 @@
+# 可选：补充 rosdep 规则。安装：
+#   echo "yaml file:///绝对路径/robot_xiaoxin_ws/packaging/rosdep/xiaoxin.yaml" | sudo tee /etc/ros/rosdep/sources.list.d/50-xiaoxin.list
+#   rosdep update
+#
+# 示例（仅当 package.xml 仍使用无法解析的键时启用）：
+# serial:
+#   ubuntu:
+#     jammy: [libserial-dev]

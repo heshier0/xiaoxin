@@ -1,4 +1,5 @@
 import ast
+import math
 from pathlib import Path
 import sys
 import types
@@ -143,3 +144,51 @@ def test_http_gate_returns_distinct_false_obstacle_error():
     assert "'error': 'depth_false_obstacle'" in text
     assert "'depth_status':" in text
     assert "/depth_obstacle_status" in text
+
+
+def test_current_pose_includes_canonical_depth_summary():
+    tree = ast.parse(HTTP_SERVER.read_text(encoding='utf-8'))
+    server_class = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == 'NavigationServer')
+    method = next(
+        node for node in server_class.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == '_handle_get_current_pose')
+    namespace = {
+        'jsonify': lambda payload: payload,
+        'math': math,
+        'rclpy': types.SimpleNamespace(
+            time=types.SimpleNamespace(Time=lambda: None)),
+    }
+    exec(compile(
+        ast.Module(body=[method], type_ignores=[]),
+        str(HTTP_SERVER),
+        'exec',
+    ), namespace)
+
+    navigator = types.SimpleNamespace(
+        tf_buffer=types.SimpleNamespace(
+            can_transform=lambda *args: True),
+        getCurrentPose=lambda: (-2.9, 1.9, 3.14),
+    )
+    server = types.SimpleNamespace(
+        navigator=navigator,
+        _depth_obstacle_status_payload=lambda: {
+            'ready': True,
+            'state': 'ready',
+            'status_age': 0.2,
+        },
+        _cache_reported_pose=lambda *args: None,
+        _try_recover_startup_localization_ready=lambda *args: None,
+    )
+
+    payload, status = namespace['_handle_get_current_pose'](server)
+
+    assert status == 200
+    assert payload['depth'] == {
+        'ready': True,
+        'state': 'ready',
+        'reason': '',
+        'status_age': 0.2,
+    }

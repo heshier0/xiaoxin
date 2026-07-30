@@ -28,8 +28,14 @@
         <RecoveryNode number_of_retries="3" name="FollowPath">
           <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
 	  <Sequence name="ControllerRecovery">
-             <!-- Preserve the observed obstacle and wait for a replanned detour. -->
-             <Wait wait_duration="1.0"/>
+	     <ClearEntireCostmap name="ClearLocalCostmap-Controller" service_name="local_costmap/clear_entirely_local_costmap" />
+	     <ClearEntireCostmap name="ClearGlobalCostmap-Controller" service_name="global_costmap/clear_entirely_global_costmap" />
+	     <Fallback name="EarlySmallSpin">
+	       <Spin spin_dist="0.20"/>
+	       <Spin spin_dist="-0.20"/>
+	     </Fallback>
+	     <ClearEntireCostmap name="ClearLocalCostmap-AfterEarlySpin" service_name="local_costmap/clear_entirely_local_costmap"/>
+             <Wait wait_duration="0.2"/>
 	  </Sequence>
         </RecoveryNode>
       </PipelineSequence>

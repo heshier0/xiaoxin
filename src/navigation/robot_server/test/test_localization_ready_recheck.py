@@ -7,6 +7,8 @@ import threading
 import time
 import types
 
+import pytest
+
 
 HTTP_SERVER = (
     Path(__file__).resolve().parents[1] / 'robot_server' / 'http_server.py'
@@ -48,11 +50,15 @@ def _load_method(name):
     namespace = {
         'NAVIGATION_LOCALIZATION_CONFIG': NAVIGATION_CONFIG,
         'BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC': 1.0,
+        'BOOT_INITIAL_POSE_SETTLE_SEC': 0.0,
         'LOCALIZATION_SWITCH_SETTLE_SEC': 0.0,
         'STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS': 3,
         'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC': 5.0,
         'STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC': 1.0,
         'AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING': True,
+        'STARTUP_DOCK_REVERSE_YAW': True,
+        'STARTUP_DOCK_FORWARD_OFFSET': -0.27,
+        'STARTUP_DOCK_LATERAL_OFFSET': -0.045,
         'STARTUP_LOCALIZATION_CONFIG': NAVIGATION_CONFIG,
         'logger': FakeLogger(),
         'math': math,
@@ -63,6 +69,93 @@ def _load_method(name):
     exec(compile(ast.Module(body=[method], type_ignores=[]),
                  str(HTTP_SERVER), 'exec'), namespace)
     return namespace[name]
+
+
+def test_startup_pose_always_uses_calibrated_dock_pose():
+    text = HTTP_SERVER.read_text(encoding='utf-8')
+    assert 'ROBOT_STARTUP_DOCK_REVERSE_YAW", "true"' in text
+    assert 'ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"' in text
+    assert 'ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"' in text
+
+    server = types.SimpleNamespace()
+    server._normalize_angle = lambda angle: math.atan2(
+        math.sin(angle), math.cos(angle))
+    server._load_home_pose_from_current_map = lambda: {
+        'x': 0.2495,
+        'y': 0.0835,
+        'theta': math.pi,
+        'source': 'home_tag_0',
+    }
+    server._dock_startup_pose_from_home_pose = types.MethodType(
+        _load_method('_dock_startup_pose_from_home_pose'), server)
+
+    pose = types.MethodType(_load_method('_resolve_startup_pose'), server)()
+
+    assert pose['source'] == 'dock_pose_from_home_tag_0'
+    assert pose['x'] == pytest.approx(-0.0205)
+    assert pose['y'] == pytest.approx(0.0385)
+    assert pose['theta'] == pytest.approx(0.0)
+
+
+def test_dock_startup_uses_stable_seed_despite_low_scan_score():
+    server = types.SimpleNamespace(
+        _localization_generation=7,
+        _localization_generation_lock=threading.RLock(),
+        _pose_restore_done=threading.Event(),
+        post_goal_self_localization_timeout=1.0,
+        navigation_manager=None,
+    )
+    server._current_localization_generation = lambda: 7
+    server._cartographer_log_snapshot = lambda: None
+    server._resolve_startup_pose = lambda: {
+        'x': -0.0205,
+        'y': 0.0385,
+        'theta': 0.0,
+        'source': 'dock_pose_from_home_tag_0',
+    }
+    server._get_localization_status = lambda: {
+        'config': NAVIGATION_CONFIG,
+        'switching': False,
+    }
+    server.navigator = types.SimpleNamespace(
+        count_subscribers=lambda _topic: 1)
+    server._wait_static_map_received = lambda _timeout: True
+    server._normalize_angle = lambda angle: angle
+    server._publish_initial_pose_and_wait_status = lambda *_args: ({
+        'accepted': False,
+        'reason': 'safety_gate',
+        'score': 0.56,
+        'origin_score': 0.28,
+    }, 1)
+    server._scan_relocalization_status_ok = lambda _status: False
+    server._scan_relocalization_seed_pose_ok = lambda _status: False
+    server._matched_pose_from_status = lambda _status: None
+    stable_calls = []
+    server._wait_stable_relocalized_pose = lambda pose, *_args, **_kwargs: (
+        stable_calls.append(pose) or pose)
+    switch_calls = []
+    server._switch_to_navigation_localization_if_needed = (
+        lambda reason, generation, pose: (
+            switch_calls.append((reason, generation, pose)) or True))
+    saved = []
+    server._save_pose_to_file = lambda *pose, **kwargs: (
+        saved.append((pose, kwargs)) or True)
+    server._try_recover_startup_localization_ready = lambda _context: True
+    server._mark_pose_untrusted = lambda _reason: pytest.fail(
+        'deterministic dock startup must not be marked untrusted')
+
+    types.MethodType(
+        _load_method('_restore_initial_pose_when_ready_locked'), server)(7)
+
+    expected = (-0.0205, 0.0385, 0.0)
+    assert stable_calls == [expected]
+    assert switch_calls == [
+        ('deterministic dock startup pose restored', 7, expected)]
+    assert saved == [
+        (expected, {
+            'source': 'dock_pose_from_home_tag_0',
+            'generation': 7,
+        })]
 
 
 class FakeNavigator:

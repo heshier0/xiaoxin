@@ -75,7 +75,7 @@ def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
         )
 
 
-def test_regular_navigation_waits_for_replan_without_erasing_obstacle():
+def test_regular_navigation_uses_early_bidirectional_spin():
     for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
         with params_file.open("r", encoding="utf-8") as stream:
             params = yaml.safe_load(stream)
@@ -86,11 +86,14 @@ def test_regular_navigation_waits_for_replan_without_erasing_obstacle():
         recovery = tree.find(".//Sequence[@name='ControllerRecovery']")
         assert recovery is not None
         assert recovery.find("./BackUp") is None
-        assert recovery.find(".//Spin") is None
-        assert recovery.find(".//ClearEntireCostmap") is None
+        spins = recovery.findall("./Fallback[@name='EarlySmallSpin']/Spin")
+        assert [spin.attrib["spin_dist"] for spin in spins] == ["0.20", "-0.20"]
+        assert recovery.find(
+            "./ClearEntireCostmap[@name='ClearLocalCostmap-AfterEarlySpin']"
+        ) is not None
         wait = recovery.find("./Wait")
         assert wait is not None
-        assert wait.attrib["wait_duration"] == "1.0"
+        assert wait.attrib["wait_duration"] == "0.2"
         assert tree.find(".//BackUp") is None
 
 

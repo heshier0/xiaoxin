@@ -71,6 +71,79 @@ def test_resolve_camera_serials_allows_missing_configured_port():
     ) == {'lower': '243722073472'}
 
 
+def test_launch_starts_lower_by_usb_port_when_startup_scan_fails(monkeypatch):
+    module = _load_launch_module()
+    lower = {
+        'usb_port_id': '8-1.4',
+        'camera_name': 'camera_lower',
+        'camera_namespace': 'camera_lower',
+        'tf': {
+            'xyz': [0.0, 0.0, 0.1],
+            'rpy': [0.0, 0.0, 0.0],
+            'parent': 'base_link',
+            'child': 'camera_lower_link',
+        },
+        'realsense': {},
+        'depth_obstacle_filter': {'enabled': True},
+    }
+    camera_calls = []
+
+    def fail_scan():
+        raise RuntimeError('camera hardware is still starting')
+
+    def fake_camera(camera, usb_port_override=None, serial_no=None):
+        camera_calls.append((camera['usb_port_id'], serial_no))
+        return 'camera'
+
+    monkeypatch.setattr(module, '_load_usb_ports_config', lambda: {'lower': lower})
+    monkeypatch.setattr(module, '_scan_realsense_devices', fail_scan)
+    monkeypatch.setattr(module, '_realsense_include', fake_camera)
+    monkeypatch.setattr(module, '_depth_obstacle_filter', lambda camera: 'filter')
+    monkeypatch.setattr(module, '_static_tf', lambda camera: 'tf')
+    monkeypatch.setattr(module, 'LogInfo', lambda msg: ('log', msg))
+
+    class FakeContext:
+        launch_configurations = {
+            'camera': 'lower',
+            'usb_port_id': '',
+            'camera_start_delay': '2.0',
+        }
+
+        def perform_substitution(self, substitution):
+            return substitution.perform(self)
+
+    context = FakeContext()
+    actions = module._launch_setup(context)
+
+    assert camera_calls == [('8-1.4', None)]
+    assert actions[-3:] == ['camera', 'filter', 'tf']
+
+
+def test_realsense_node_waits_indefinitely_and_reconnects(monkeypatch):
+    module = _load_launch_module()
+    captured = {}
+
+    class CaptureInclude:
+        def __init__(self, source, launch_arguments):
+            captured.update(dict(launch_arguments))
+
+    monkeypatch.setattr(
+        module, 'get_package_share_directory', lambda package: '/tmp')
+    monkeypatch.setattr(
+        module, 'PythonLaunchDescriptionSource', lambda path: path)
+    monkeypatch.setattr(module, 'IncludeLaunchDescription', CaptureInclude)
+
+    module._realsense_include({
+        'usb_port_id': '8-1.4',
+        'camera_name': 'camera_lower',
+        'camera_namespace': 'camera_lower',
+        'realsense': {},
+    })
+
+    assert captured['wait_for_device_timeout'] == '-1.0'
+    assert captured['reconnect_timeout'] == '6.0'
+
+
 def test_lower_camera_enables_depth_and_color_pointcloud():
     config_path = PACKAGE_ROOT / 'config' / 'camera_config.yaml'
     with config_path.open('r', encoding='utf-8') as stream:

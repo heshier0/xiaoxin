@@ -158,6 +158,9 @@ def _realsense_include(camera_cfg, usb_port_override=None, serial_no=None):
         'camera_name': camera_cfg['camera_name'],
         'camera_namespace': camera_cfg['camera_namespace'],
         'usb_port_id': usb_port_id,
+        'wait_for_device_timeout': str(
+            rs.get('wait_for_device_timeout', -1.0)),
+        'reconnect_timeout': str(rs.get('reconnect_timeout', 6.0)),
         'depth_module.depth_profile': rs.get(
             'depth_module.depth_profile', '640x480x6'),
         'rgb_camera.color_profile': rs.get(
@@ -273,37 +276,37 @@ def _launch_setup(context, *args, **kwargs):
             cfg['usb_port_id'] = usb_port_override
         selected_cameras[role] = cfg
 
-    port_to_serial = _scan_realsense_devices()
+    actions = []
+    try:
+        port_to_serial = _scan_realsense_devices()
+    except RuntimeError as error:
+        port_to_serial = {}
+        actions.append(LogInfo(msg=(
+            "WARNING: RealSense startup scan failed "
+            f"({str(error).splitlines()[0]}); starting camera nodes by USB "
+            "port so they can wait for the hardware"
+        )))
     serials = _resolve_camera_serials(
         selected_cameras,
         port_to_serial,
-        allow_missing=len(selected) > 1,
+        allow_missing=True,
     )
-    if not serials:
-        connected_ports = ', '.join(sorted(port_to_serial)) or '<none>'
-        raise RuntimeError(
-            f"No selected RealSense camera is connected; detected USB ports: "
-            f"{connected_ports}"
-        )
 
-    actions = []
-    for role in selected:
-        if role not in serials:
-            actions.append(LogInfo(msg=(
-                f"WARNING: skipping {role}; expected USB port "
-                f"{selected_cameras[role]['usb_port_id']} is not connected"
-            )))
-
-    resolved = [role for role in selected if role in serials]
-    for index, role in enumerate(resolved):
+    for index, role in enumerate(selected):
         cfg = selected_cameras[role]
-        serial_no = serials[role]
-        actions.append(LogInfo(
-            msg=(
+        serial_no = serials.get(role)
+        if serial_no:
+            message = (
                 f"Resolved {role}: usb_port_id={cfg['usb_port_id']} "
                 f"serial_no={serial_no}"
             )
-        ))
+        else:
+            message = (
+                f"WARNING: {role} was not available during startup scan; "
+                f"starting with usb_port_id={cfg['usb_port_id']} and waiting "
+                "for the device"
+            )
+        actions.append(LogInfo(msg=message))
         camera_actions = [_realsense_include(cfg, serial_no=serial_no)]
         depth_filter = cfg.get('depth_obstacle_filter', {})
         if depth_filter.get('enabled', False):

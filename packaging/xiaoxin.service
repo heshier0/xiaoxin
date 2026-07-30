@@ -1,0 +1,21 @@
+[Unit]
+Description=Xiaoxin ROS 2 robot stack
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=robot
+Group=robot
+EnvironmentFile=-/etc/robot-xiaoxin/default.env
+WorkingDirectory=/var/lib/robot-xiaoxin
+ExecStart=/usr/lib/robot-xiaoxin/start_robot_service.sh
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

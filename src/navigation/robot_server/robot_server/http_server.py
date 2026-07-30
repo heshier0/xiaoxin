@@ -11,7 +11,7 @@ import json
 import glob
 import re
 from enum import Enum
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 
 # ROS2 imports
@@ -55,6 +55,7 @@ class RobotState(Enum):
 # --- 配置与日志（目录默认见 slam_control/config/robot_site.env.sh）---
 _MAP = map_dir()
 MAP_BASE_DIR = _MAP if _MAP.endswith(os.sep) else _MAP + os.sep
+MAP_SYNC_SUFFIXES = ('.yaml', '.pgm', '.pbstream', '.json')
 BAG_BASE_DIR = bag_dir()
 LOG_BASE_DIR = log_dir()
 MAX_BAG_KEEP = 10  # 最多保留的录制文件数量
@@ -278,9 +279,9 @@ POSE_PERSISTENCE_ENABLED = _env_flag("ROBOT_POSE_PERSISTENCE_ENABLED", "true")
 AUTO_RESTORE_LAST_POSE = _env_flag("ROBOT_AUTO_RESTORE_LAST_POSE", "true")
 AUTO_RESTORE_HOME_POSE_WHEN_CHARGING = _env_flag("ROBOT_AUTO_RESTORE_HOME_POSE_WHEN_CHARGING", "false")
 AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING = _env_flag("ROBOT_AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING", "true")
-STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "false")
-STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "0.0"))
-STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "0.0"))
+STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "true")
+STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"))
+STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"))
 # Non-dock startup cannot be made reliable from 2D lidar alone in repeated corridors.
 # Only restore automatically when a deterministic startup pose source is available.
 AUTO_LOCALIZE_ON_BOOT = _env_flag("ROBOT_AUTO_LOCALIZE_ON_BOOT", "false")
@@ -1681,7 +1682,24 @@ class NavigationServer:
                     scan_status is not None
                     and self._scan_relocalization_seed_pose_ok(scan_status)
                 )
-                if not corrected_pose_ok and not seed_pose_ok:
+                dock_pose_override = (
+                    is_dock_startup_pose
+                    and scan_status is not None
+                    and not corrected_pose_ok
+                    and not seed_pose_ok
+                )
+                if dock_pose_override:
+                    logger.warning(
+                        "Trusting deterministic dock startup pose despite scan "
+                        "validation: reason=%s score=%s origin_score=%s",
+                        scan_status.get('reason'),
+                        scan_status.get('score'),
+                        scan_status.get('origin_score'))
+                if (
+                    not corrected_pose_ok
+                    and not seed_pose_ok
+                    and not dock_pose_override
+                ):
                     origin_score = (
                         scan_status.get('origin_score')
                         if scan_status else None)
@@ -1716,8 +1734,12 @@ class NavigationServer:
                     logger.info(
                         "Skipping stale scan-validated startup pose")
                     return
+                restore_reason = (
+                    "deterministic dock startup pose restored"
+                    if dock_pose_override
+                    else "scan-validated startup pose restored")
                 if not self._switch_to_navigation_localization_if_needed(
-                        "scan-validated startup pose restored",
+                        restore_reason,
                         generation, stable_pose):
                     return
                 if not self._save_pose_to_file(
@@ -1954,54 +1976,19 @@ class NavigationServer:
         return False
 
     def _resolve_startup_pose(self):
-        import json
-
-        if (AUTO_RESTORE_HOME_POSE_WHEN_CHARGING or AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING) and self.docking_client:
-            docking_deadline = time.time() + STARTUP_DOCKING_STATUS_TIMEOUT
-            last_status = None
-            while time.time() < docking_deadline:
-                last_status = self.docking_client.get_status()
-                if last_status == "CHARGING":
-                    home_pose = self._load_home_pose_from_current_map()
-                    pose = self._dock_startup_pose_from_home_pose(home_pose)
-                    if pose:
-                        logger.info(
-                            "Startup localization uses dock pose because docking status is CHARGING: "
-                            "x=%.3f, y=%.3f, theta=%.3f, source=%s",
-                            pose['x'], pose['y'], pose['theta'], pose.get('source', 'unknown'))
-                        return pose
-                    logger.warning("Docking status is CHARGING but current map home pose tag_0 was not found")
-                    break
-                if last_status == "FAILED":
-                    break
-                time.sleep(0.5)
-
-            if last_status is None:
-                logger.info("Docking status unavailable during startup pose resolution")
-
-        if AUTO_RESTORE_LAST_POSE:
-            if not os.path.exists(POSE_SAVE_FILE):
-                logger.info("No saved last_known_pose.json file, skipping saved-pose auto-restore")
-                return None
-            with open(POSE_SAVE_FILE, 'r') as f:
-                pose = json.load(f)
-            if not self._saved_pose_matches_current_map(pose):
-                logger.info("Saved pose is not valid for current map; manual initial pose is required")
-                return None
+        home_pose = self._load_home_pose_from_current_map()
+        pose = self._dock_startup_pose_from_home_pose(home_pose)
+        if pose:
             logger.info(
-                "Auto-restoring last known pose: x=%s, y=%s, theta=%s (saved at %s)",
-                pose['x'], pose['y'], pose['theta'], pose.get('saved_at', '?'))
-            return {
-                'x': float(pose['x']),
-                'y': float(pose['y']),
-                'theta': self._normalize_angle(float(pose['theta'])),
-                'source': 'last_known_pose',
-            }
+                "Startup localization always uses calibrated dock pose: "
+                "x=%.3f, y=%.3f, theta=%.3f, source=%s",
+                pose['x'], pose['y'], pose['theta'],
+                pose.get('source', 'unknown'))
+            return pose
 
-        if AUTO_LOCALIZE_ON_BOOT:
-            logger.info(
-                "Startup localization waits for Cartographer live TF; not publishing tag_0 as an initial pose")
-
+        logger.warning(
+            "Startup localization cannot resolve calibrated dock pose because "
+            "the current map has no tag_0")
         return None
 
     def _dock_startup_pose_from_home_pose(self, home_pose):
@@ -2012,24 +1999,15 @@ class NavigationServer:
         theta = self._normalize_angle(float(home_pose.get('theta', 0.0)))
         source = home_pose.get('source', 'home_pose')
 
-        if AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING:
-            dock_theta = self._normalize_angle(theta + (math.pi if STARTUP_DOCK_REVERSE_YAW else 0.0))
-            forward = float(STARTUP_DOCK_FORWARD_OFFSET)
-            lateral = float(STARTUP_DOCK_LATERAL_OFFSET)
-            dock_x = x + math.cos(dock_theta) * forward - math.sin(dock_theta) * lateral
-            dock_y = y + math.sin(dock_theta) * forward + math.cos(dock_theta) * lateral
-            return {
-                'x': dock_x,
-                'y': dock_y,
-                'theta': dock_theta,
-                'source': f'dock_pose_from_{source}',
-            }
-
+        dock_theta = self._normalize_angle(
+            theta + (math.pi if STARTUP_DOCK_REVERSE_YAW else 0.0))
+        forward = float(STARTUP_DOCK_FORWARD_OFFSET)
+        lateral = float(STARTUP_DOCK_LATERAL_OFFSET)
         return {
-            'x': x,
-            'y': y,
-            'theta': theta,
-            'source': source,
+            'x': x + math.cos(dock_theta) * forward - math.sin(dock_theta) * lateral,
+            'y': y + math.sin(dock_theta) * forward + math.cos(dock_theta) * lateral,
+            'theta': dock_theta,
+            'source': f'dock_pose_from_{source}',
         }
 
     def _load_home_pose_from_current_map(self):
@@ -4076,6 +4054,8 @@ class NavigationServer:
         self.app.add_url_rule('/depth_obstacle_status', view_func=self._handle_get_depth_obstacle_status, methods=['GET'])
         self.app.add_url_rule('/current_pose', view_func=self._handle_get_current_pose, methods=['GET'])
         self.app.add_url_rule('/current_scan', view_func=self._handle_get_current_scan, methods=['GET'])
+        self.app.add_url_rule('/map_files', view_func=self._handle_list_map_files, methods=['GET'])
+        self.app.add_url_rule('/map_files/<filename>', view_func=self._handle_get_map_file, methods=['GET'])
         # 建图与地图管理
         self.app.add_url_rule('/start_mapping', view_func=self._handle_start_mapping, methods=['POST'])
         self.app.add_url_rule('/update_mapping', view_func=self._handle_update_mapping, methods=['POST'])
@@ -4091,6 +4071,36 @@ class NavigationServer:
     def _handle_get_logs(self):
         with self._log_lock:
             return jsonify({'logs': list(self.log_buffer)}), 200
+
+    def _handle_list_map_files(self):
+        """List downloadable map bundles without exposing arbitrary robot files."""
+        try:
+            bundles = {}
+            for filename in os.listdir(MAP_BASE_DIR):
+                if os.path.basename(filename) != filename:
+                    continue
+                suffix = next((item for item in MAP_SYNC_SUFFIXES if filename.endswith(item)), None)
+                if suffix and os.path.isfile(os.path.join(MAP_BASE_DIR, filename)):
+                    bundles.setdefault(filename[:-len(suffix)], []).append(filename)
+            maps = [
+                {'name': name, 'files': sorted(files)}
+                for name, files in sorted(bundles.items())
+                if any(item.endswith('.yaml') for item in files)
+            ]
+            return jsonify({'maps': maps}), 200
+        except OSError as error:
+            logger.warning('Cannot list map files: %s', error)
+            return jsonify({'error': 'map_directory_unavailable'}), 503
+
+    def _handle_get_map_file(self, filename):
+        """Download one whitelisted file from MAP_BASE_DIR only."""
+        if (
+            os.path.basename(filename) != filename or
+            not filename.endswith(MAP_SYNC_SUFFIXES) or
+            not os.path.isfile(os.path.join(MAP_BASE_DIR, filename))
+        ):
+            return jsonify({'error': 'map_file_not_found'}), 404
+        return send_from_directory(MAP_BASE_DIR, filename, as_attachment=True)
 
     def _handle_set_initial_pose(self):
         generation = None
@@ -4182,10 +4192,11 @@ class NavigationServer:
             'last_queue_summary': self._get_last_queue_summary(),
         }), 200
 
-    def _handle_get_depth_obstacle_status(self):
+    def _depth_obstacle_status_payload(self):
         status, status_age = self._depth_status_snapshot()
         gate_error = self._depth_obstacle_error()
         detail = self._depth_status_detail(gate_error or 'ready')
+        detail['ready'] = gate_error is None
         if gate_error is None:
             detail['state'] = 'ready'
         elif gate_error == 'depth_false_obstacle':
@@ -4198,9 +4209,19 @@ class NavigationServer:
         detail['gate_error'] = gate_error
         if isinstance(status, dict):
             detail['status'] = status
-        return jsonify(detail), 200
+        return detail
+
+    def _handle_get_depth_obstacle_status(self):
+        return jsonify(self._depth_obstacle_status_payload()), 200
 
     def _handle_get_current_pose(self):
+        depth_status = self._depth_obstacle_status_payload()
+        depth = {
+            'ready': depth_status['ready'],
+            'state': depth_status['state'],
+            'reason': depth_status.get('reason', ''),
+            'status_age': depth_status['status_age'],
+        }
         try:
            if not self.navigator.tf_buffer.can_transform(
                    'map', 'base_link', rclpy.time.Time()):
@@ -4212,14 +4233,16 @@ class NavigationServer:
                        'localized': False,
                        'stale': True,
                        'reason': f'TF map->base_link unavailable; showing cached pose age {age_sec:.1f}s',
-                       'pose': cached_pose
+                       'pose': cached_pose,
+                       'depth': depth,
                    }), 200
                return jsonify({
                    'status': 'unlocalized',
                    'localized': False,
                    'stale': False,
                    'reason': 'TF map->base_link unavailable',
-                   'pose': None
+                   'pose': None,
+                   'depth': depth,
                }), 200
            x, y, yaw = self.navigator.getCurrentPose()
            localized = all(math.isfinite(v) for v in (x, y, yaw))
@@ -4233,10 +4256,11 @@ class NavigationServer:
                'localized': localized,
                'stale': False,
                'reason': '' if localized else 'pose has non-finite coordinates',
-               'pose': {'x': x, 'y': y, 'theta': yaw}
+               'pose': {'x': x, 'y': y, 'theta': yaw},
+               'depth': depth,
            }), 200
         except Exception as e:
-            return jsonify({'error': str(e)}), 500
+            return jsonify({'error': str(e), 'depth': depth}), 500
 
     def _handle_get_current_scan(self):
         """Return only the newest scan; HTTP requests cannot accumulate old frames."""
@@ -4245,12 +4269,21 @@ class NavigationServer:
             received_at = self._last_scan_time
         if scan is None:
             return jsonify({'error': 'scan_not_ready'}), 503
+
+        def json_number(value):
+            """Keep the browser response valid JSON when a laser return is NaN/Inf."""
+            try:
+                value = float(value)
+                return value if math.isfinite(value) else None
+            except (TypeError, ValueError):
+                return None
+
         return jsonify({
-            'angle_min': float(scan.angle_min),
-            'angle_increment': float(scan.angle_increment),
-            'range_min': float(scan.range_min),
-            'range_max': float(scan.range_max),
-            'ranges': list(scan.ranges),
+            'angle_min': json_number(scan.angle_min),
+            'angle_increment': json_number(scan.angle_increment),
+            'range_min': json_number(scan.range_min),
+            'range_max': json_number(scan.range_max),
+            'ranges': [json_number(value) for value in scan.ranges],
             'age': max(0.0, time.time() - received_at),
         }), 200
 
