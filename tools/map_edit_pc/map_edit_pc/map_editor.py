@@ -29,6 +29,160 @@ from map_edit_pc import __version__ as MAP_EDIT_PC_VERSION
 import requests
 import roslibpy
 
+_LOCALIZATION_ERROR_MESSAGES = {
+    'manual_relocalization_required': '需要手动重定位',
+    'localization_switching': '定位配置正在切换',
+    'startup_localization_pending': '启动定位正在验证',
+    'tf_unavailable': '定位坐标变换尚不可用',
+    'tf_stale': '定位坐标变换已过期',
+    'pose_invalid': '定位位姿无效',
+    'pose_out_of_bounds': '定位位姿超出地图范围',
+    'pose_jump': '定位位姿发生异常跳变',
+    'relocalization_no_match': '重定位未找到匹配',
+    'relocalization_safety_gate': '匹配修正量超出安全阈值',
+    'relocalization_pending': '重定位正在验证',
+    'localization_not_ready': '定位尚未就绪',
+}
+_LOCALIZATION_ERROR_CODES = frozenset(_LOCALIZATION_ERROR_MESSAGES)
+
+
+def _localization_snapshot(payload):
+    """Normalize localization fields from /nav_state or a navigation error."""
+    payload = payload if isinstance(payload, dict) else {}
+    localization = payload.get('localization')
+    localization = localization if isinstance(localization, dict) else {}
+    relocalization = (
+        payload.get('relocalization') or localization.get('relocalization'))
+    relocalization = relocalization if isinstance(relocalization, dict) else {}
+    ready = localization.get('navigation_ready') is True
+    reason = (
+        payload.get('reason') or localization.get('reason') or
+        relocalization.get('reason') or '')
+    code = payload.get('error_code') or localization.get('error_code')
+
+    if ready:
+        code = None
+    elif not code:
+        reason_key = str(reason).lower()
+        mode = str(localization.get('mode') or '').lower()
+        if 'manual_relocalization_required' in reason_key:
+            code = 'manual_relocalization_required'
+        elif 'safety_gate' in reason_key:
+            code = 'relocalization_safety_gate'
+        elif 'no_match' in reason_key:
+            code = 'relocalization_no_match'
+        elif localization.get('switching') or mode.startswith('switching'):
+            code = 'localization_switching'
+        elif mode == 'manual_initial_pose_pending':
+            code = 'relocalization_pending'
+        elif any(token in mode for token in ('startup', 'initializing')):
+            code = 'startup_localization_pending'
+        else:
+            code = 'localization_not_ready'
+
+    return {
+        'navigation_ready': ready,
+        'error_code': code,
+        'message': (
+            payload.get('message') or localization.get('message') or
+            ('定位已就绪' if ready else _LOCALIZATION_ERROR_MESSAGES.get(
+                code, '定位尚未就绪'))
+        ),
+        'reason': reason,
+        'localization': localization,
+        'relocalization': relocalization,
+    }
+
+
+def _format_localization_details(payload):
+    """Build a user-facing Chinese explanation for localization failures."""
+    snapshot = _localization_snapshot(payload)
+    code = snapshot.get('error_code') or 'localization_not_ready'
+    summary = _LOCALIZATION_ERROR_MESSAGES.get(
+        code, snapshot.get('message') or '定位尚未就绪')
+    lines = [
+        summary,
+        f'错误代码：{code}',
+    ]
+    if snapshot.get('message') and snapshot['message'] != summary:
+        lines.append(f"服务端信息：{snapshot['message']}")
+    if snapshot.get('reason'):
+        lines.append(f"原因：{snapshot['reason']}")
+
+    localization = snapshot['localization']
+    location_bits = []
+    if localization.get('mode'):
+        location_bits.append(f"模式={localization['mode']}")
+    if localization.get('config'):
+        location_bits.append(f"配置={localization['config']}")
+    if 'pose_trusted' in localization:
+        location_bits.append(
+            f"位姿可信={'是' if localization['pose_trusted'] else '否'}")
+    if location_bits:
+        lines.append('定位状态：' + '；'.join(location_bits))
+
+    relocalization = snapshot['relocalization']
+
+    def metric(key):
+        value = relocalization.get(key)
+        if (
+            isinstance(value, (int, float)) and not isinstance(value, bool) and
+            math.isfinite(float(value))
+        ):
+            return float(value)
+        return None
+
+    if 'score' in relocalization or 'origin_score' in relocalization:
+        score = metric('score')
+        origin_score = metric('origin_score')
+        lines.append(
+            f"匹配分数={'--' if score is None else f'{score:.3f}'}；"
+            f"原位置分数={'--' if origin_score is None else f'{origin_score:.3f}'}")
+
+    if 'correction_distance' in relocalization:
+        distance = metric('correction_distance')
+        lines.append(
+            f"修正距离：{'--' if distance is None else f'{distance:.3f} m'}")
+    if 'correction_yaw' in relocalization:
+        yaw = metric('correction_yaw')
+        lines.append(
+            '修正角度：--' if yaw is None else
+            f'修正角度：{yaw:.3f} rad（{math.degrees(yaw):.2f}°）')
+
+    def flag_text(value):
+        return '是' if value is True else '否' if value is False else '未知'
+
+    result_bits = []
+    if 'matched' in relocalization:
+        result_bits.append(
+            f"匹配成功={flag_text(relocalization['matched'])}")
+    if 'accepted' in relocalization:
+        result_bits.append(
+            f"已接受={flag_text(relocalization['accepted'])}")
+    if result_bits:
+        lines.append('匹配结果：' + '；'.join(result_bits))
+    return '\n'.join(lines)
+
+
+def _localization_status_text(payload):
+    snapshot = _localization_snapshot(payload)
+    if snapshot['navigation_ready']:
+        return '定位已就绪'
+    code = snapshot.get('error_code') or 'localization_not_ready'
+    message = _LOCALIZATION_ERROR_MESSAGES.get(
+        code, snapshot.get('message') or '定位尚未就绪')
+    return f"定位未就绪：{message} [{code}]"
+
+
+def _is_localization_failure(payload):
+    return (
+        isinstance(payload, dict) and (
+            payload.get('error') == 'Robot localization is not ready' or
+            payload.get('error_code') in _LOCALIZATION_ERROR_CODES
+        )
+    )
+
+
 # --- roslibpy 补丁：究极解决 "fragment" 处理器缺失及消息重组问题 ---
 try:
     import json
@@ -187,7 +341,20 @@ class MapEditor(QMainWindow):
 
         self.api_base_url = f"http://{self.default_ip}:{self.api_port}"
         # 导航状态缓存：轮询失败时保持上次成功结果，避免误报「无法连接服务器」
-        self._nav_status_cache = ("就绪", "color: #5cb85c;")
+        self._localization_status = _localization_snapshot({
+            'error_code': 'startup_localization_pending',
+            'message': '正在等待机器人定位状态',
+            'reason': '尚未收到 /nav_state',
+            'localization': {'navigation_ready': False},
+        })
+        self._localization_ready = False
+        self._nav_status_cache = (
+            _localization_status_text(self._localization_status),
+            "color: #f0ad4e;",
+        )
+        self._apply_nav_status(*self._nav_status_cache)
+        self.statusBar().showMessage(
+            _localization_status_text(self._localization_status))
         self._nav_api_timeout = 2.0
         self._depth_status_cache = ("Depth: --", "color: #64748b;")
         self._depth_popup_suppress_until = 0.0
@@ -316,6 +483,11 @@ class MapEditor(QMainWindow):
             return
         self.default_ip = ip
         self.api_base_url = f"http://{ip}:{self.api_port}"
+        self._mark_localization_pending(
+            'startup_localization_pending',
+            '正在等待新机器人的定位状态',
+            '机器人连接已切换',
+        )
         self.connect_to_ros(ip)
         self.statusBar().showMessage(f"正在连接机器人 {ip} …")
 
@@ -545,11 +717,13 @@ class MapEditor(QMainWindow):
         elif name == 'scan':
             self._apply_laser_scan(result)
         elif name == 'status':
-            depth, nav = result
+            depth, nav_state = result
             if depth is not None:
                 self._apply_depth_status(*depth)
-            if nav is not None:
-                self._apply_nav_status(*nav)
+            if nav_state is not None:
+                self._apply_navigation_state(nav_state)
+        elif name == 'localization_failure':
+            self._apply_localization_state(result)
 
     def _poll_robot_pose(self):
         """Schedule the latest robot pose fetch without blocking Qt."""
@@ -1011,6 +1185,64 @@ class MapEditor(QMainWindow):
         
         self.statusBar().showMessage("就绪：左键拖拽，右键采样")
 
+    def _apply_localization_state(self, payload):
+        """Cache readiness and keep the UI explicit while localization is unsafe."""
+        was_ready = self._localization_ready
+        snapshot = _localization_snapshot(payload)
+        self._localization_status = snapshot
+        self._localization_ready = snapshot['navigation_ready']
+        if self._localization_ready:
+            self.nav_status_label.setToolTip('定位已就绪')
+            if not was_ready:
+                self.statusBar().showMessage('定位已就绪，可以执行导航', 3000)
+        else:
+            text = _localization_status_text(snapshot)
+            self._apply_nav_status(text, 'color: #d97706; font-weight: bold;')
+            self.nav_status_label.setToolTip(
+                _format_localization_details(snapshot))
+            self.statusBar().showMessage(text)
+        return snapshot
+
+    def _apply_navigation_state(self, payload):
+        snapshot = self._apply_localization_state(payload)
+        if snapshot['navigation_ready']:
+            self._apply_nav_status(*self._format_nav_status(payload))
+
+    def _mark_localization_pending(self, error_code, message, reason=''):
+        localization = dict(
+            self._localization_status.get('localization') or {})
+        for key in ('error_code', 'message', 'reason', 'relocalization'):
+            localization.pop(key, None)
+        localization['navigation_ready'] = False
+        localization['pose_trusted'] = False
+        if error_code == 'relocalization_pending':
+            localization['mode'] = 'manual_initial_pose_pending'
+        elif error_code == 'startup_localization_pending':
+            localization['mode'] = 'navigation_local_initializing'
+        self._apply_localization_state({
+            'error_code': error_code,
+            'message': message,
+            'reason': reason,
+            'localization': localization,
+        })
+
+    def _ensure_localization_ready(self, action_label):
+        if self._localization_ready:
+            return True
+        detail = _format_localization_details(self._localization_status)
+        text = (
+            f'{action_label}未发送：'
+            f'{_localization_status_text(self._localization_status)}')
+        self.statusBar().showMessage(text)
+        QMessageBox.warning(
+            self,
+            '定位未就绪',
+            f'{text}。\n\n{detail}\n\n'
+            '请等待状态栏显示“定位已就绪”；若提示需要手动重定位，'
+            '请在地图中重新指定机器人位置。',
+        )
+        return False
+
     def _format_nav_status(self, res):
         """将 /nav_state 响应转为显示文案与样式。"""
         state = res.get('state', 'IDLE')
@@ -1103,6 +1335,18 @@ class MapEditor(QMainWindow):
         error_info = res.get('error', '未知错误') if res else '无法连接服务器'
         self.signal_status_message.emit(f"{action_label}失败: {error_info}")
 
+        if _is_localization_failure(res):
+            snapshot = _localization_snapshot(res)
+            self.signal_poll_result.emit('localization_failure', res)
+            self.signal_show_critical.emit(
+                '定位未就绪',
+                f"{action_label}未执行。\n\n"
+                f"{_format_localization_details(snapshot)}\n\n"
+                '请等待状态栏显示“定位已就绪”；若错误要求手动重定位，'
+                '请在地图中重新指定机器人位置。',
+            )
+            return
+
         depth_errors = {'depth_obstacles_not_ready', 'depth_false_obstacle'}
         if isinstance(res, dict) and res.get('error') in depth_errors:
             depth_status = res.get('depth_status') or {}
@@ -1158,7 +1402,7 @@ class MapEditor(QMainWindow):
             )
             if resp.status_code != 200:
                 return depth, None
-            nav = self._format_nav_status(resp.json())
+            nav = resp.json()
         except Exception:
             # 短暂超时/繁忙时不改状态栏，继续显示上次真实状态
             nav = None
@@ -1199,13 +1443,36 @@ class MapEditor(QMainWindow):
 
     def save_map(self):
         # self.file_name = self.map_name_edit.text() // 改成默认名字
-        self.is_mapping_active = False
         res = self.call_api('/save_map', data={'map_name': self.file_name})
-        
+
         if res and res.get('status') == 'success':
-            QMessageBox.information(self, "INFO", "保存成功")
+            self.is_mapping_active = False
+            if res.get('requires_map_reload'):
+                self._mark_localization_pending(
+                    'map_reload_required',
+                    '地图已保存，重新加载地图并完成定位后才能导航',
+                    f'地图={self.file_name}',
+                )
+            QMessageBox.information(
+                self, "INFO", res.get('message') or "地图保存成功")
+            return
+
+        if res and (
+                res.get('requires_map_reload')
+                or res.get('error_code')
+                == 'map_save_not_allowed_in_localization'):
+            self.is_mapping_active = False
+        if not res:
+            detail = (
+                "无法连接服务器或请求超时；客户端保留当前建图状态，"
+                "请检查服务端日志后再操作。")
         else:
-            QMessageBox.warning(self, "警告", f"保存失败: {res.get('error', '未知错误') if res else '失败'}")
+            detail = res.get('message') or res.get('error') or '未知错误'
+            if res.get('error_code'):
+                detail += f"\n错误码: {res['error_code']}"
+            if res.get('reason') and res['reason'] not in detail:
+                detail += f"\n原因: {res['reason']}"
+        QMessageBox.warning(self, "地图保存失败", detail)
 
     def request_cancel_navigation(self):
         """向服务端发送取消导航的请求"""
@@ -1223,6 +1490,8 @@ class MapEditor(QMainWindow):
         """下发单点导航任务，包含自动可达性检测"""
         if self.selected_point_index is None: 
             QMessageBox.warning(self, "提示", "请先在列表中选中一个点位")
+            return
+        if not self._ensure_localization_ready("单点导航"):
             return
         point = self.points[self.selected_point_index]
         
@@ -1296,6 +1565,8 @@ class MapEditor(QMainWindow):
         if not home_point:
             QMessageBox.warning(self, "警告", f"未找到工位 {home_tag}，无法返航")
             return
+        if not self._ensure_localization_ready("返航请求"):
+            return
             
         def do_home_nav():
             self.signal_status_message.emit(f"正启动返航任务...")
@@ -1313,6 +1584,8 @@ class MapEditor(QMainWindow):
         """发布系列导航任务（多点跟随），若有点不可达则拦截并报错"""
         if not self.points:
             QMessageBox.warning(self, "警告", "工位列表为空，无法发布任务")
+            return
+        if not self._ensure_localization_ready("队列导航"):
             return
 
         def do_batch_nav():
@@ -1400,6 +1673,7 @@ class MapEditor(QMainWindow):
         res = self.call_api('/update_mapping', data={'map_name': self.file_name})
 
         if res and res.get('status') == 'success':
+            self.is_mapping_active = True
             QMessageBox.information(self, "info", "已进入局部地图更新模式。请确认现在机器人处于正确位置。保存地图时会自动覆盖旧地图。")
         else:
             QMessageBox.critical(self, "错误", "失败。请检查服务端日志获取更多信息。")
@@ -1452,8 +1726,21 @@ class MapEditor(QMainWindow):
             }
             response = requests.post(url, json=payload, timeout=5)
             if response.status_code == 200:
-                self.statusBar().showMessage(f"初始位姿设定成功: x={x:.2f}, y={y:.2f}, theta={theta:.2f}")
-                QMessageBox.information(self, "成功", "初始位姿已设定。")
+                result = response.json()
+                if result.get('status') == 'pending':
+                    self._mark_localization_pending(
+                        'relocalization_pending',
+                        '重定位请求已提交，正在进行扫描匹配验证',
+                        result.get('reason') or 'pending',
+                    )
+                    QMessageBox.information(
+                        self, "验证中",
+                        "重定位请求已提交。仅位置误差不超过1.2米、"
+                        "方向误差不超过45度的匹配结果会生效。")
+                else:
+                    self.statusBar().showMessage(
+                        f"初始位姿设定成功: x={x:.2f}, y={y:.2f}, theta={theta:.2f}")
+                    QMessageBox.information(self, "成功", "初始位姿已设定。")
             else:
                 QMessageBox.warning(self, "失败", f"设定初始位姿失败: {response.text}")
         except Exception as e:
@@ -1470,7 +1757,13 @@ class MapEditor(QMainWindow):
             self.file_name = os.path.splitext(os.path.basename(file_path))[0]
             # 通过 API 通知服务端切换地图
             res = self.call_api('/change_map', data={'map_name': self.file_name})
-            if res and res.get('error'):
+            if res and res.get('status') == 'success':
+                self._mark_localization_pending(
+                    'startup_localization_pending',
+                    '地图已切换，正在重新建立定位',
+                    f'地图={self.file_name}',
+                )
+            elif res and res.get('error'):
                 QMessageBox.critical(self, "切换地图失败", f"{res.get('error')}")
     
     def update_map_display(self):

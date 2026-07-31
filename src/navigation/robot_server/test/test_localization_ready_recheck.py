@@ -1,5 +1,4 @@
 import ast
-import json
 import math
 import os
 from pathlib import Path
@@ -35,6 +34,9 @@ class FakeLogger:
     def error(self, *_args):
         pass
 
+    def exception(self, *_args):
+        pass
+
 
 def _load_method(name):
     tree = ast.parse(HTTP_SERVER.read_text(encoding='utf-8'))
@@ -54,8 +56,7 @@ def _load_method(name):
         'LOCALIZATION_SWITCH_SETTLE_SEC': 0.0,
         'STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS': 3,
         'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC': 5.0,
-        'STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC': 1.0,
-        'AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING': True,
+        'STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC': 12.0,
         'STARTUP_DOCK_REVERSE_YAW': True,
         'STARTUP_DOCK_FORWARD_OFFSET': -0.27,
         'STARTUP_DOCK_LATERAL_OFFSET': -0.045,
@@ -76,6 +77,9 @@ def test_startup_pose_always_uses_calibrated_dock_pose():
     assert 'ROBOT_STARTUP_DOCK_REVERSE_YAW", "true"' in text
     assert 'ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"' in text
     assert 'ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"' in text
+    assert 'last_known_pose' not in text
+    assert 'AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING' not in text
+    assert '_maybe_trigger_dock_startup_recovery' not in text
 
     server = types.SimpleNamespace()
     server._normalize_angle = lambda angle: math.atan2(
@@ -97,7 +101,7 @@ def test_startup_pose_always_uses_calibrated_dock_pose():
     assert pose['theta'] == pytest.approx(0.0)
 
 
-def test_dock_startup_uses_stable_seed_despite_low_scan_score():
+def test_dock_startup_rejects_low_scan_score_and_waits_full_probe_timeout():
     server = types.SimpleNamespace(
         _localization_generation=7,
         _localization_generation_lock=threading.RLock(),
@@ -119,14 +123,20 @@ def test_dock_startup_uses_stable_seed_despite_low_scan_score():
     }
     server.navigator = types.SimpleNamespace(
         count_subscribers=lambda _topic: 1)
-    server._wait_static_map_received = lambda _timeout: True
+    server._wait_static_map_received = lambda *_args, **_kwargs: True
     server._normalize_angle = lambda angle: angle
-    server._publish_initial_pose_and_wait_status = lambda *_args: ({
-        'accepted': False,
-        'reason': 'safety_gate',
-        'score': 0.56,
-        'origin_score': 0.28,
-    }, 1)
+    validation_timeouts = []
+
+    def publish(_pose, timeout, _generation):
+        validation_timeouts.append(timeout)
+        return ({
+            'accepted': False,
+            'reason': 'safety_gate',
+            'score': 0.56,
+            'origin_score': 0.28,
+        }, 1)
+
+    server._publish_initial_pose_and_wait_status = publish
     server._scan_relocalization_status_ok = lambda _status: False
     server._scan_relocalization_seed_pose_ok = lambda _status: False
     server._matched_pose_from_status = lambda _status: None
@@ -137,25 +147,75 @@ def test_dock_startup_uses_stable_seed_despite_low_scan_score():
     server._switch_to_navigation_localization_if_needed = (
         lambda reason, generation, pose: (
             switch_calls.append((reason, generation, pose)) or True))
-    saved = []
-    server._save_pose_to_file = lambda *pose, **kwargs: (
-        saved.append((pose, kwargs)) or True)
     server._try_recover_startup_localization_ready = lambda _context: True
-    server._mark_pose_untrusted = lambda _reason: pytest.fail(
-        'deterministic dock startup must not be marked untrusted')
+    untrusted = []
+    server._mark_pose_untrusted = (
+        lambda reason, *_args: untrusted.append(reason))
+    server._set_localization_mode = lambda *_args: None
 
     types.MethodType(
         _load_method('_restore_initial_pose_when_ready_locked'), server)(7)
 
-    expected = (-0.0205, 0.0385, 0.0)
-    assert stable_calls == [expected]
-    assert switch_calls == [
-        ('deterministic dock startup pose restored', 7, expected)]
-    assert saved == [
-        (expected, {
-            'source': 'dock_pose_from_home_tag_0',
-            'generation': 7,
-        })]
+    assert validation_timeouts == [12.0]
+    assert stable_calls == []
+    assert switch_calls == []
+    assert untrusted == [
+        'startup pose restore did not match the current scan']
+
+
+@pytest.mark.parametrize('blocked_by', ['subscriber', 'map'])
+def test_early_startup_wait_failure_keeps_the_fixed_dock_seed(blocked_by):
+    server = types.SimpleNamespace(
+        _localization_generation=7,
+        _localization_generation_lock=threading.RLock(),
+        _pose_restore_done=threading.Event(),
+        _startup_relocalization_seed_pose=None,
+        post_goal_self_localization_timeout=1.0,
+        navigation_manager=None,
+    )
+    server._current_localization_generation = lambda: 7
+    server._resolve_startup_pose = lambda: {
+        'x': -0.0205,
+        'y': 0.0385,
+        'theta': 0.0,
+        'source': 'dock_pose_from_home_tag_0',
+    }
+    server._get_localization_status = lambda: {
+        'config': NAVIGATION_CONFIG,
+        'switching': False,
+    }
+    server._normalize_angle = lambda angle: angle
+    server.navigator = types.SimpleNamespace(
+        count_subscribers=lambda _topic: int(blocked_by != 'subscriber'))
+    server._wait_static_map_received = (
+        lambda *_args, **_kwargs: blocked_by != 'map')
+    server._prepare_startup_relocalization_retry = (
+        lambda *_args: True)
+    server._mark_pose_untrusted = lambda *_args: None
+    server._try_recover_startup_localization_ready = lambda _context: False
+    server._publish_initial_pose_and_wait_status = lambda *_args: pytest.fail(
+        'startup must not publish before subscriber and map are ready')
+
+    restore = _load_method('_restore_initial_pose_when_ready_locked')
+    if blocked_by == 'subscriber':
+        class FastTime:
+            now = 0.0
+
+            @classmethod
+            def time(cls):
+                cls.now += 2.0
+                return cls.now
+
+            @staticmethod
+            def sleep(_seconds):
+                pass
+
+        restore.__globals__['time'] = FastTime
+
+    types.MethodType(restore, server)(7)
+
+    assert server._startup_relocalization_seed_pose == (
+        -0.0205, 0.0385, 0.0)
 
 
 class FakeNavigator:
@@ -191,22 +251,24 @@ class FakeServer:
         self._localization_switching = threading.Event()
         self._localization_generation = 7
         self._localization_generation_lock = threading.RLock()
+        self._static_map_lock = threading.Lock()
+        self._static_map_received = True
+        self._static_map_expected_generation = 7
+        self._static_map_received_generation = 7
         self._pose_restore_done = threading.Event()
         self._pose_restore_done.set()
         self._pose_trusted = threading.Event()
         self._pose_trusted.set()
-        self._pose_save_enabled = threading.Event()
-        self._pose_save_enabled.set()
         self._manual_relocalization_required = False
         self._startup_relocalization_generation = 7
         self._startup_relocalization_started_monotonic = 10.0
         self._startup_relocalization_request_id = 101
         self._startup_relocalization_expected_pose = (1.0, 2.0, 0.3)
+        self._startup_relocalization_seed_pose = (1.0, 2.0, 0.3)
         self._startup_relocalization_probe_attempts = 1
         self._startup_relocalization_retry_after_monotonic = 0.0
         self._startup_relocalization_probe_exhausted_logged = False
         self._startup_relocalization_rejection_logged_id = None
-        self._dock_startup_recovery_generation = None
         self._relocalization_condition = threading.Condition()
         self._latest_relocalization_trajectory_id = 3
         requested_pose = {'x': 1.0, 'y': 2.0, 'yaw': 0.3}
@@ -229,11 +291,15 @@ class FakeServer:
             'correction_yaw': 0.02,
             'requested_pose': requested_pose.copy(),
         }
+        self._last_relocalization_diagnostic = (
+            self._last_relocalization_status.copy())
+        self._last_localization_failure_reason = None
+        self._localization_source = 'fixed_dock_startup'
+        self._relocalization_request_context = {}
         self.mode = 'navigation_local_initializing'
         self.config = NAVIGATION_CONFIG
         self.health = (True, '')
         self.trusted_reason = None
-        self.dock_recovery_calls = 0
         self.navigator = FakeNavigator()
         self._last_pose_health_sample = object()
         self.post_goal_self_localization_min_score = 0.62
@@ -256,6 +322,7 @@ class FakeServer:
             'config': self.config,
             'switching': self._localization_switching.is_set(),
             'navigation_ready': self._navigation_localization_ready.is_set(),
+            'pose_trusted': self._pose_trusted.is_set(),
         }
 
     def _check_pose_health(self):
@@ -280,9 +347,15 @@ class FakeServer:
             requested.get('x'), requested.get('y'), requested.get('yaw')
         ) == expected_pose
 
-    def _set_localization_mode(self, mode, config):
+    def _set_localization_mode(self, mode, config, generation=None):
+        if (
+                generation is not None
+                and generation != self._localization_generation
+        ):
+            return False
         self.mode = mode
         self.config = config
+        return True
 
     def _set_manual_relocalization_required(self, required, reason):
         self._manual_relocalization_required = bool(required)
@@ -291,9 +364,6 @@ class FakeServer:
     def _mark_pose_trusted(self, reason):
         self._pose_trusted.set()
         self.trusted_reason = reason
-
-    def _maybe_trigger_dock_startup_recovery(self, _context):
-        self.dock_recovery_calls += 1
 
     def _rollback_manual_initial_pose(self, *_args):
         return False
@@ -306,10 +376,9 @@ def _bind_recover(server):
     commit = _load_method('_commit_navigation_localization_ready')
     server._commit_navigation_localization_ready = types.MethodType(
         commit, server)
-    current_pose_ok = _load_method(
-        '_scan_relocalization_current_pose_ok')
-    server._scan_relocalization_current_pose_ok = types.MethodType(
-        current_pose_ok, server)
+    seed_pose_ok = _load_method('_scan_relocalization_seed_pose_ok')
+    server._scan_relocalization_seed_pose_ok = types.MethodType(
+        seed_pose_ok, server)
     method = _load_method('_try_recover_startup_localization_ready')
     server._try_recover_startup_localization_ready = types.MethodType(
         method, server)
@@ -318,6 +387,15 @@ def _bind_recover(server):
 def _recover(server, context='test'):
     _bind_recover(server)
     return server._try_recover_startup_localization_ready(context)
+
+
+def _failure_payload(server, context='navigate_to_pose precheck'):
+    server._relocalization_diagnostic_snapshot = types.MethodType(
+        _load_method('_relocalization_diagnostic_snapshot'), server)
+    server._pose_health_error_code = _load_method(
+        '_pose_health_error_code')
+    return types.MethodType(
+        _load_method('_localization_failure_payload'), server)(context)
 
 
 def test_healthy_startup_pose_recovers_navigation_ready():
@@ -329,7 +407,7 @@ def test_healthy_startup_pose_recovers_navigation_ready():
     assert server.trusted_reason == 'startup localization recovered after test'
 
 
-def test_startup_accepts_an_already_aligned_current_scan():
+def test_startup_retry_accepts_only_the_scan_validated_fixed_seed():
     server = FakeServer()
     server._last_relocalization_status['accepted'] = False
     server._last_relocalization_status['reason'] = 'safety_gate'
@@ -345,14 +423,14 @@ def test_startup_accepts_an_already_aligned_current_scan():
     ambiguous._last_relocalization_status['score'] = 0.673
     ambiguous._last_relocalization_status['origin_score'] = 0.655
     ambiguous._last_relocalization_status['correction_distance'] = 0.8
-    assert not _recover(ambiguous, 'ambiguous startup scan')
+    assert _recover(ambiguous, 'fixed seed remains valid')
 
-    low_score = FakeServer()
-    low_score._last_relocalization_status['accepted'] = False
-    low_score._last_relocalization_status['reason'] = 'safety_gate'
-    low_score._last_relocalization_status['score'] = 0.649
-    low_score._last_relocalization_status['origin_score'] = 0.64
-    assert not _recover(low_score, 'low-score startup scan')
+    low_origin_score = FakeServer()
+    low_origin_score._last_relocalization_status['accepted'] = False
+    low_origin_score._last_relocalization_status['reason'] = 'safety_gate'
+    low_origin_score._last_relocalization_status['score'] = 0.70
+    low_origin_score._last_relocalization_status['origin_score'] = 0.499
+    assert not _recover(low_origin_score, 'unverified fixed seed')
 
 
 def test_saved_or_manual_seed_uses_its_origin_scan_score():
@@ -431,8 +509,10 @@ def test_manual_pose_commits_only_inside_operator_tolerance():
     def prepare(status):
         server = FakeServer()
         events = []
-        server._wait_initialpose_subscriber = lambda timeout_sec: True
-        server._wait_static_map_received = lambda timeout_sec: True
+        server._wait_initialpose_subscriber = (
+            lambda *_args, **_kwargs: True)
+        server._wait_static_map_received = (
+            lambda *_args, **_kwargs: True)
         server._publish_initial_pose_and_wait_status = (
             lambda *_args: (status, 12))
         server._manual_relocalization_within_tolerance = types.MethodType(
@@ -449,18 +529,12 @@ def test_manual_pose_commits_only_inside_operator_tolerance():
             lambda *_args, **_kwargs: (
                 events.append('commit') or
                 server._navigation_localization_ready.set() or True))
-        def save_pose(*_args, **_kwargs):
-            assert not server._localization_switching.is_set()
-            events.append('save')
-            return True
-
-        server._save_pose_to_file = save_pose
         prepare_retry = _load_method(
             '_prepare_startup_relocalization_retry')
         server._prepare_startup_relocalization_retry = types.MethodType(
             prepare_retry, server)
         server._mark_pose_untrusted = (
-            lambda _reason: events.append('untrusted'))
+            lambda *_args: events.append('untrusted'))
         apply_pose = types.MethodType(
             _load_method('_apply_manual_initial_pose_locked'), server)
         return server, events, apply_pose
@@ -478,7 +552,7 @@ def test_manual_pose_commits_only_inside_operator_tolerance():
     accepted, accepted_events, apply_accepted = prepare(valid_status)
     apply_accepted(1.0, 2.0, 0.3, 7)
     assert accepted._navigation_localization_ready.is_set()
-    assert accepted_events == ['commit', 'save']
+    assert accepted_events == ['commit']
 
     rejected_status = {
         **valid_status,
@@ -544,10 +618,10 @@ def test_manual_coarse_match_strictly_rechecks_the_matched_pose():
     ]
     published = []
     stable_expected = []
-    server._wait_initialpose_subscriber = lambda timeout_sec: True
-    server._wait_static_map_received = lambda timeout_sec: True
+    server._wait_initialpose_subscriber = lambda *_args, **_kwargs: True
+    server._wait_static_map_received = lambda *_args, **_kwargs: True
 
-    def publish(pose, _timeout):
+    def publish(pose, _timeout, _generation):
         published.append(pose)
         return statuses.pop(0), len(published)
 
@@ -568,7 +642,6 @@ def test_manual_coarse_match_strictly_rechecks_the_matched_pose():
     server._commit_navigation_localization_ready = (
         lambda *_args, **_kwargs:
         server._navigation_localization_ready.set() or True)
-    server._save_pose_to_file = lambda *_args, **_kwargs: True
     apply_pose = types.MethodType(
         _load_method('_apply_manual_initial_pose_locked'), server)
 
@@ -610,10 +683,10 @@ def test_two_relocalization_hops_cannot_exceed_total_operator_tolerance():
     ]
     published = []
     untrusted = []
-    server._wait_initialpose_subscriber = lambda timeout_sec: True
-    server._wait_static_map_received = lambda timeout_sec: True
+    server._wait_initialpose_subscriber = lambda *_args, **_kwargs: True
+    server._wait_static_map_received = lambda *_args, **_kwargs: True
 
-    def publish(pose, _timeout):
+    def publish(pose, _timeout, _generation):
         published.append(pose)
         return statuses.pop(0), len(published)
 
@@ -630,7 +703,8 @@ def test_two_relocalization_hops_cannot_exceed_total_operator_tolerance():
         status['matched_pose'][key] for key in ('x', 'y', 'yaw'))
     server._prepare_startup_relocalization_retry = types.MethodType(
         _load_method('_prepare_startup_relocalization_retry'), server)
-    server._mark_pose_untrusted = lambda reason: untrusted.append(reason)
+    server._mark_pose_untrusted = (
+        lambda reason, *_args: untrusted.append(reason))
     apply_pose = types.MethodType(
         _load_method('_apply_manual_initial_pose_locked'), server)
 
@@ -654,8 +728,8 @@ def test_rejected_manual_pose_restores_previous_trusted_pose():
     }
     rollbacks = []
     untrusted = []
-    server._wait_initialpose_subscriber = lambda timeout_sec: True
-    server._wait_static_map_received = lambda timeout_sec: True
+    server._wait_initialpose_subscriber = lambda *_args, **_kwargs: True
+    server._wait_static_map_received = lambda *_args, **_kwargs: True
     server._publish_initial_pose_and_wait_status = (
         lambda *_args: (rejected_status, 12))
     server._manual_relocalization_within_tolerance = types.MethodType(
@@ -669,7 +743,8 @@ def test_rejected_manual_pose_restores_previous_trusted_pose():
         server._navigation_localization_ready.set() or True)
     server._rollback_manual_initial_pose = types.MethodType(
         _load_method('_rollback_manual_initial_pose'), server)
-    server._mark_pose_untrusted = lambda reason: untrusted.append(reason)
+    server._mark_pose_untrusted = (
+        lambda reason, *_args: untrusted.append(reason))
     apply_pose = types.MethodType(
         _load_method('_apply_manual_initial_pose_locked'), server)
 
@@ -693,10 +768,10 @@ def test_stale_manual_coarse_match_does_not_publish_a_recheck():
         'matched_pose': {'x': 1.08, 'y': 2.0, 'yaw': 0.4},
     }
     published = []
-    server._wait_initialpose_subscriber = lambda timeout_sec: True
-    server._wait_static_map_received = lambda timeout_sec: True
+    server._wait_initialpose_subscriber = lambda *_args, **_kwargs: True
+    server._wait_static_map_received = lambda *_args, **_kwargs: True
 
-    def publish(pose, _timeout):
+    def publish(pose, _timeout, _generation):
         published.append(pose)
         server._localization_generation = 8
         return status, 12
@@ -778,130 +853,12 @@ def test_recheck_preserves_localization_safety_guards():
     assert not _recover(server)
 
 
-def test_dock_recovery_does_not_supersede_manual_relocalization():
-    server = FakeServer()
-    server.mode = 'manual_initial_pose_pending'
-    server._navigation_localization_ready.clear()
-    server._nav_task_active = threading.Event()
-    server._dock_startup_recovery_running = threading.Event()
-    server.docking_client = types.SimpleNamespace(
-        get_status=lambda: 'CHARGING')
-
-    def unexpected_transition(*_args):
-        raise AssertionError('dock recovery superseded a manual request')
-
-    server._begin_localization_transition = unexpected_transition
-    trigger = types.MethodType(
-        _load_method('_maybe_trigger_dock_startup_recovery'), server)
-
-    assert not trigger('test')
-    assert server._current_localization_generation() == 7
-
-    server.mode = 'switching_to_navigation_local'
-    server._localization_switching.set()
-    assert not trigger('test')
-
-
-def test_dock_recovery_does_not_repeat_for_current_generation():
-    server = FakeServer()
-    server._navigation_localization_ready.clear()
-    server._nav_task_active = threading.Event()
-    server._dock_startup_recovery_running = threading.Event()
-    server._dock_startup_recovery_generation = 7
-    server.docking_client = types.SimpleNamespace(
-        get_status=lambda: 'CHARGING')
-
-    def unexpected_transition(*_args):
-        raise AssertionError('dock recovery repeated for the same generation')
-
-    server._begin_localization_transition = unexpected_transition
-    trigger = types.MethodType(
-        _load_method('_maybe_trigger_dock_startup_recovery'), server)
-
-    assert server._startup_relocalization_generation == 7
-    assert not trigger('test')
-    assert server._current_localization_generation() == 7
-
-
-def test_charge_signal_dropout_does_not_rearm_current_generation():
-    server = FakeServer()
-    server._navigation_localization_ready.clear()
-    server._nav_task_active = threading.Event()
-    server._dock_startup_recovery_running = threading.Event()
-    server._dock_startup_recovery_generation = 7
-    server.docking_client = types.SimpleNamespace(
-        get_status=lambda: 'DISCONNECTED')
-    trigger = types.MethodType(
-        _load_method('_maybe_trigger_dock_startup_recovery'), server)
-
-    assert not trigger('charge signal dropout')
-    assert server._dock_startup_recovery_generation == 7
-
-
-def test_late_charging_can_start_one_dock_recovery_after_boot_restore():
-    server = FakeServer()
-    server._navigation_localization_ready.clear()
-    server._nav_task_active = threading.Event()
-    server._dock_startup_recovery_running = threading.Event()
-    server.docking_client = types.SimpleNamespace(
-        get_status=lambda: 'CHARGING')
-    server._begin_localization_transition = types.MethodType(
-        _load_method('_begin_localization_transition'), server)
-    restored = threading.Event()
-    server._restore_initial_pose_when_ready = lambda _generation: restored.set()
-    trigger = types.MethodType(
-        _load_method('_maybe_trigger_dock_startup_recovery'), server)
-
-    # A normal boot restore owns the startup probe generation, but it was
-    # not a dock recovery because CHARGING arrived late.
-    assert server._startup_relocalization_generation == 7
-    assert server._dock_startup_recovery_generation is None
-    assert trigger('late charging')
-    assert restored.wait(1.0)
-    assert server._current_localization_generation() == 8
-    assert server._dock_startup_recovery_generation == 8
-
-
-def test_manual_transition_wins_dock_recovery_interleaving():
-    server = FakeServer()
-    server._navigation_localization_ready.clear()
-    server._nav_task_active = threading.Event()
-    server._dock_startup_recovery_running = threading.Event()
-    precheck_done = threading.Event()
-
-    def charging_status():
-        precheck_done.set()
-        return 'CHARGING'
-
-    server.docking_client = types.SimpleNamespace(get_status=charging_status)
-    server._begin_localization_transition = types.MethodType(
-        _load_method('_begin_localization_transition'), server)
-    restored = threading.Event()
-    server._restore_initial_pose_when_ready = lambda _generation: restored.set()
-    trigger = types.MethodType(
-        _load_method('_maybe_trigger_dock_startup_recovery'), server)
-    result = []
-
-    with server._localization_generation_lock:
-        dock_thread = threading.Thread(
-            target=lambda: result.append(trigger('interleaving')))
-        dock_thread.start()
-        assert precheck_done.wait(1.0)
-        manual_generation = server._begin_localization_transition(
-            'manual_initial_pose_pending', NAVIGATION_CONFIG)
-    dock_thread.join(1.0)
-
-    assert result == [False]
-    assert not restored.is_set()
-    assert server.mode == 'manual_initial_pose_pending'
-    assert server._current_localization_generation() == manual_generation
-    assert server._dock_startup_recovery_generation == manual_generation
-
-
 def test_missing_startup_evidence_requests_a_bound_scan_probe():
     server = FakeServer()
     server._startup_relocalization_request_id = None
     server._startup_relocalization_expected_pose = None
+    server.navigator.getCurrentPose = lambda: pytest.fail(
+        'startup probe must reuse the fixed dock seed')
 
     assert not _recover(server, 'map editor opened')
     assert server.navigator.requests == [(1.0, 2.0, 0.3)]
@@ -917,12 +874,20 @@ def test_missing_startup_evidence_requests_a_bound_scan_probe():
     assert unavailable.navigator.requests == []
     assert unavailable._startup_relocalization_request_id is None
 
+    stale_map = FakeServer()
+    stale_map._startup_relocalization_request_id = None
+    stale_map._startup_relocalization_expected_pose = None
+    stale_map._static_map_received_generation = 6
+    assert not _recover(stale_map, 'stale static map')
+    assert stale_map.navigator.requests == []
+    assert stale_map._startup_relocalization_request_id is None
+
 
 def test_missing_probe_result_retries_with_a_limit():
     server = FakeServer()
     server._last_relocalization_started = None
     server._last_relocalization_status = None
-    server._startup_relocalization_started_monotonic = time.monotonic() - 2.0
+    server._startup_relocalization_started_monotonic = time.monotonic() - 13.0
 
     assert not _recover(server, 'dropped result')
     assert server.navigator.requests == [(1.0, 2.0, 0.3)]
@@ -933,7 +898,7 @@ def test_missing_probe_result_retries_with_a_limit():
     exhausted._last_relocalization_started = None
     exhausted._last_relocalization_status = None
     exhausted._startup_relocalization_started_monotonic = (
-        time.monotonic() - 2.0)
+        time.monotonic() - 13.0)
     exhausted._startup_relocalization_probe_attempts = 3
 
     assert not _recover(exhausted, 'retry exhausted')
@@ -985,7 +950,7 @@ def test_timeout_recheck_keeps_result_that_arrives_during_commit():
     server = FakeServer()
     server._last_relocalization_started = None
     server._last_relocalization_status = None
-    server._startup_relocalization_started_monotonic = time.monotonic() - 2.0
+    server._startup_relocalization_started_monotonic = time.monotonic() - 13.0
 
     class InjectResultOnSecondSnapshot:
         def __init__(self):
@@ -1035,55 +1000,38 @@ def test_transition_clears_old_localization_evidence():
     assert generation == 8
     assert not server._navigation_localization_ready.is_set()
     assert not server._pose_trusted.is_set()
-    assert not server._pose_save_enabled.is_set()
     assert not server._pose_restore_done.is_set()
     assert not server._localization_switching.is_set()
     assert server._startup_relocalization_generation is None
     assert server._startup_relocalization_request_id is None
     assert server._startup_relocalization_expected_pose is None
+    assert server._startup_relocalization_seed_pose is None
     assert server._startup_relocalization_probe_attempts == 0
     assert server._startup_relocalization_retry_after_monotonic == 0.0
     assert not server._startup_relocalization_probe_exhausted_logged
     assert server._startup_relocalization_rejection_logged_id is None
     assert server._last_relocalization_started is None
     assert server._last_relocalization_status is None
+    assert server._last_relocalization_diagnostic is None
+    assert server._last_localization_failure_reason is None
+    assert server._relocalization_request_context == {}
     assert server._latest_relocalization_trajectory_id == -1
 
 
-def test_pose_persistence_rejects_unready_and_stale_generations(tmp_path):
-    server = FakeServer()
-    server._pose_file_lock = threading.Lock()
-    server._current_map_metadata = lambda: {
-        'map_file': '/maps/myfloor3',
-        'map_name': 'myfloor3',
-        'pbstream_size': 123,
-        'pbstream_mtime_ns': 456,
-    }
-    save = _load_method('_save_pose_to_file')
-    pose_file = tmp_path / 'last_known_pose.json'
-    save.__globals__.update({
-        'POSE_PERSISTENCE_ENABLED': True,
-        'POSE_SAVE_FILE': str(pose_file),
-    })
-    save = types.MethodType(save, server)
+def test_startup_localization_has_no_last_known_pose_or_charge_dependency():
+    text = HTTP_SERVER.read_text(encoding='utf-8')
+    bootstrap = text.split(
+        'def _start_localization_bootstrap', 1)[1].split(
+            'def _startup_localization_recovery_loop', 1)[0]
 
-    server._navigation_localization_ready.clear()
-    assert not save(1.0, 2.0, 0.3, 'unready', generation=7)
-    assert not pose_file.exists()
-
-    server._navigation_localization_ready.set()
-    assert not save(1.0, 2.0, 0.3, 'stale', generation=6)
-    assert not pose_file.exists()
-
-    assert save(1.0, 2.0, 0.3, 'validated', generation=7)
-    saved = json.loads(pose_file.read_text(encoding='utf-8'))
-    assert saved['source'] == 'validated'
-    assert saved['map_name'] == 'myfloor3'
-    assert not (tmp_path / 'last_known_pose.json.tmp').exists()
-
-    server._localization_switching.set()
-    assert not save(9.0, 9.0, 0.0, 'switching', generation=7)
-    assert json.loads(pose_file.read_text(encoding='utf-8')) == saved
+    assert 'last_known_pose' not in text
+    assert '_save_pose_to_file' not in text
+    assert '_pose_save_loop' not in text
+    assert 'POSE_PERSISTENCE_ENABLED' not in text
+    assert 'AUTO_RESTORE_LAST_POSE' not in text
+    assert 'CHARGING' not in bootstrap
+    assert 'docking_client' not in bootstrap
+    assert 'target=self._restore_initial_pose_when_ready' in bootstrap
 
 
 def test_navigation_config_switch_requires_fresh_scan_and_stable_pose():
@@ -1093,10 +1041,11 @@ def test_navigation_config_switch_requires_fresh_scan_and_stable_pose():
         server.config = 'startup_localization.lua'
         server._navigation_localization_ready.clear()
         server._pose_trusted.clear()
-        server._pose_save_enabled.clear()
         server.navigation_manager = FakeNavigationManager()
-        server._wait_initialpose_subscriber = lambda _timeout: True
-        server._wait_static_map_received = lambda _timeout: True
+        server._wait_initialpose_subscriber = (
+            lambda *_args, **_kwargs: True)
+        server._wait_static_map_received = (
+            lambda *_args, **_kwargs: True)
         server._publish_initial_pose_and_wait_status = lambda *_args: ({
             'accepted': False,
             'origin_score': origin_score,
@@ -1172,13 +1121,11 @@ def test_navigation_precheck_and_map_poll_trigger_recheck():
     _bind_recover(server)
 
     assert types.MethodType(enforce, server)('navigate test')
-    assert server.dock_recovery_calls == 0
 
     blocked = FakeServer()
     blocked.health = (False, 'TF stale')
     _bind_recover(blocked)
     assert not types.MethodType(enforce, blocked)('navigate test')
-    assert blocked.dock_recovery_calls == 1
 
     stale_lock = FakeServer()
     stale_lock.mode = 'navigation_local'
@@ -1213,7 +1160,7 @@ def test_navigation_precheck_and_map_poll_trigger_recheck():
             'def _handle_get_nav_state', 1)[0]
     restore = text.split(
         'def _restore_initial_pose_when_ready_locked', 1)[1].split(
-            'def _wait_startup_global_localization_ready', 1)[0]
+            'def _resolve_startup_pose', 1)[0]
     result_callback = text.split(
         'def _relocalization_status_callback', 1)[1].split(
             'def _depth_status_callback', 1)[0]
@@ -1228,6 +1175,346 @@ def test_navigation_precheck_and_map_poll_trigger_recheck():
     assert mapping.count('_begin_localization_transition(') == 2
     assert '_begin_localization_transition(' in set_initial_pose
     assert '_localization_switching.set()' not in set_initial_pose
+    assert '_maybe_trigger_dock_startup_recovery(' not in text
+
+
+def _invoke_save_map_handler(server, payload):
+    handler = _load_method('_handle_save_map')
+    handler.__globals__.update({
+        'MAP_BASE_DIR': '/maps/',
+        'jsonify': lambda data: data,
+        'request': types.SimpleNamespace(get_json=lambda: payload),
+    })
+    return types.MethodType(handler, server)()
+
+
+def test_save_map_cannot_finish_a_navigation_localization_trajectory():
+    calls = []
+    server = types.SimpleNamespace(
+        navigation_manager=types.SimpleNamespace(
+            save_pbstream_and_pgm=lambda path: calls.append(
+                ('save', path)) or 0),
+        _relocalization_transaction_lock=threading.RLock(),
+        _get_localization_status=lambda: {
+            'mode': 'navigation_local',
+            'config': NAVIGATION_CONFIG,
+            'switching': False,
+            'navigation_ready': True,
+        },
+        _stop_bag_record=lambda: calls.append(('stop_bag',)),
+    )
+
+    payload, status_code = _invoke_save_map_handler(
+        server, {'map_name': 'myfloor3'})
+
+    assert status_code == 409
+    assert payload['error_code'] == 'map_save_not_allowed_in_localization'
+    assert payload['localization']['navigation_ready'] is True
+    assert calls == []
+
+
+def test_mapping_save_finishes_trajectory_only_after_marking_not_ready():
+    calls = []
+    localization = {
+        'mode': 'mapping',
+        'config': 'mapping',
+        'switching': False,
+        'navigation_ready': False,
+    }
+
+    def begin(mode, config):
+        calls.append(('begin', mode, config))
+        localization.update(
+            mode=mode, config=config, navigation_ready=False)
+        return 8
+
+    server = types.SimpleNamespace(
+        navigation_manager=types.SimpleNamespace(
+            save_pbstream_and_pgm=lambda path: calls.append(
+                ('save', path)) or 0),
+        _relocalization_transaction_lock=threading.RLock(),
+        _get_localization_status=lambda: dict(localization),
+        _begin_localization_transition=begin,
+        _mark_pose_untrusted=lambda reason, generation: calls.append(
+            ('untrusted', reason, generation)),
+        _stop_bag_record=lambda: calls.append(('stop_bag',)),
+    )
+
+    payload = _invoke_save_map_handler(
+        server, {'map_name': 'myfloor3'})
+
+    assert payload['status'] == 'success'
+    assert payload['navigation_ready'] is False
+    assert payload['requires_map_reload'] is True
+    assert calls == [
+        ('begin', 'map_saving', 'map_saving'),
+        ('untrusted', 'map save started for myfloor3', 8),
+        ('stop_bag',),
+        ('save', '/maps/myfloor3'),
+    ]
+
+
+def test_mapping_save_reports_write_state_service_unavailable_as_json():
+    localization = {
+        'mode': 'mapping',
+        'config': 'mapping',
+        'switching': False,
+        'navigation_ready': False,
+    }
+    server = types.SimpleNamespace(
+        navigation_manager=types.SimpleNamespace(
+            save_pbstream_and_pgm=lambda _path: {
+                'code': -2,
+                'error_code': 'map_save_service_unavailable',
+                'message': 'Cartographer /write_state is unavailable.',
+            }),
+        _relocalization_transaction_lock=threading.RLock(),
+        _get_localization_status=lambda: dict(localization),
+        _begin_localization_transition=lambda mode, config: (
+            localization.update(mode=mode, config=config) or 9),
+        _mark_pose_untrusted=lambda *_args: None,
+        _stop_bag_record=lambda: None,
+    )
+
+    payload, status_code = _invoke_save_map_handler(
+        server, {'map_name': 'myfloor3'})
+
+    assert status_code == 503
+    assert payload['status'] == 'error'
+    assert payload['error_code'] == 'map_save_service_unavailable'
+    assert payload['reason'] == 'Cartographer /write_state is unavailable.'
+    assert payload['requires_map_reload'] is True
+
+
+def test_mapping_save_manager_exception_is_always_structured_json():
+    localization = {
+        'mode': 'update_mapping',
+        'config': 'update_mapping',
+        'switching': False,
+        'navigation_ready': False,
+    }
+
+    def raise_save_error(_path):
+        raise RuntimeError('write_state client creation failed')
+
+    server = types.SimpleNamespace(
+        navigation_manager=types.SimpleNamespace(
+            save_pbstream_and_pgm=raise_save_error),
+        _relocalization_transaction_lock=threading.RLock(),
+        _get_localization_status=lambda: dict(localization),
+        _begin_localization_transition=lambda mode, config: (
+            localization.update(mode=mode, config=config) or 10),
+        _mark_pose_untrusted=lambda *_args: None,
+        _stop_bag_record=lambda: None,
+    )
+
+    payload, status_code = _invoke_save_map_handler(
+        server, {'map_name': 'myfloor3'})
+
+    assert status_code == 500
+    assert payload['status'] == 'error'
+    assert payload['error_code'] == 'map_save_failed'
+    assert 'write_state client creation failed' in payload['reason']
+    assert payload['requires_map_reload'] is True
+
+
+@pytest.mark.parametrize('expected_code', [
+    'manual_relocalization_required',
+    'localization_switching',
+    'mapping_active',
+    'map_reload_required',
+    'startup_localization_pending',
+    'tf_unavailable',
+    'tf_stale',
+    'pose_invalid',
+    'pose_out_of_bounds',
+    'pose_jump',
+    'relocalization_no_match',
+    'relocalization_safety_gate',
+    'relocalization_pending',
+    'localization_not_ready',
+])
+def test_localization_failure_payload_explains_every_navigation_block(
+        expected_code):
+    server = FakeServer()
+    server._navigation_localization_ready.clear()
+    server._pose_trusted.clear()
+    server._manual_relocalization_required = False
+    server._localization_switching.clear()
+    server._pose_restore_done.set()
+    server._startup_relocalization_request_id = None
+    server._last_relocalization_diagnostic = None
+    server._last_localization_failure_reason = None
+    server.health = (True, '')
+
+    if expected_code == 'manual_relocalization_required':
+        server._manual_relocalization_required = True
+    elif expected_code == 'localization_switching':
+        server._localization_switching.set()
+    elif expected_code == 'mapping_active':
+        server.mode = 'mapping'
+    elif expected_code == 'map_reload_required':
+        server.mode = 'map_saving'
+    elif expected_code == 'startup_localization_pending':
+        server._pose_restore_done.clear()
+    elif expected_code == 'relocalization_pending':
+        server._startup_relocalization_request_id = 123
+    elif expected_code == 'relocalization_no_match':
+        server._last_relocalization_diagnostic = {
+            'reason': 'no_match',
+            'matched': False,
+            'accepted': False,
+            'score': 0.0,
+            'origin_score': 0.25,
+        }
+    elif expected_code == 'relocalization_safety_gate':
+        server._last_relocalization_diagnostic = {
+            'reason': 'safety_gate',
+            'matched': True,
+            'accepted': False,
+            'score': 0.66,
+            'origin_score': 0.28,
+            'correction_distance': 0.91,
+            'correction_yaw': 0.15,
+        }
+    else:
+        reasons = {
+            'tf_unavailable': 'TF map->base_link unavailable',
+            'tf_stale': 'TF map->base_link is stale (2.10s)',
+            'pose_invalid': 'Pose has non-finite coordinates',
+            'pose_out_of_bounds': 'Pose out of map bounds (99.0, 99.0)',
+            'pose_jump': 'Pose jump detected',
+        }
+        if expected_code in reasons:
+            server.health = (False, reasons[expected_code])
+
+    payload = _failure_payload(server)
+
+    assert payload['accepted'] is False
+    assert payload['error'] == 'Robot localization is not ready'
+    assert payload['error_code'] == expected_code
+    assert payload['message']
+    assert payload['reason']
+    assert payload['context'] == 'navigate_to_pose precheck'
+    assert payload['localization'] == {
+        'mode': server.mode,
+        'config': server.config,
+        'switching': server._localization_switching.is_set(),
+        'navigation_ready': False,
+        'pose_trusted': False,
+    }
+    assert isinstance(payload['relocalization'], dict)
+    if expected_code == 'relocalization_safety_gate':
+        assert payload['relocalization'] == {
+            'reason': 'safety_gate',
+            'accepted': False,
+            'matched': True,
+            'score': 0.66,
+            'origin_score': 0.28,
+            'correction_distance': 0.91,
+            'correction_yaw': 0.15,
+        }
+
+
+def test_manual_source_and_active_request_classify_localization_failure():
+    manual_pending = FakeServer()
+    manual_pending.mode = 'manual_initial_pose_pending'
+    manual_pending._navigation_localization_ready.clear()
+    manual_pending._last_relocalization_diagnostic = {
+        'source': 'manual_initial_pose',
+        'reason': 'no_match',
+        'matched': False,
+        'accepted': False,
+    }
+    pending_payload = _failure_payload(manual_pending)
+    assert pending_payload['error_code'] == 'relocalization_pending'
+    assert 'selected initial pose' in pending_payload['message']
+
+    manual_result = FakeServer()
+    manual_result._navigation_localization_ready.clear()
+    manual_result._startup_relocalization_request_id = None
+    manual_result._last_relocalization_diagnostic = {
+        'source': 'manual_initial_pose',
+        'reason': 'no_match',
+        'matched': False,
+        'accepted': False,
+    }
+    manual_payload = _failure_payload(manual_result)
+    assert manual_payload['error_code'] == 'relocalization_no_match'
+    assert 'selected initial pose' in manual_payload['message']
+
+    active_request = FakeServer()
+    active_request._navigation_localization_ready.clear()
+    active_request._startup_relocalization_request_id = 202
+    active_request._last_relocalization_diagnostic = {
+        'source': 'fixed_dock_startup',
+        'reason': 'no_match',
+        'matched': False,
+        'accepted': False,
+    }
+    active_payload = _failure_payload(active_request)
+    assert active_payload['error_code'] == 'relocalization_pending'
+    assert active_payload['reason'] == (
+        'waiting for Cartographer relocalization result')
+
+
+def test_all_navigation_handlers_return_the_detailed_localization_error():
+    text = HTTP_SERVER.read_text(encoding='utf-8')
+    handler_boundaries = [
+        ('_handle_navigate_to_pose', '_handle_follow_waypoints'),
+        ('_handle_follow_waypoints', '_handle_go_home'),
+        ('_handle_go_home', '_handle_check_reachability'),
+    ]
+
+    for handler, next_handler in handler_boundaries:
+        body = text.split(f'def {handler}', 1)[1].split(
+            f'def {next_handler}', 1)[0]
+        assert '_localization_required_navigation_error(' in body
+        assert "jsonify({'error': 'Robot localization is not ready'})" not in body
+
+
+def test_change_map_discards_static_map_from_previous_generation():
+    text = HTTP_SERVER.read_text(encoding='utf-8')
+    body = text.split('def _handle_change_map', 1)[1].split(
+        'def set_nav_handle', 1)[0]
+
+    reset_index = body.index('self._static_map_received = False')
+    assert body.rfind('with self._static_map_lock:', 0, reset_index) >= 0
+    assert reset_index < body.index('self.navigation_manager.change_map(')
+
+
+def test_old_static_map_generation_callback_cannot_mark_map_ready():
+    class MapChecker:
+        calls = []
+
+        @classmethod
+        def set_map(cls, data, info):
+            cls.calls.append((data, info))
+
+    origin = types.SimpleNamespace(
+        position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0))
+    msg = types.SimpleNamespace(
+        info=types.SimpleNamespace(
+            width=2, height=1, resolution=0.05, origin=origin),
+        data=[0, 100])
+    server = types.SimpleNamespace(
+        _static_map_lock=threading.Lock(),
+        _static_map_expected_generation=8,
+        _static_map_received=False,
+        _static_map_received_generation=None,
+        static_map_checker=MapChecker())
+    callback = types.MethodType(
+        _load_method('_static_map_callback'), server)
+
+    callback(msg, 7)
+    assert not server._static_map_received
+    assert server._static_map_received_generation is None
+    assert MapChecker.calls == []
+
+    callback(msg, 8)
+    assert server._static_map_received
+    assert server._static_map_received_generation == 8
+    assert len(MapChecker.calls) == 1
 
 
 def test_failed_post_goal_rollback_does_not_block_next_single_or_queue():
@@ -1237,7 +1524,7 @@ def test_failed_post_goal_rollback_does_not_block_next_single_or_queue():
     server._manual_relocalization_required = True
     server._relocalization_transaction_is_current = lambda *_args: True
     server._publish_initial_pose_and_wait_status = lambda *_args: (None, None)
-    server._mark_pose_untrusted = lambda reason: setattr(
+    server._mark_pose_untrusted = lambda reason, *_args: setattr(
         server, 'untrusted_reason', reason)
 
     rollback = types.MethodType(
@@ -1262,7 +1549,8 @@ def test_stale_rollback_cannot_mutate_newer_localization():
         return None, 12
 
     server._publish_initial_pose_and_wait_status = stale_publish
-    server._mark_pose_untrusted = lambda reason: untrusted.append(reason)
+    server._mark_pose_untrusted = (
+        lambda reason, *_args: untrusted.append(reason))
     rollback = types.MethodType(
         _load_method('_rollback_post_goal_relocalization'), server)
 
@@ -1305,3 +1593,30 @@ def test_relocalization_waits_are_bound_to_the_published_request_id():
         ('start', (1.0, 2.0, 0.3), 9001),
         ('result', 3, (1.0, 2.0, 0.3), 9001),
     ]
+
+
+def test_new_localization_generation_cancels_publish_status_and_stability():
+    server = FakeServer()
+    server._localization_generation = 8
+    stale_generation = 7
+
+    publish = types.MethodType(
+        _load_method('_publish_initial_pose_and_wait_status'), server)
+    assert publish(
+        (1.0, 2.0, 0.3), 1.0, stale_generation) == (None, None)
+    assert server.navigator.requests == []
+
+    wait_status = types.MethodType(
+        _load_method('_wait_for_relocalization_status'), server)
+    assert wait_status(
+        3, (1.0, 2.0, 0.3), 101,
+        time.monotonic(), 1.0, stale_generation) is None
+
+    server._check_pose_health = lambda: pytest.fail(
+        'stale stability wait must stop before checking pose health')
+    wait_stable = types.MethodType(
+        _load_method('_wait_stable_relocalized_pose'), server)
+    assert wait_stable(
+        (1.0, 2.0, 0.3), 'stale test', 1.0,
+        abort_on_cancel=False,
+        localization_generation=stale_generation) is None

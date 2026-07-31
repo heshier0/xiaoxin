@@ -21,7 +21,6 @@ import rclpy
 from rclpy.node import Node
 from launch_ros.substitutions import FindPackageShare
 from rclpy.executors import SingleThreadedExecutor
-import threading
 
 from slam_control.site_paths import default_cartographer_map_prefix, log_dir as site_log_dir
 
@@ -65,12 +64,15 @@ Update_COMMAND = [
     'sim:=false'
 ]
 
+WRITE_STATE_SERVICE_WAIT_SEC = 5.0
+WRITE_STATE_RESPONSE_WAIT_SEC = 10.0
+
+
 class SlamProcessManager:
     def __init__(self, file_path):
         rclpy.init()
         self.node = Node('slam_process_manager')
         self.carto = SimpleCartographerStarter()
-        self._save_result_code = 0  # 显式初始化，防止未定义错误
         self.current_map_file = None
         self.change_map(file_path)
     
@@ -111,59 +113,116 @@ class SlamProcessManager:
     def stop_mapping_launch(self):
         self.carto.stop()
 
-    def _call_write_state_service(self, request, future):
-        """私有方法，在新线程中运行，用于等待服务结果。"""
-        
-        # 方案一A: 如果 self.node 已经在一个执行器中，使用临时执行器等待。
+    def _call_write_state_service(self, future):
+        """Wait for one write_state response and return a local result."""
         temp_executor = SingleThreadedExecutor()
-        temp_executor.add_node(self.node)
-        
-        # 使用临时执行器来 spin，直到 future 完成。增加超时至 10s
-        rclpy.spin_until_future_complete(self.node, future, executor=temp_executor, timeout_sec=10)
-        
-        # 清理
-        temp_executor.remove_node(self.node)
-        
-        # --- 4. 检查结果 (这部分和您原有逻辑相同) ---
-        if future.done():
-            response = future.result()
-            if response.status.code == 0:
-                self.node.get_logger().info("SUCCESS: Cartographer state saved.")
-                self._save_result_code = 0
-            else:
-                self.node.get_logger().error(f"FAILED: Code={response.status.code}, Msg={response.status.message}")
-                self._save_result_code = response.status.code
-        else:
-            self.node.get_logger().error("ERROR: Service call interrupted or timed out.")
-            self._save_result_code = -1
+        try:
+            temp_executor.add_node(self.node)
+            rclpy.spin_until_future_complete(
+                self.node,
+                future,
+                executor=temp_executor,
+                timeout_sec=WRITE_STATE_RESPONSE_WAIT_SEC,
+            )
+            if not future.done():
+                message = (
+                    "Cartographer /write_state did not respond within "
+                    f"{WRITE_STATE_RESPONSE_WAIT_SEC:.0f} seconds.")
+                self.node.get_logger().error(message)
+                return {
+                    'code': -1,
+                    'error_code': 'map_save_timeout',
+                    'message': message,
+                }
+
+            try:
+                response = future.result()
+            except Exception as error:
+                message = f"Cartographer /write_state call failed: {error}"
+                self.node.get_logger().error(message)
+                return {
+                    'code': -3,
+                    'error_code': 'map_save_failed',
+                    'message': message,
+                }
+
+            status = getattr(response, 'status', None)
+            if status is None:
+                message = "Cartographer /write_state returned no status."
+                self.node.get_logger().error(message)
+                return {
+                    'code': -3,
+                    'error_code': 'map_save_failed',
+                    'message': message,
+                }
+
+            code = int(getattr(status, 'code', -3))
+            status_message = str(getattr(status, 'message', '') or '')
+            if code == 0:
+                message = status_message or "Cartographer state saved."
+                self.node.get_logger().info(message)
+                return {'code': 0, 'message': message}
+
+            message = status_message or (
+                f"Cartographer /write_state returned status code {code}.")
+            self.node.get_logger().error(
+                f"Cartographer state save failed: code={code}, "
+                f"message={message}")
+            return {
+                'code': code,
+                'error_code': 'map_save_failed',
+                'message': message,
+            }
+        except Exception as error:
+            message = f"Cartographer /write_state wait failed: {error}"
+            self.node.get_logger().error(message)
+            return {
+                'code': -3,
+                'error_code': 'map_save_failed',
+                'message': message,
+            }
+        finally:
+            try:
+                temp_executor.remove_node(self.node)
+            except Exception:
+                pass
 
     def save_pbstream_and_pgm(self, file_path):
-        from cartographer_ros_msgs.srv import WriteState  # 可能需要导入相应的消息类型
-        self.save_pbstream_client = self.node.create_client(
-            WriteState,  # 需要导入相应的服务类型
-            '/write_state'  # Cartographer的保存服务名称
-        )
-        
-        # 等待服务可用
-        while not self.save_pbstream_client.wait_for_service(timeout_sec=1.0):
-            print('SaveMap service not available, waiting again...')
-     
-        request = WriteState.Request()
-        request.filename = os.path.join(file_path) + ".pbstream"
-        logger.info(f"try saving pbstream to: {request.filename}")
-        future = self.save_pbstream_client.call_async(request)
-        # 1. 创建新线程
-        service_thread = threading.Thread(
-            target=self._call_write_state_service, 
-            args=(request, future)
-        )
-        
-        # 2. 启动线程，新线程会负责等待结果
-        service_thread.start()
-        
-        # 3. 如果需要等待函数完全返回
-        service_thread.join()
-        return self._save_result_code
+        client = None
+        try:
+            from cartographer_ros_msgs.srv import WriteState
+            client = self.node.create_client(WriteState, '/write_state')
+            if not client.wait_for_service(
+                    timeout_sec=WRITE_STATE_SERVICE_WAIT_SEC):
+                message = (
+                    "Cartographer /write_state service was not available "
+                    f"within {WRITE_STATE_SERVICE_WAIT_SEC:.0f} seconds.")
+                self.node.get_logger().error(message)
+                return {
+                    'code': -2,
+                    'error_code': 'map_save_service_unavailable',
+                    'message': message,
+                }
+
+            request = WriteState.Request()
+            request.filename = os.path.join(file_path) + ".pbstream"
+            logger.info(f"try saving pbstream to: {request.filename}")
+            future = client.call_async(request)
+            return self._call_write_state_service(future)
+        except Exception as error:
+            message = f"Unable to call Cartographer /write_state: {error}"
+            self.node.get_logger().error(message)
+            return {
+                'code': -3,
+                'error_code': 'map_save_failed',
+                'message': message,
+            }
+        finally:
+            if client is not None:
+                try:
+                    self.node.destroy_client(client)
+                except Exception:
+                    pass
         
 
 
