@@ -576,11 +576,15 @@ Cartographer::ComputeExpectedSensorIds(
 }
 
 int Cartographer::AddTrajectory(const TrajectoryOptions& options,
-                        const cartographer_ros_msgs::msg::SensorTopics& topics) {
+                        const cartographer_ros_msgs::msg::SensorTopics& topics,
+                        const bool authoritative) {
   const std::set<cartographer::mapping::TrajectoryBuilderInterface::SensorId>
       expected_sensor_ids = ComputeExpectedSensorIds(options, topics);
   const int trajectory_id =
       map_builder_bridge_->AddTrajectory(expected_sensor_ids, options);
+  if (authoritative) {
+    map_builder_bridge_->SetInitialPoseAuthoritative(trajectory_id);
+  }
   AddExtrapolator(trajectory_id, options);
   AddSensorSamplers(trajectory_id, options);
   LaunchSubscribers(options, topics, trajectory_id);
@@ -765,10 +769,11 @@ void Cartographer::HandleStartTrajectory(
 }
 
 int Cartographer::StartTrajectoryWithDefaultTopics(
-    const TrajectoryOptions& options) {
+    const TrajectoryOptions& options, const bool authoritative) {
   carto::common::MutexLocker lock(&mutex_);
   CHECK(ValidateTrajectoryOptions(options));
-  return AddTrajectory(options, DefaultSensorTopics());
+  return AddTrajectory(
+      options, DefaultSensorTopics(), authoritative);
 }
 
 void Cartographer::PublishInitialRelocalizationStarted(

@@ -51,7 +51,8 @@ def generate_launch_description():
     cartographer_localization_arguments = [
         '-configuration_directory', os.path.join(slam_share, 'config'),
         '-configuration_basename', configuration_basename,
-        '-saved_pose_filename='
+        '-saved_pose_filename=',
+        '-start_trajectory_with_default_topics=false',
     ]
     pbstream_filename = [LaunchConfiguration('map_filename'), '.pbstream']
     cartographer_node = Node(

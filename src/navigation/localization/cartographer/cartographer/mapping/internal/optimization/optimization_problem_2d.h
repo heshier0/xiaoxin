@@ -77,6 +77,7 @@ class OptimizationProblem2D
   void TrimSubmap(const SubmapId& submap_id) override;
   void TrimTrajectory(int trajectory_id) override;
   void SetMaxNumIterations(int32 max_num_iterations) override;
+  void SetTrajectoryAnchored(int trajectory_id);
 
   void Solve(
       const std::vector<Constraint>& constraints,
@@ -115,6 +116,7 @@ class OptimizationProblem2D
   std::map<std::string, transform::Rigid3d> landmark_data_;
   sensor::MapByTime<sensor::ImuData> imu_data_;
   sensor::MapByTime<sensor::OdometryData> odometry_data_;
+  std::set<int> anchored_trajectories_;
 };
 
 }  // namespace optimization

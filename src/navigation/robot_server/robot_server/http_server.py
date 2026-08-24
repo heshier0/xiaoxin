@@ -269,9 +269,17 @@ if DIRECT_CMD_TOPIC in {"cmd_vel_nav", "/cmd_vel_nav"}:
     DIRECT_CMD_TOPIC = "/cmd_vel_alignment"
 DOCK_DIRECT_CMD_TOPIC = os.environ.get("ROBOT_DOCK_DIRECT_CMD_TOPIC", "/cmd_vel")
 POST_GOAL_REFINE_ENABLED = _env_flag("ROBOT_POST_GOAL_REFINE_ENABLED", "true")
-STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "true")
-STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"))
-STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"))
+DOCK_STARTUP_MIN_MATCH_SCORE = max(
+    0.40,
+    float(os.environ.get("ROBOT_DOCK_STARTUP_MIN_MATCH_SCORE", "0.50")))
+DOCK_STARTUP_MAX_VALIDATION_DISTANCE = max(
+    0.0,
+    float(os.environ.get(
+        "ROBOT_DOCK_STARTUP_MAX_VALIDATION_DISTANCE", "0.50")))
+DOCK_STARTUP_MAX_VALIDATION_YAW = max(
+    0.0,
+    float(os.environ.get(
+        "ROBOT_DOCK_STARTUP_MAX_VALIDATION_YAW", "0.30")))
 BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC", "30.0"))
 BOOT_INITIAL_POSE_SETTLE_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SETTLE_SEC", "3.0"))
 STARTUP_LOCALIZATION_CONFIG = os.environ.get(
@@ -284,14 +292,6 @@ STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC = max(
     12.0,
     float(os.environ.get(
         "ROBOT_STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC", "12.0")))
-STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS = max(
-    1,
-    int(os.environ.get(
-        "ROBOT_STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS", "3")))
-STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC = max(
-    1.0,
-    float(os.environ.get(
-        "ROBOT_STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC", "30.0")))
 SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE = max(
     0.50,
     float(os.environ.get(
@@ -579,6 +579,11 @@ class NavigationServer:
             0.0, POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE)
         self.post_goal_self_localization_negligible_yaw = max(
             0.0, POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW)
+        self.dock_startup_min_match_score = DOCK_STARTUP_MIN_MATCH_SCORE
+        self.dock_startup_max_validation_distance = (
+            DOCK_STARTUP_MAX_VALIDATION_DISTANCE)
+        self.dock_startup_max_validation_yaw = (
+            DOCK_STARTUP_MAX_VALIDATION_YAW)
         self.queue_start_max_goal_distance = max(0.20, QUEUE_START_MAX_GOAL_DISTANCE)
         self.queue_start_goal_distance_warn_only = QUEUE_START_GOAL_DISTANCE_WARN_ONLY
         self.queue_stuck_recovery_enabled = QUEUE_STUCK_RECOVERY_ENABLED
@@ -726,9 +731,9 @@ class NavigationServer:
         self._startup_relocalization_expected_pose = None
         self._startup_relocalization_seed_pose = None
         self._startup_relocalization_probe_attempts = 0
-        self._startup_relocalization_retry_after_monotonic = 0.0
         self._startup_relocalization_probe_exhausted_logged = False
         self._startup_relocalization_rejection_logged_id = None
+        self._startup_relocalization_retry_blocked = False
         self._localization_mode_lock = threading.Lock()
         self._localization_mode = (
             "navigation_local_initializing"
@@ -816,9 +821,9 @@ class NavigationServer:
             self._startup_relocalization_expected_pose = None
             self._startup_relocalization_seed_pose = None
             self._startup_relocalization_probe_attempts = 0
-            self._startup_relocalization_retry_after_monotonic = 0.0
             self._startup_relocalization_probe_exhausted_logged = False
             self._startup_relocalization_rejection_logged_id = None
+            self._startup_relocalization_retry_blocked = False
             self._last_localization_failure_reason = None
             self._relocalization_request_context = {}
             with self._relocalization_condition:
@@ -862,9 +867,9 @@ class NavigationServer:
             self._startup_relocalization_request_id = None
             self._startup_relocalization_expected_pose = None
             self._startup_relocalization_probe_attempts = 0
-            self._startup_relocalization_retry_after_monotonic = 0.0
             self._startup_relocalization_probe_exhausted_logged = False
             self._startup_relocalization_rejection_logged_id = None
+            self._startup_relocalization_retry_blocked = False
             self._pose_restore_done.set()
         logger.info("Localization remains recoverable after %s", reason)
         return True
@@ -1089,12 +1094,15 @@ class NavigationServer:
                 return False
 
             requested_pose = (x, y, theta)
+            authoritative_pose = (
+                self._localization_source == 'fixed_dock_startup')
             scan_status, _ = self._publish_initial_pose_and_wait_status(
                 requested_pose,
                 max(
                     self.post_goal_self_localization_timeout,
                     STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC),
-                commit_generation)
+                commit_generation,
+                authoritative=authoritative_pose)
             if commit_generation != self._current_localization_generation():
                 logger.info(
                     "Skipping stale localization scan validation result")
@@ -1116,6 +1124,7 @@ class NavigationServer:
                     commit_generation)
                 return False
             expected_pose = (
+                requested_pose if authoritative_pose else
                 self._matched_pose_from_status(scan_status)
                 if corrected_pose_ok else requested_pose)
             self._last_pose_health_sample = None
@@ -1491,9 +1500,9 @@ class NavigationServer:
                 self._startup_relocalization_request_id = None
                 self._startup_relocalization_expected_pose = None
                 self._startup_relocalization_probe_attempts = 0
-                self._startup_relocalization_retry_after_monotonic = 0.0
                 self._startup_relocalization_probe_exhausted_logged = False
                 self._startup_relocalization_rejection_logged_id = None
+                self._startup_relocalization_retry_blocked = False
             pose = self._resolve_startup_pose()
             if pose:
                 requested_pose = (
@@ -1595,21 +1604,22 @@ class NavigationServer:
                 validation_timeout = max(
                     self.post_goal_self_localization_timeout,
                     STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC)
+                with self._localization_generation_lock:
+                    if generation != self._localization_generation:
+                        return
+                    self._startup_relocalization_probe_attempts = 1
                 scan_status, _ = self._publish_initial_pose_and_wait_status(
-                    requested_pose, validation_timeout, generation)
+                    requested_pose, validation_timeout, generation,
+                    authoritative=True)
                 if generation != self._current_localization_generation():
                     logger.info(
                         "Skipping stale startup scan validation result")
                     return
-                corrected_pose_ok = (
+                dock_pose_ok = (
                     scan_status is not None
-                    and self._scan_relocalization_status_ok(scan_status)
+                    and self._dock_startup_scan_validation_ok(scan_status)
                 )
-                seed_pose_ok = (
-                    scan_status is not None
-                    and self._scan_relocalization_seed_pose_ok(scan_status)
-                )
-                if not corrected_pose_ok and not seed_pose_ok:
+                if not dock_pose_ok:
                     origin_score = (
                         scan_status.get('origin_score')
                         if scan_status else None)
@@ -1621,13 +1631,24 @@ class NavigationServer:
                         "navigation_local_initializing",
                         NAVIGATION_LOCALIZATION_CONFIG,
                         generation)
+                    with self._localization_generation_lock:
+                        if generation == self._localization_generation:
+                            self._startup_relocalization_retry_blocked = True
+                    failure_reason = (
+                        "startup relocalization timed out"
+                        if scan_status is None else
+                        "startup dock scan validation failed")
                     self._mark_pose_untrusted(
-                        "startup pose restore did not match the current scan",
+                        failure_reason,
                         generation)
                     return
-                expected_pose = (
-                    self._matched_pose_from_status(scan_status)
-                    if corrected_pose_ok else requested_pose)
+                logger.info(
+                    "Fixed dock seed validated without applying scan "
+                    "correction: score=%.3f correction=(%.3fm, %.3frad)",
+                    float(scan_status['score']),
+                    float(scan_status['correction_distance']),
+                    float(scan_status['correction_yaw']))
+                expected_pose = requested_pose
                 stable_pose = (
                     self._wait_stable_relocalized_pose(
                         expected_pose,
@@ -1645,6 +1666,9 @@ class NavigationServer:
                         "navigation_local_initializing",
                         NAVIGATION_LOCALIZATION_CONFIG,
                         generation)
+                    with self._localization_generation_lock:
+                        if generation == self._localization_generation:
+                            self._startup_relocalization_retry_blocked = True
                     self._mark_pose_untrusted(
                         "startup pose restore did not produce a stable pose",
                         generation)
@@ -1678,6 +1702,9 @@ class NavigationServer:
         except Exception as e:
             logger.error(f"Failed to restore initial pose: {e}")
             if generation == self._current_localization_generation():
+                with self._localization_generation_lock:
+                    if self._startup_relocalization_probe_attempts > 0:
+                        self._startup_relocalization_retry_blocked = True
                 self._mark_pose_untrusted(
                     f"startup pose restore exception: {e}",
                     generation)
@@ -1711,13 +1738,10 @@ class NavigationServer:
         theta = self._normalize_angle(float(home_pose.get('theta', 0.0)))
         source = home_pose.get('source', 'home_pose')
 
-        dock_theta = self._normalize_angle(
-            theta + (math.pi if STARTUP_DOCK_REVERSE_YAW else 0.0))
-        forward = float(STARTUP_DOCK_FORWARD_OFFSET)
-        lateral = float(STARTUP_DOCK_LATERAL_OFFSET)
+        dock_theta = self._normalize_angle(theta + math.pi)
         return {
-            'x': x + math.cos(dock_theta) * forward - math.sin(dock_theta) * lateral,
-            'y': y + math.sin(dock_theta) * forward + math.cos(dock_theta) * lateral,
+            'x': x,
+            'y': y,
             'theta': dock_theta,
             'source': f'dock_pose_from_{source}',
         }
@@ -2464,8 +2488,8 @@ class NavigationServer:
             tf_age = time.time() - tf_stamp
             if tf_age > self.pose_health_max_tf_age_sec:
                 return False, f"TF map->base_link is stale ({tf_age:.2f}s)"
-            x, y, _ = self.navigator.getCurrentPose()
-            if not all(math.isfinite(v) for v in (x, y)):
+            x, y, theta = self.navigator.getCurrentPose()
+            if not all(math.isfinite(v) for v in (x, y, theta)):
                 return False, "Pose has non-finite coordinates"
             if not self._map_bounds_contains(x, y):
                 return False, f"Pose out of map bounds ({x:.2f}, {y:.2f})"
@@ -2540,38 +2564,21 @@ class NavigationServer:
                 self._manual_relocalization_required
                 or self._localization_switching.is_set()
                 or self._navigation_localization_ready.is_set()
+                or self._startup_relocalization_retry_blocked
                 or self._startup_relocalization_request_id is not None
             ):
                 return False
-            now = time.monotonic()
-            if now < self._startup_relocalization_retry_after_monotonic:
-                return False
             if (
-                self._startup_relocalization_probe_attempts >=
-                STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS
+                self._startup_relocalization_probe_attempts >= 1
             ):
-                if self._startup_relocalization_retry_after_monotonic <= 0.0:
-                    self._startup_relocalization_retry_after_monotonic = (
-                        now +
-                        STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
-                    if not self._startup_relocalization_probe_exhausted_logged:
-                        logger.warning(
-                            "Startup relocalization probe exhausted after %d "
-                            "attempts; retrying automatically after %.1fs",
-                            self._startup_relocalization_probe_attempts,
-                            STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
-                        self._startup_relocalization_probe_exhausted_logged = (
-                            True)
-                    return False
-                logger.info(
-                    "Startup relocalization probe resumes after cooldown")
-                self._startup_relocalization_probe_attempts = 0
-                self._startup_relocalization_probe_exhausted_logged = False
-            if self._startup_relocalization_probe_exhausted_logged:
-                logger.info(
-                    "Startup relocalization probe resumes after cooldown")
-                self._startup_relocalization_probe_exhausted_logged = False
-            self._startup_relocalization_retry_after_monotonic = 0.0
+                self._startup_relocalization_retry_blocked = True
+                if not self._startup_relocalization_probe_exhausted_logged:
+                    logger.warning(
+                        "Startup relocalization probe stopped after %d "
+                        "attempts; no more trajectories will be created",
+                        self._startup_relocalization_probe_attempts)
+                    self._startup_relocalization_probe_exhausted_logged = True
+                return False
             status = self._get_localization_status()
             if (
                 status.get('mode') != 'navigation_local_initializing'
@@ -2589,13 +2596,18 @@ class NavigationServer:
             self._startup_relocalization_probe_attempts += 1
             try:
                 request_id = int(
-                    self.navigator.setInitialPoseByPoint(*expected_pose))
+                    self.navigator.setInitialPoseByPoint(
+                        *expected_pose, authoritative=True))
                 if request_id <= 0:
                     raise ValueError("initial pose publisher returned no request id")
             except Exception as error:
                 self._startup_relocalization_started_monotonic = None
                 self._startup_relocalization_expected_pose = None
                 self._startup_relocalization_request_id = None
+                self._startup_relocalization_retry_blocked = True
+                self._mark_pose_untrusted(
+                    f"startup relocalization publish failed: {error}",
+                    generation)
                 logger.warning(
                     "Startup relocalization probe failed after %s: %s",
                     context, error)
@@ -2630,6 +2642,10 @@ class NavigationServer:
             return True
         if not self._pose_restore_done.is_set():
             return False
+
+        with self._localization_generation_lock:
+            if self._startup_relocalization_retry_blocked:
+                return False
 
         status = self._get_localization_status()
         if (
@@ -2719,25 +2735,26 @@ class NavigationServer:
             if not result_matches:
                 logger.warning(
                     "Startup relocalization probe request %d timed out after "
-                    "%.1fs; retrying (%d/%d)",
+                    "%.1fs; automatic trajectory recreation is stopped",
                     expected_request_id,
-                    STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC,
-                    self._startup_relocalization_probe_attempts,
-                    STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS)
-                self._start_startup_relocalization_probe(
-                    current_generation, f"{context} timeout retry")
+                    STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC)
+                with self._localization_generation_lock:
+                    if current_generation == self._localization_generation:
+                        self._startup_relocalization_retry_blocked = True
+                        self._startup_relocalization_probe_exhausted_logged = (
+                            True)
+                self._mark_pose_untrusted(
+                    "startup relocalization timed out",
+                    current_generation)
                 return False
 
-        corrected_pose_ok = self._scan_relocalization_status_ok(relocalization)
-        seed_pose_ok = self._scan_relocalization_seed_pose_ok(
-            relocalization)
-        if not corrected_pose_ok and not seed_pose_ok:
+        dock_pose_ok = self._dock_startup_scan_validation_ok(relocalization)
+        if not dock_pose_ok:
             if self._startup_relocalization_rejection_logged_id != expected_request_id:
                 logger.warning(
                     "Startup relocalization probe request %d was rejected; "
-                    "retrying automatically after %.1fs",
-                    expected_request_id,
-                    STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
+                    "automatic trajectory recreation is now stopped",
+                    expected_request_id)
                 self._startup_relocalization_rejection_logged_id = (
                     expected_request_id)
             with self._localization_generation_lock:
@@ -2749,25 +2766,47 @@ class NavigationServer:
                     self._startup_relocalization_started_monotonic = None
                     self._startup_relocalization_request_id = None
                     self._startup_relocalization_expected_pose = None
-                    self._startup_relocalization_retry_after_monotonic = (
-                        time.monotonic() +
-                        STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
-                    with self._relocalization_condition:
-                        self._last_relocalization_started = None
-                        self._last_relocalization_status = None
-                        self._latest_relocalization_trajectory_id = -1
+                    self._startup_relocalization_retry_blocked = True
             return False
-        if seed_pose_ok and not corrected_pose_ok:
-            logger.info(
-                "Startup localization accepts the fixed dock seed without "
-                "applying a rejected correction: origin_score=%.3f",
-                float(relocalization['origin_score']))
+        logger.info(
+            "Startup localization keeps the authoritative dock seed: "
+            "score=%.3f correction=(%.3fm, %.3frad)",
+            float(relocalization['score']),
+            float(relocalization['correction_distance']),
+            float(relocalization['correction_yaw']))
 
         ok, reason = self._check_pose_health()
         if not ok:
             logger.debug(
                 "Startup localization readiness recheck failed after %s: %s",
                 context, reason)
+            return False
+        try:
+            current_pose = tuple(
+                float(value) for value in self.navigator.getCurrentPose())
+            if (
+                    len(current_pose) != 3
+                    or not all(math.isfinite(value) for value in current_pose)
+            ):
+                raise ValueError("current pose is invalid")
+            distance = self._distance_xy(
+                current_pose[0], current_pose[1],
+                expected_pose[0], expected_pose[1])
+            yaw = abs(self._normalize_angle(
+                current_pose[2] - expected_pose[2]))
+        except Exception as error:
+            self._mark_pose_untrusted(
+                f"startup authoritative dock pose check failed: {error}",
+                current_generation)
+            return False
+        if distance > 0.20 or yaw > 0.20:
+            with self._localization_generation_lock:
+                if current_generation == self._localization_generation:
+                    self._startup_relocalization_retry_blocked = True
+            self._mark_pose_untrusted(
+                "startup authoritative dock pose is not active "
+                f"(distance={distance:.3f} m, yaw={yaw:.3f} rad)",
+                current_generation)
             return False
 
         if not self._commit_navigation_localization_ready(
@@ -2859,6 +2898,84 @@ class NavigationServer:
             return 'pose_invalid'
         return None
 
+    def _classify_relocalization_rejection(
+            self, relocalization, is_manual, is_fixed_dock):
+        try:
+            score = float(relocalization['score'])
+            origin_score = float(relocalization['origin_score'])
+            distance = float(relocalization['correction_distance'])
+            yaw = float(relocalization['correction_yaw'])
+        except (KeyError, TypeError, ValueError):
+            return (
+                'relocalization_validation_failed',
+                'Relocalization returned incomplete validation data.',
+                'relocalization metrics are missing or invalid')
+
+        if is_fixed_dock:
+            min_score = self.dock_startup_min_match_score
+            max_distance = self.dock_startup_max_validation_distance
+            max_yaw = self.dock_startup_max_validation_yaw
+            nontrivial_min_score = None
+        elif is_manual:
+            min_score = self.manual_relocalization_min_candidate_score
+            max_distance = self.manual_relocalization_max_correction_distance
+            max_yaw = self.manual_relocalization_max_correction_yaw
+            nontrivial_min_score = None
+        else:
+            min_score = self.post_goal_self_localization_min_score
+            max_distance = (
+                self.post_goal_self_localization_max_correction_distance)
+            max_yaw = self.post_goal_self_localization_max_correction_yaw
+            nontrivial_min_score = (
+                self.post_goal_self_localization_nontrivial_min_score)
+
+        if score < min_score:
+            return (
+                'relocalization_score_too_low',
+                'Relocalization match score is below the required minimum.',
+                f'score {score:.3f} is below required {min_score:.3f}')
+        if distance > max_distance:
+            return (
+                'relocalization_distance_exceeded',
+                'Relocalization translation exceeds the allowed limit.',
+                f'correction distance {distance:.3f} m exceeds '
+                f'{max_distance:.3f} m')
+        if yaw > max_yaw:
+            return (
+                'relocalization_yaw_exceeded',
+                'Relocalization rotation exceeds the allowed limit.',
+                f'correction yaw {yaw:.3f} rad exceeds {max_yaw:.3f} rad')
+        correction_is_negligible = (
+            distance <= self.post_goal_self_localization_negligible_distance
+            and yaw <= self.post_goal_self_localization_negligible_yaw)
+        if (
+                nontrivial_min_score is not None
+                and not correction_is_negligible
+                and score < nontrivial_min_score
+        ):
+            return (
+                'relocalization_score_too_low',
+                'Relocalization match score is too low for this correction.',
+                f'score {score:.3f} is below nontrivial correction minimum '
+                f'{nontrivial_min_score:.3f}')
+        score_improvement = score - origin_score
+        if (
+                nontrivial_min_score is not None
+                and not correction_is_negligible
+                and score_improvement <
+                self.post_goal_self_localization_min_score_improvement
+        ):
+            required = self.post_goal_self_localization_min_score_improvement
+            return (
+                'relocalization_score_improvement_too_low',
+                'Relocalization did not improve the scan match enough.',
+                f'score improvement {score_improvement:.3f} is below '
+                f'required {required:.3f}')
+        return (
+            'relocalization_validation_failed',
+            'Relocalization candidate did not pass validation.',
+            str(relocalization.get('reason') or 'validation_failed'))
+
     def _localization_failure_payload(self, context):
         localization = self._get_localization_status()
         relocalization = self._relocalization_diagnostic_snapshot()
@@ -2873,6 +2990,11 @@ class NavigationServer:
             relocalization.get('source') or '')
         is_manual_relocalization = (
             relocalization_source == 'manual_initial_pose')
+        is_fixed_dock_relocalization = (
+            relocalization_source == 'fixed_dock_startup')
+        dock_scan_valid = (
+            is_fixed_dock_relocalization
+            and self._dock_startup_scan_validation_ok(relocalization))
         if self._manual_relocalization_required:
             error_code = 'manual_relocalization_required'
             message = 'Localization requires a new initial pose.'
@@ -2901,6 +3023,29 @@ class NavigationServer:
             error_code = 'relocalization_pending'
             message = 'Cartographer scan validation is still in progress.'
             reason = 'waiting for Cartographer relocalization result'
+        elif failure_reason and 'timed out' in failure_reason.lower():
+            error_code = 'relocalization_timeout'
+            message = 'Cartographer did not return startup validation in time.'
+            reason = failure_reason
+        elif dock_scan_valid and restore_done and failure_reason:
+            pose_ok, pose_reason = self._check_pose_health()
+            pose_code = (
+                None if pose_ok else self._pose_health_error_code(pose_reason))
+            if pose_code:
+                error_code = pose_code
+                message = {
+                    'tf_unavailable': 'Localization transform is unavailable.',
+                    'tf_stale': 'Localization transform is stale.',
+                    'pose_invalid': 'The current localization pose is invalid.',
+                    'pose_out_of_bounds': 'The current pose is outside the active map.',
+                    'pose_jump': 'The localization pose changed implausibly.',
+                }[pose_code]
+                reason = pose_reason
+            else:
+                error_code = 'startup_pose_unstable'
+                message = (
+                    'The authoritative dock pose did not become stable.')
+                reason = failure_reason
         elif (
                 relocalization_reason == 'no_match'
                 or relocalization.get('matched') is False
@@ -2914,24 +3059,20 @@ class NavigationServer:
                 'current laser scan.')
             reason = relocalization.get('reason') or 'no_match'
         elif (
-                relocalization_reason == 'safety_gate'
-                or (
-                    relocalization.get('matched') is True
-                    and relocalization.get('accepted') is False
+                not dock_scan_valid
+                and (
+                    relocalization_reason == 'safety_gate'
+                    or (
+                        relocalization.get('matched') is True
+                        and relocalization.get('accepted') is False
+                    )
                 )
         ):
-            error_code = 'relocalization_safety_gate'
-            message = (
-                'Cartographer found a match for the selected initial pose, '
-                'but it exceeded the manual correction limits '
-                f'({self.manual_relocalization_max_correction_distance:.2f} m / '
-                f'{self.manual_relocalization_max_correction_yaw:.2f} rad).'
-                if is_manual_relocalization else
-                'Cartographer found a match, but the correction exceeded '
-                'the automatic safety limits '
-                f'({self.post_goal_self_localization_max_correction_distance:.2f} m / '
-                f'{self.post_goal_self_localization_max_correction_yaw:.2f} rad).')
-            reason = relocalization.get('reason') or 'safety_gate'
+            error_code, message, reason = (
+                self._classify_relocalization_rejection(
+                    relocalization,
+                    is_manual_relocalization,
+                    is_fixed_dock_relocalization))
         elif not restore_done:
             error_code = 'startup_localization_pending'
             message = 'Fixed-dock startup localization has not completed.'
@@ -3059,7 +3200,8 @@ class NavigationServer:
                 self._relocalization_condition.wait(timeout=min(0.25, remaining))
 
     def _publish_initial_pose_and_wait_status(
-            self, pose, timeout_sec, localization_generation=None):
+            self, pose, timeout_sec, localization_generation=None,
+            authoritative=False):
         if localization_generation is None:
             localization_generation = self._current_localization_generation()
         pose = (
@@ -3075,7 +3217,8 @@ class NavigationServer:
                 self._last_relocalization_status = None
             started_at = time.monotonic()
             deadline = started_at + max(0.1, float(timeout_sec))
-            request_id = self.navigator.setInitialPoseByPoint(*pose)
+            request_id = self.navigator.setInitialPoseByPoint(
+                *pose, authoritative=authoritative)
             request_contexts = getattr(
                 self, '_relocalization_request_context', None)
             if request_contexts is None:
@@ -3256,6 +3399,25 @@ class NavigationServer:
         return (
             math.isfinite(origin_score)
             and origin_score >= self.seeded_relocalization_min_origin_score
+        )
+
+    def _dock_startup_scan_validation_ok(self, status):
+        """使用扫描候选验证约定桩位，但不采用候选修正。"""
+        try:
+            score = float(status['score'])
+            correction_distance = float(status['correction_distance'])
+            correction_yaw = float(status['correction_yaw'])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (
+            status.get('matched') is True
+            and all(math.isfinite(value) for value in (
+                score, correction_distance, correction_yaw))
+            and score >= self.dock_startup_min_match_score
+            and 0.0 <= correction_distance <=
+            self.dock_startup_max_validation_distance
+            and 0.0 <= correction_yaw <=
+            self.dock_startup_max_validation_yaw
         )
 
     def _relocalization_transaction_is_current(
@@ -4525,18 +4687,23 @@ class NavigationServer:
     def _handle_change_map(self):
         data = request.get_json() or {}
         name = data.get('map_name')
-        startup_mode = (
-            "navigation_local_initializing"
-            if STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG
-            else "startup_global"
-        )
+        use_dock_pose = data.get('use_dock_pose') is True
+        if use_dock_pose:
+            localization_mode = (
+                "navigation_local_initializing"
+                if STARTUP_LOCALIZATION_CONFIG ==
+                NAVIGATION_LOCALIZATION_CONFIG
+                else "startup_global")
+            localization_config = STARTUP_LOCALIZATION_CONFIG
+        else:
+            localization_mode = "manual_initial_pose_pending"
+            localization_config = NAVIGATION_LOCALIZATION_CONFIG
         with self._relocalization_transaction_lock:
             generation = self._begin_localization_transition(
-                startup_mode, STARTUP_LOCALIZATION_CONFIG)
+                localization_mode, localization_config)
             self._mark_pose_untrusted(
                 f"map changed to {name}", generation)
-            # A latched /map from the previous map must not satisfy the new
-            # startup pose validation wait.
+            # 旧地图锁存的 /map 不能满足新地图的验证等待。
             with self._static_map_lock:
                 old_static_map_subscription = self._static_map_subscription
                 self._static_map_subscription = None
@@ -4553,16 +4720,32 @@ class NavigationServer:
                         error)
             changed = self.navigation_manager.change_map(
                 os.path.join(MAP_BASE_DIR, name))
-            # Recreate the transient-local subscription only after change_map
-            # returns. Queued callbacks retain their old generation.
+            # change_map 返回后再创建订阅，排队中的回调仍属于旧代次。
             self._setup_static_map_subscription(generation)
         if changed:
-            threading.Thread(
-                target=self._restore_initial_pose_when_ready,
-                args=(generation,),
-                name="PoseRestorer",
-                daemon=True).start()
-            return jsonify({'status': 'success'})
+            if use_dock_pose:
+                threading.Thread(
+                    target=self._restore_initial_pose_when_ready,
+                    args=(generation,),
+                    name="PoseRestorer",
+                    daemon=True).start()
+                return jsonify({
+                    'status': 'success',
+                    'navigation_ready': False,
+                    'message': 'Map changed; validating the fixed dock pose.',
+                })
+            self._pose_restore_done.set()
+            self._set_manual_relocalization_required(
+                True, f"map changed to {name}; initial pose is required")
+            return jsonify({
+                'status': 'success',
+                'navigation_ready': False,
+                'requires_initial_pose': True,
+                'message': (
+                    'Map changed. Set an initial pose before navigation, or '
+                    'explicitly request use_dock_pose while the robot is on '
+                    'the dock.'),
+            })
         return jsonify({'error': 'fail'}), 410
 
     def set_nav_handle(self, navigation_manager: SlamProcessManager):

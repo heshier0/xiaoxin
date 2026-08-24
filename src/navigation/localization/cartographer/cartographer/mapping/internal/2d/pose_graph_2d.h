@@ -75,12 +75,15 @@ class PoseGraph2D : public PoseGraph {
 
   transform::Rigid3d search_traj_initial_pose(
       int trajectory_id, const transform::Rigid3d& origin_pose,
-      std::shared_ptr<const TrajectoryNode::Data> constant_data);
+      std::shared_ptr<const TrajectoryNode::Data> constant_data,
+      bool keep_requested_pose);
 
   void SetInitialRelocalizationCallback(
       InitialRelocalizationCallback callback) override {
     initial_relocalization_callback_ = callback;
   }
+
+  void SetInitialPoseAuthoritative(int trajectory_id) override;
 
   // Adds a new node with 'constant_data'. Its 'constant_data->local_pose' was
   // determined by scan matching against 'insertion_submaps.front()' and the
@@ -306,6 +309,9 @@ class PoseGraph2D : public PoseGraph {
 
   // Set of all initial trajectory poses.
   std::map<int, InitialTrajectoryPose> initial_trajectory_poses_
+      GUARDED_BY(mutex_);
+
+  std::set<int> authoritative_initial_pose_trajectories_
       GUARDED_BY(mutex_);
 
   // Allows querying and manipulating the pose graph by the 'trimmers_'. The

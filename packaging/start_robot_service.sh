@@ -17,7 +17,6 @@ export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-31}"
 export RCUTILS_CONSOLE_OUTPUT_FORMAT='[{severity} {date_time_with_ms}] [{name}]: {message}'
 source /opt/ros/humble/setup.bash
 source /opt/robot-xiaoxin/install/setup.bash
-source /opt/robot-xiaoxin/underlay/yesense/install/setup.bash
 
 : "${ROBOT_XIAOXIN_WS:=/var/lib/robot-xiaoxin}"
 : "${ROBOT_MAP_DIR:=${ROBOT_XIAOXIN_WS}/maps}"
@@ -66,8 +65,8 @@ ros2 launch realsense_bringup d435i.launch.py > "${LOG_DIR}/d435i_${TIMESTAMP}.l
 echo 'Starting IMU node...'
 ros2 launch yesense_std_ros2 yesense_node.launch.py > "${LOG_DIR}/imu_${TIMESTAMP}.log" 2>&1 &
 echo 'Starting rosbridge servers...'
-ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT}" > "${LOG_DIR}/bridge${ROBOT_ROSBRIDGE_PORT}_${TIMESTAMP}.log" 2>&1 &
-ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT_SECONDARY}" > "${LOG_DIR}/bridge${ROBOT_ROSBRIDGE_PORT_SECONDARY}_${TIMESTAMP}.log" 2>&1 &
+ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT}" --ros-args -r __node:=rosbridge_websocket_9091 > "${LOG_DIR}/bridge${ROBOT_ROSBRIDGE_PORT}_${TIMESTAMP}.log" 2>&1 &
+ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT_SECONDARY}" --ros-args -r __node:=rosbridge_websocket_9092 > "${LOG_DIR}/bridge${ROBOT_ROSBRIDGE_PORT_SECONDARY}_${TIMESTAMP}.log" 2>&1 &
 echo 'Starting laser node...'
 ros2 launch slam_control laser.launch.py "serial_no:=${ROBOT_LASER_SERIAL_NO}" > "${LOG_DIR}/log_laser_${TIMESTAMP}.log" 2>&1 &
 sleep 2

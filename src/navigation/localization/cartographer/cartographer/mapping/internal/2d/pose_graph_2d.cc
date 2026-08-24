@@ -64,6 +64,12 @@ PoseGraph2D::~PoseGraph2D() {
   CHECK(work_queue_ == nullptr);
 }
 
+void PoseGraph2D::SetInitialPoseAuthoritative(const int trajectory_id) {
+  common::MutexLocker locker(&mutex_);
+  authoritative_initial_pose_trajectories_.insert(trajectory_id);
+  optimization_problem_->SetTrajectoryAnchored(trajectory_id);
+}
+
 // 创建开机重定位用的 CSM 配置。这里只用于新轨迹第一帧，不参与常规局部跟踪。
 scan_matching::proto::RealTimeCorrelativeScanMatcherOptions 
 PoseGraph2D::CreateRelocalizationCSMOptions() {
@@ -278,7 +284,8 @@ ProbabilityGrid* PoseGraph2D::GetGlobalGrid() {
 
 transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
     const int trajectory_id, const transform::Rigid3d& origin_pose,
-    std::shared_ptr<const TrajectoryNode::Data> constant_data) {
+    std::shared_ptr<const TrajectoryNode::Data> constant_data,
+    const bool keep_requested_pose) {
   const auto report_result =
       [this, trajectory_id, &origin_pose](
           const bool matched, const bool accepted, const float score,
@@ -370,11 +377,16 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
                 correction_yaw, matched_pose);
 
   if (accepted) {
-    LOG(INFO) << "Accepted initial local relocalization pose with score "
+    LOG(INFO) << "Validated initial local relocalization pose with score "
               << score << ", origin score " << origin_score
               << ", matcher floor " << min_initial_relocalization_score
               << ", nontrivial min score "
               << kMinNontrivialInitialRelocalizationScore;
+    if (keep_requested_pose) {
+      LOG(INFO) << "Keeping the requested initial pose authoritative; the "
+                   "scan candidate is validation-only.";
+      return origin_pose;
+    }
     return matched_pose;
   }
 
@@ -397,12 +409,31 @@ NodeId PoseGraph2D::AddNode(
     const int trajectory_id,
     const std::vector<std::shared_ptr<const Submap2D>>& insertion_submaps) {
       
-  if(trajectory_id >= 1 && trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id) == 0) {
-    initial_trajectory_poses_[trajectory_id].relative_pose =
+  bool keep_requested_pose = false;
+  bool validate_initial_pose = false;
+  bool first_trajectory_node = false;
+  transform::Rigid3d requested_initial_pose = transform::Rigid3d::Identity();
+  {
+    common::MutexLocker locker(&mutex_);
+    keep_requested_pose =
+        authoritative_initial_pose_trajectories_.erase(trajectory_id) > 0;
+    const auto initial_pose = initial_trajectory_poses_.find(trajectory_id);
+    validate_initial_pose =
+        trajectory_id >= 1 || initial_pose != initial_trajectory_poses_.end();
+    first_trajectory_node =
+        trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id) == 0;
+    if (initial_pose != initial_trajectory_poses_.end()) {
+      requested_initial_pose = initial_pose->second.relative_pose;
+    }
+  }
+  if (validate_initial_pose && first_trajectory_node) {
+    const transform::Rigid3d validated_initial_pose =
         search_traj_initial_pose(
-            trajectory_id,
-            initial_trajectory_poses_[trajectory_id].relative_pose,
-            constant_data);
+            trajectory_id, requested_initial_pose, constant_data,
+            keep_requested_pose);
+    common::MutexLocker locker(&mutex_);
+    initial_trajectory_poses_[trajectory_id].relative_pose =
+        validated_initial_pose;
   }
   
   transform::Rigid3d optimized_pose(
@@ -1349,6 +1380,7 @@ void PoseGraph2D::ClearTrajectoryData(const int trajectory_id) {
 
   // 5. 清理地标、起始位姿等元数据
   initial_trajectory_poses_.erase(trajectory_id);
+  authoritative_initial_pose_trajectories_.erase(trajectory_id);
   for (auto& landmark : landmark_nodes_) {
     auto& observations = landmark.second.landmark_observations;
     observations.erase(std::remove_if(observations.begin(), observations.end(),
