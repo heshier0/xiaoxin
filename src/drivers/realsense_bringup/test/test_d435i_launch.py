@@ -253,6 +253,14 @@ def test_lower_camera_depth_filter_uses_base_link_roi_and_voxel_grid():
         'min_cluster_voxels': 3,
         'transform_timeout': 0.1,
         'source_rotation_correction_degrees': -180.0,
+        'auto_recovery.enabled': True,
+        'auto_recovery.reset_service': '/camera_lower/camera_lower/hw_reset',
+        'auto_recovery.stale_input_sec': 3.0,
+        'auto_recovery.startup_grace_sec': 15.0,
+        'auto_recovery.cooldown_sec': 30.0,
+        'auto_recovery.response_timeout_sec': 5.0,
+        'auto_recovery.max_attempts': 2,
+        'auto_recovery.attempt_window_sec': 300.0,
     }
 
 
@@ -280,3 +288,5 @@ def test_depth_filter_reports_input_output_and_failure_health():
     assert 'DEPTH_FILTER_TF_FAIL' in text
     assert 'tf_fail_count_' in text
     assert 'invalid_cloud_count_' in text
+    assert 'DEPTH_AUTO_RECOVERY_HW_RESET' in text
+    assert 'auto_recovery.reset_service' in text

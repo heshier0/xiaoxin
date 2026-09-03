@@ -467,15 +467,23 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             t0 = time.time()
+            docking_started = False
+            stale_charging_logged = False
             while time.time() - t0 < 60.0:
                 docking_status = server.docking_client.get_status()
-                if docking_status == "CHARGING":
+                if docking_status == "DOCKING":
+                    docking_started = True
+                elif docking_status == "CHARGING" and docking_started:
                     server._set_state(self.RobotState.CHARGING)
                     return self.TaskResult.SUCCEEDED
+                elif docking_status == "CHARGING" and not stale_charging_logged:
+                    logger.warning(
+                        "Ignoring stale CHARGING status until this docking attempt enters DOCKING.")
+                    stale_charging_logged = True
                 if docking_status == "FAILED":
                     logger.error("Docking failed after go-home pose alignment.")
                     return self.TaskResult.FAILED
-                time.sleep(1.0)
+                time.sleep(0.1)
 
             logger.error("Docking did not reach CHARGING within timeout.")
             return self.TaskResult.FAILED
