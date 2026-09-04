@@ -3,3 +3,4 @@
 pointcloud__neon_.enable: true
 pointcloud__neon_.ordered_pc: false
 pointcloud__neon_.allow_no_texture_points: true
+pointcloud__neon_.pointcloud_qos: SENSOR_DATA

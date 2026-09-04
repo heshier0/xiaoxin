@@ -97,7 +97,7 @@ def test_launch_starts_lower_by_usb_port_when_startup_scan_fails(monkeypatch):
 
     monkeypatch.setattr(module, '_load_usb_ports_config', lambda: {'lower': lower})
     monkeypatch.setattr(module, '_scan_realsense_devices', fail_scan)
-    monkeypatch.setattr(module, '_realsense_include', fake_camera)
+    monkeypatch.setattr(module, '_realsense_node', fake_camera)
     monkeypatch.setattr(module, '_depth_obstacle_filter', lambda camera: 'filter')
     monkeypatch.setattr(module, '_static_tf', lambda camera: 'tf')
     monkeypatch.setattr(module, 'LogInfo', lambda msg: ('log', msg))
@@ -119,29 +119,87 @@ def test_launch_starts_lower_by_usb_port_when_startup_scan_fails(monkeypatch):
     assert actions[-3:] == ['camera', 'filter', 'tf']
 
 
-def test_realsense_node_waits_indefinitely_and_reconnects(monkeypatch):
+def test_realsense_node_waits_indefinitely_and_reconnects():
     module = _load_launch_module()
-    captured = {}
-
-    class CaptureInclude:
-        def __init__(self, source, launch_arguments):
-            captured.update(dict(launch_arguments))
-
-    monkeypatch.setattr(
-        module, 'get_package_share_directory', lambda package: '/tmp')
-    monkeypatch.setattr(
-        module, 'PythonLaunchDescriptionSource', lambda path: path)
-    monkeypatch.setattr(module, 'IncludeLaunchDescription', CaptureInclude)
-
-    module._realsense_include({
+    parameters = module._realsense_node_parameters({
         'usb_port_id': '8-1.4',
         'camera_name': 'camera_lower',
         'camera_namespace': 'camera_lower',
         'realsense': {},
     })
 
-    assert captured['wait_for_device_timeout'] == '-1.0'
-    assert captured['reconnect_timeout'] == '6.0'
+    assert parameters['wait_for_device_timeout'] == -1.0
+    assert parameters['reconnect_timeout'] == 6.0
+
+
+def test_realsense_node_uses_serial_without_usb_port():
+    module = _load_launch_module()
+    parameters = module._realsense_node_parameters({
+        'usb_port_id': '6-1',
+        'camera_name': 'camera_lower',
+        'camera_namespace': 'camera_lower',
+        'realsense': {},
+    }, serial_no='254522076043')
+
+    assert parameters['serial_no'] == '_254522076043'
+    assert parameters['usb_port_id'] == ''
+
+
+def test_realsense_node_uses_usb_port_without_serial():
+    module = _load_launch_module()
+    parameters = module._realsense_node_parameters({
+        'usb_port_id': '6-1',
+        'camera_name': 'camera_lower',
+        'camera_namespace': 'camera_lower',
+        'realsense': {},
+    })
+
+    assert parameters['serial_no'] == ''
+    assert parameters['usb_port_id'] == '6-1'
+
+
+def test_realsense_node_uses_concrete_isolated_parameters(monkeypatch):
+    module = _load_launch_module()
+    captured = {}
+
+    def capture_node(**kwargs):
+        captured.update(kwargs)
+        return 'camera-node'
+
+    monkeypatch.setattr(module, 'Node', capture_node)
+
+    action = module._realsense_node({
+        'usb_port_id': '8-1.4',
+        'camera_name': 'camera_lower',
+        'camera_namespace': 'camera_lower',
+        'realsense': {'enable_depth': True},
+    })
+
+    assert action == 'camera-node'
+    assert captured['package'] == 'realsense2_camera'
+    assert captured['executable'] == 'realsense2_camera_node'
+    assert captured['namespace'] == 'camera_lower'
+    assert captured['name'] == 'camera_lower'
+    assert captured['parameters'][0]['serial_no'] == ''
+    assert captured['parameters'][0]['usb_port_id'] == '8-1.4'
+
+
+def test_realsense_node_loads_flat_config_file(monkeypatch):
+    module = _load_launch_module()
+    monkeypatch.setattr(
+        module,
+        'get_package_share_directory',
+        lambda package: str(PACKAGE_ROOT),
+    )
+    parameter_sets = module._realsense_node_parameter_sets({
+        'usb_port_id': '8-1.4',
+        'camera_name': 'camera_lower',
+        'camera_namespace': 'camera_lower',
+        'realsense': {'config_file': 'realsense_lower_pointcloud.yaml'},
+    })
+
+    assert len(parameter_sets) == 2
+    assert parameter_sets[1]['pointcloud__neon_.enable'] is True
 
 
 def test_lower_camera_enables_depth_and_color_pointcloud():
@@ -195,6 +253,14 @@ def test_lower_camera_depth_filter_uses_base_link_roi_and_voxel_grid():
         'min_cluster_voxels': 3,
         'transform_timeout': 0.1,
         'source_rotation_correction_degrees': -180.0,
+        'auto_recovery.enabled': True,
+        'auto_recovery.reset_service': '/camera_lower/camera_lower/hw_reset',
+        'auto_recovery.stale_input_sec': 3.0,
+        'auto_recovery.startup_grace_sec': 15.0,
+        'auto_recovery.cooldown_sec': 30.0,
+        'auto_recovery.response_timeout_sec': 5.0,
+        'auto_recovery.max_attempts': 2,
+        'auto_recovery.attempt_window_sec': 300.0,
     }
 
 
@@ -222,3 +288,5 @@ def test_depth_filter_reports_input_output_and_failure_health():
     assert 'DEPTH_FILTER_TF_FAIL' in text
     assert 'tf_fail_count_' in text
     assert 'invalid_cloud_count_' in text
+    assert 'DEPTH_AUTO_RECOVERY_HW_RESET' in text
+    assert 'auto_recovery.reset_service' in text

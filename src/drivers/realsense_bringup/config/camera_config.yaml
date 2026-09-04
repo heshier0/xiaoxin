@@ -15,7 +15,13 @@ cameras:
     realsense:
       depth_module.depth_profile: "640x480x6"
       rgb_camera.color_profile: "640x480x6"
+      depth_qos: SENSOR_DATA
+      color_qos: SENSOR_DATA
+      enable_depth: true
+      enable_color: true
       align_depth.enable: true
+      enable_sync: true
+      publish_tf: true
       enable_gyro: false
       enable_accel: false
       pointcloud.enable: false
@@ -32,6 +38,8 @@ cameras:
     realsense:
       depth_module.depth_profile: "424x240x15"
       rgb_camera.color_profile: "640x480x15"
+      depth_qos: SENSOR_DATA
+      color_qos: SENSOR_DATA
       align_depth.enable: false
       enable_depth: true
       enable_color: true
@@ -39,7 +47,7 @@ cameras:
       enable_infra2: false
       enable_gyro: true
       enable_accel: true
-      unite_imu_method: "2"
+      unite_imu_method: 2
       enable_sync: true
       global_time_enabled: true
       pointcloud.enable: true
@@ -77,3 +85,12 @@ cameras:
       min_cluster_raw_points: 30
       min_cluster_voxels: 3
       transform_timeout: 0.1
+      # 点云持续陈旧时请求 RealSense 硬件复位，随后由驱动自动重连。
+      auto_recovery.enabled: true
+      auto_recovery.reset_service: /camera_lower/camera_lower/hw_reset
+      auto_recovery.stale_input_sec: 3.0
+      auto_recovery.startup_grace_sec: 15.0
+      auto_recovery.cooldown_sec: 30.0
+      auto_recovery.response_timeout_sec: 5.0
+      auto_recovery.max_attempts: 2
+      auto_recovery.attempt_window_sec: 300.0

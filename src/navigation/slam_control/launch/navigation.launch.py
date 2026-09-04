@@ -265,7 +265,6 @@ def generate_launch_description():
             'dock_timeout_margin': 10.0,
             'dock_yaw_hold_gain': 0.35,
             'dock_yaw_hold_max': 0.05,
-            'charge_confirm_required': 3,
         }],
         output='screen',
     )

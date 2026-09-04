@@ -954,9 +954,10 @@ def test_complete_go_home_docking_waits_for_charging(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
     home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
     docking_calls = []
+    statuses = iter(("CHARGING", "DOCKING", "CHARGING"))
     manager.server.docking_client = types.SimpleNamespace(
         start_docking_aligned=lambda: docking_calls.append("start") or True,
-        get_status=lambda: "CHARGING",
+        get_status=lambda: next(statuses),
     )
 
     monkeypatch.setattr(
@@ -970,6 +971,26 @@ def test_complete_go_home_docking_waits_for_charging(monkeypatch):
     assert result == TaskResult.SUCCEEDED
     assert docking_calls == ["start"]
     assert manager.server.state == RobotState.CHARGING
+    assert manager.server.docking_bypass is False
+
+
+def test_complete_go_home_docking_rejects_cached_charging_status(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("CHARGING", "FAILED"))
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.FAILED
+    assert manager.server.state == RobotState.DOCKING
     assert manager.server.docking_bypass is False
 
 

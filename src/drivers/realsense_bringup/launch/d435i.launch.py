@@ -2,7 +2,7 @@
 Intel RealSense D435i bringup by USB physical port (factory-fixed wiring).
 
 Usage:
-  # 上下两台（读 config/usb_ports.yaml）
+  # 上下两台（读 config/camera_config.yaml）
   ros2 launch realsense_bringup d435i.launch.py
 
   # 仅上相机
@@ -24,12 +24,10 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
-    IncludeLaunchDescription,
     LogInfo,
     OpaqueFunction,
     TimerAction,
 )
-from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -45,10 +43,6 @@ def _load_usb_ports_config():
     )
     with open(config_path, 'r', encoding='utf-8') as f:
         return yaml.safe_load(f)['cameras']
-
-
-def _bool_str(value):
-    return 'true' if value else 'false'
 
 
 def _normalize_usb_port_id(value):
@@ -147,69 +141,96 @@ def _resolve_camera_serials(cameras, port_to_serial, allow_missing=False):
     return serials
 
 
-def _realsense_include(camera_cfg, usb_port_override=None, serial_no=None):
-    rs_share = get_package_share_directory('realsense2_camera')
-    rs_launch = os.path.join(rs_share, 'launch', 'rs_launch.py')
-
+def _realsense_node_parameters(
+        camera_cfg, usb_port_override=None, serial_no=None):
     usb_port_id = usb_port_override or camera_cfg['usb_port_id']
     rs = camera_cfg.get('realsense', {})
 
-    launch_arguments = {
-        'camera_name': camera_cfg['camera_name'],
-        'camera_namespace': camera_cfg['camera_namespace'],
-        'usb_port_id': usb_port_id,
-        'wait_for_device_timeout': str(
-            rs.get('wait_for_device_timeout', -1.0)),
-        'reconnect_timeout': str(rs.get('reconnect_timeout', 6.0)),
-        'depth_module.depth_profile': rs.get(
-            'depth_module.depth_profile', '640x480x6'),
-        'rgb_camera.color_profile': rs.get(
-            'rgb_camera.color_profile', '640x480x6'),
-        'align_depth.enable': _bool_str(rs.get('align_depth.enable', True)),
-        'enable_gyro': _bool_str(rs.get('enable_gyro', False)),
-        'enable_accel': _bool_str(rs.get('enable_accel', False)),
-        'pointcloud.enable': _bool_str(rs.get('pointcloud.enable', False)),
+    # Use concrete ROS parameters rather than including rs_launch.py twice.
+    # Nested includes share LaunchConfiguration names, which can make a
+    # delayed camera inherit the preceding camera's serial number.
+    parameters = {
+        key: value for key, value in rs.items() if key != 'config_file'
     }
+    parameters['camera_name'] = camera_cfg['camera_name']
+    parameters['camera_namespace'] = camera_cfg['camera_namespace']
+    parameters.setdefault('wait_for_device_timeout', -1.0)
+    parameters.setdefault('reconnect_timeout', 6.0)
+    parameters.setdefault('depth_module.depth_profile', '640x480x6')
+    parameters.setdefault('rgb_camera.color_profile', '640x480x6')
+    parameters.setdefault('align_depth.enable', True)
+    parameters.setdefault('enable_depth', True)
+    parameters.setdefault('enable_color', True)
+    parameters.setdefault('enable_infra', False)
+    parameters.setdefault('enable_infra1', False)
+    parameters.setdefault('enable_infra2', False)
+    parameters.setdefault('enable_gyro', False)
+    parameters.setdefault('enable_accel', False)
+    parameters.setdefault('unite_imu_method', 0)
+    parameters.setdefault('enable_sync', False)
+    parameters.setdefault('global_time_enabled', False)
+    parameters.setdefault('publish_tf', True)
+    parameters.setdefault('pointcloud.enable', False)
+    parameters.setdefault('pointcloud.ordered_pc', False)
+    parameters.setdefault('pointcloud.allow_no_texture_points', False)
+    parameters.setdefault('rotation_filter.enable', False)
+    parameters.setdefault('rotation_filter.rotation', 0.0)
 
-    for key in (
-        'enable_depth',
-        'enable_color',
-        'enable_infra1',
-        'enable_infra2',
-        'pointcloud.ordered_pc',
-        'pointcloud.allow_no_texture_points',
-    ):
-        if key in rs:
-            launch_arguments[key] = _bool_str(rs[key])
-
-    if rs.get('config_file'):
-        config_file = rs['config_file']
-        if not os.path.isabs(config_file):
-            config_file = os.path.join(
-                get_package_share_directory('realsense_bringup'),
-                'config',
-                config_file,
-            )
-        launch_arguments['config_file'] = config_file
-
+    # realsense2_camera combines serial_no and usb_port_id with AND, so each
+    # node must receive exactly one non-empty device selector.
     if serial_no:
-        launch_arguments['serial_no'] = f"_{serial_no}"
-    if 'unite_imu_method' in rs:
-        launch_arguments['unite_imu_method'] = str(rs['unite_imu_method'])
-    if rs.get('enable_sync'):
-        launch_arguments['enable_sync'] = 'true'
-    if rs.get('global_time_enabled'):
-        launch_arguments['global_time_enabled'] = 'true'
-    if 'rotation_filter.enable' in rs:
-        launch_arguments['rotation_filter.enable'] = _bool_str(
-            rs['rotation_filter.enable'])
-    if 'rotation_filter.rotation' in rs:
-        launch_arguments['rotation_filter.rotation'] = str(
-            rs['rotation_filter.rotation'])
+        parameters['serial_no'] = f"_{serial_no}"
+        parameters['usb_port_id'] = ''
+    else:
+        parameters['serial_no'] = ''
+        parameters['usb_port_id'] = usb_port_id
 
-    return IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(rs_launch),
-        launch_arguments=launch_arguments.items(),
+    return parameters
+
+
+def _realsense_node_parameter_sets(
+        camera_cfg, usb_port_override=None, serial_no=None):
+    parameter_sets = [
+        _realsense_node_parameters(
+            camera_cfg,
+            usb_port_override=usb_port_override,
+            serial_no=serial_no,
+        )
+    ]
+    config_file = camera_cfg.get('realsense', {}).get('config_file')
+    if not config_file:
+        return parameter_sets
+
+    if not os.path.isabs(config_file):
+        config_file = os.path.join(
+            get_package_share_directory('realsense_bringup'),
+            'config',
+            config_file,
+        )
+    with open(config_file, 'r', encoding='utf-8') as stream:
+        config_parameters = yaml.safe_load(stream) or {}
+    if not isinstance(config_parameters, dict):
+        raise RuntimeError(
+            f"RealSense config file must contain a parameter mapping: "
+            f"{config_file}"
+        )
+    parameter_sets.append(config_parameters)
+    return parameter_sets
+
+
+def _realsense_node(camera_cfg, usb_port_override=None, serial_no=None):
+    return Node(
+        package='realsense2_camera',
+        executable='realsense2_camera_node',
+        namespace=camera_cfg['camera_namespace'],
+        name=camera_cfg['camera_name'],
+        parameters=_realsense_node_parameter_sets(
+            camera_cfg,
+            usb_port_override=usb_port_override,
+            serial_no=serial_no,
+        ),
+        output='screen',
+        emulate_tty=True,
     )
 
 
@@ -307,7 +328,7 @@ def _launch_setup(context, *args, **kwargs):
                 "for the device"
             )
         actions.append(LogInfo(msg=message))
-        camera_actions = [_realsense_include(cfg, serial_no=serial_no)]
+        camera_actions = [_realsense_node(cfg, serial_no=serial_no)]
         depth_filter = cfg.get('depth_obstacle_filter', {})
         if depth_filter.get('enabled', False):
             camera_actions.append(_depth_obstacle_filter(cfg))

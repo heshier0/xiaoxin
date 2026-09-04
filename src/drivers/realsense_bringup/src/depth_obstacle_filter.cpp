@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -30,6 +31,7 @@
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "std_srvs/srv/empty.hpp"
 #include "tf2/LinearMath/Matrix3x3.h"
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2/LinearMath/Vector3.h"
@@ -127,6 +129,21 @@ public:
     min_cluster_raw_points_ = declare_parameter<int>("min_cluster_raw_points", 30);
     min_cluster_voxels_ = declare_parameter<int>("min_cluster_voxels", 3);
     transform_timeout_ = declare_parameter<double>("transform_timeout", 0.1);
+    auto_recovery_enabled_ = declare_parameter<bool>("auto_recovery.enabled", false);
+    auto_recovery_reset_service_ = declare_parameter<std::string>(
+      "auto_recovery.reset_service", "");
+    auto_recovery_stale_input_sec_ = declare_parameter<double>(
+      "auto_recovery.stale_input_sec", 3.0);
+    auto_recovery_startup_grace_sec_ = declare_parameter<double>(
+      "auto_recovery.startup_grace_sec", 15.0);
+    auto_recovery_cooldown_sec_ = declare_parameter<double>(
+      "auto_recovery.cooldown_sec", 30.0);
+    auto_recovery_response_timeout_sec_ = declare_parameter<double>(
+      "auto_recovery.response_timeout_sec", 5.0);
+    auto_recovery_max_attempts_ = declare_parameter<int>(
+      "auto_recovery.max_attempts", 2);
+    auto_recovery_attempt_window_sec_ = declare_parameter<double>(
+      "auto_recovery.attempt_window_sec", 300.0);
     const double source_rotation_correction_degrees = declare_parameter<double>(
       "source_rotation_correction_degrees", 0.0);
     const double source_rotation_correction_radians =
@@ -144,11 +161,22 @@ public:
     if (input_topic_candidates_.empty()) {
       throw std::invalid_argument("input_topic_candidates must not be empty");
     }
+    if (auto_recovery_enabled_ &&
+      (auto_recovery_reset_service_.empty() || auto_recovery_stale_input_sec_ <= 0.0 ||
+      auto_recovery_startup_grace_sec_ < 0.0 || auto_recovery_cooldown_sec_ <= 0.0 ||
+      auto_recovery_response_timeout_sec_ <= 0.0 || auto_recovery_max_attempts_ <= 0 ||
+      auto_recovery_attempt_window_sec_ <= 0.0))
+    {
+      throw std::invalid_argument("depth auto recovery parameters are invalid");
+    }
 
     publisher_ = create_publisher<sensor_msgs::msg::PointCloud2>(
       output_topic_, rclcpp::SensorDataQoS());
     status_publisher_ = create_publisher<std_msgs::msg::String>(
       "/depth_obstacle_filter/status", rclcpp::QoS(1).transient_local().reliable());
+    if (auto_recovery_enabled_) {
+      hw_reset_client_ = create_client<std_srvs::srv::Empty>(auto_recovery_reset_service_);
+    }
     for (const auto & topic : input_topic_candidates_) {
       subscriptions_.push_back(
         create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -176,6 +204,14 @@ public:
     RCLCPP_INFO(
       get_logger(), "Filtering depth points into %s in %s (source XY correction %.1f deg)",
       output_topic_.c_str(), target_frame_.c_str(), source_rotation_correction_degrees);
+    if (auto_recovery_enabled_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "Depth auto recovery enabled: reset_service=%s stale_input=%.1fs cooldown=%.1fs max_attempts=%d/%0.0fs",
+        auto_recovery_reset_service_.c_str(), auto_recovery_stale_input_sec_,
+        auto_recovery_cooldown_sec_, auto_recovery_max_attempts_,
+        auto_recovery_attempt_window_sec_);
+    }
   }
 
 private:
@@ -225,6 +261,93 @@ private:
     }
     rate_credit_ -= 1.0;
     return false;
+  }
+
+  void maybe_request_hw_reset(
+    const std::chrono::steady_clock::time_point & now,
+    const double input_age,
+    const bool pipeline_ready)
+  {
+    if (!auto_recovery_enabled_) {
+      return;
+    }
+    if (pipeline_ready) {
+      has_seen_pipeline_ready_ = true;
+      if (auto_recovery_in_flight_) {
+        RCLCPP_INFO(get_logger(), "DEPTH_AUTO_RECOVERY_COMPLETE pipeline_ready=true");
+      }
+      auto_recovery_in_flight_ = false;
+      auto_recovery_attempt_times_.clear();
+      return;
+    }
+    if (!has_seen_pipeline_ready_ ||
+      std::chrono::duration<double>(now - start_time_).count() < auto_recovery_startup_grace_sec_ ||
+      input_age < auto_recovery_stale_input_sec_)
+    {
+      return;
+    }
+
+    if (auto_recovery_in_flight_) {
+      if (std::chrono::duration<double>(now - auto_recovery_request_time_).count() >=
+        auto_recovery_response_timeout_sec_)
+      {
+        auto_recovery_in_flight_ = false;
+        RCLCPP_ERROR(
+          get_logger(), "DEPTH_AUTO_RECOVERY_TIMEOUT service=%s",
+          auto_recovery_reset_service_.c_str());
+      }
+      return;
+    }
+
+    if (auto_recovery_last_request_time_.time_since_epoch().count() != 0 &&
+      std::chrono::duration<double>(now - auto_recovery_last_request_time_).count() <
+      auto_recovery_cooldown_sec_)
+    {
+      return;
+    }
+    while (!auto_recovery_attempt_times_.empty() &&
+      std::chrono::duration<double>(now - auto_recovery_attempt_times_.front()).count() >=
+      auto_recovery_attempt_window_sec_)
+    {
+      auto_recovery_attempt_times_.pop_front();
+    }
+    if (static_cast<int>(auto_recovery_attempt_times_.size()) >= auto_recovery_max_attempts_) {
+      RCLCPP_ERROR_THROTTLE(
+        get_logger(), *get_clock(), 30000,
+        "DEPTH_AUTO_RECOVERY_GIVE_UP attempts=%zu window=%.0fs; keep navigation locked",
+        auto_recovery_attempt_times_.size(), auto_recovery_attempt_window_sec_);
+      return;
+    }
+    if (!hw_reset_client_->service_is_ready()) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "DEPTH_AUTO_RECOVERY_WAITING service=%s unavailable",
+        auto_recovery_reset_service_.c_str());
+      return;
+    }
+
+    auto_recovery_in_flight_ = true;
+    auto_recovery_request_time_ = now;
+    auto_recovery_last_request_time_ = now;
+    auto_recovery_attempt_times_.push_back(now);
+    const auto attempt = auto_recovery_attempt_times_.size();
+    RCLCPP_WARN(
+      get_logger(),
+      "DEPTH_AUTO_RECOVERY_HW_RESET attempt=%zu input_age=%.2fs service=%s",
+      attempt, input_age, auto_recovery_reset_service_.c_str());
+    hw_reset_client_->async_send_request(
+      std::make_shared<std_srvs::srv::Empty::Request>(),
+      [this, attempt](rclcpp::Client<std_srvs::srv::Empty>::SharedFuture future) {
+        try {
+          future.get();
+          RCLCPP_INFO(get_logger(), "DEPTH_AUTO_RECOVERY_HW_RESET_ACCEPTED attempt=%zu", attempt);
+        } catch (const std::exception & error) {
+          RCLCPP_ERROR(
+            get_logger(), "DEPTH_AUTO_RECOVERY_HW_RESET_FAILED attempt=%zu error=%s",
+            attempt, error.what());
+        }
+        auto_recovery_in_flight_ = false;
+      });
   }
 
   void report_stats_log()
@@ -347,6 +470,7 @@ private:
     std_msgs::msg::String status;
     status.data = status_json.str();
     status_publisher_->publish(status);
+    maybe_request_hw_reset(now, input_age, pipeline_ready);
 
     status_input_msg_count_ = input_msg_count_;
     status_output_msg_count_ = output_msg_count_;
@@ -576,6 +700,14 @@ private:
   int min_cluster_raw_points_;
   int min_cluster_voxels_;
   double transform_timeout_;
+  bool auto_recovery_enabled_;
+  std::string auto_recovery_reset_service_;
+  double auto_recovery_stale_input_sec_;
+  double auto_recovery_startup_grace_sec_;
+  double auto_recovery_cooldown_sec_;
+  double auto_recovery_response_timeout_sec_;
+  int auto_recovery_max_attempts_;
+  double auto_recovery_attempt_window_sec_;
   double source_rotation_correction_cos_;
   double source_rotation_correction_sin_;
   double rate_credit_{1.0};
@@ -610,10 +742,16 @@ private:
   std::chrono::steady_clock::time_point last_message_time_;
   std::chrono::steady_clock::time_point last_output_time_;
   std::chrono::steady_clock::time_point last_rate_input_time_;
+  std::chrono::steady_clock::time_point auto_recovery_request_time_;
+  std::chrono::steady_clock::time_point auto_recovery_last_request_time_;
+  std::deque<std::chrono::steady_clock::time_point> auto_recovery_attempt_times_;
+  bool has_seen_pipeline_ready_{false};
+  bool auto_recovery_in_flight_{false};
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr publisher_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_publisher_;
+  rclcpp::Client<std_srvs::srv::Empty>::SharedPtr hw_reset_client_;
   std::vector<rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr> subscriptions_;
   rclcpp::TimerBase::SharedPtr diagnostics_timer_;
   rclcpp::TimerBase::SharedPtr status_timer_;

@@ -52,7 +52,6 @@ class AutoDockingNode(Node):
         self.declare_parameter('dock_timeout_margin', DOCK_TIMEOUT_MARGIN_SEC)
         self.declare_parameter('dock_yaw_hold_gain', 0.35)
         self.declare_parameter('dock_yaw_hold_max', 0.05)
-        self.declare_parameter('charge_confirm_required', 3)
         self.declare_parameter('cmd_vel_topic', '/cmd_vel_pre_collision')
         self.dock_distance = self.get_parameter('dock_distance').value
         self.dock_distance_min = self.get_parameter('dock_distance_min').value
@@ -69,7 +68,6 @@ class AutoDockingNode(Node):
         self.dock_timeout_margin = self.get_parameter('dock_timeout_margin').value
         self.dock_yaw_hold_gain = self.get_parameter('dock_yaw_hold_gain').value
         self.dock_yaw_hold_max = self.get_parameter('dock_yaw_hold_max').value
-        self.charge_confirm_required = self.get_parameter('charge_confirm_required').value
         
         # --- State Variables ---
         self.state = DockingState.IDLE
@@ -89,10 +87,10 @@ class AutoDockingNode(Node):
         self.leave_stop_time = None
         self.dock_start_xy = None
         self.rotate_aligned_since = None
-        self.charge_confirm_count = 0
         
         # --- ROS Setup ---
         qos_best_effort = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
+        qos_reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         
         # Pub/Sub
         cmd_vel_topic = self.get_parameter('cmd_vel_topic').value
@@ -101,7 +99,7 @@ class AutoDockingNode(Node):
         
         # Use EKF odometry so dock departure distance and heading stay stable.
         self.create_subscription(Odometry, '/odom', self._odom_cb, qos_best_effort)
-        self.create_subscription(String, '/alarm_state', self._alarm_cb, qos_best_effort)
+        self.create_subscription(String, '/alarm_state', self._alarm_cb, qos_reliable)
         
         # Services
         self.create_service(Empty, '/start_docking', self._start_srv_cb)
@@ -159,6 +157,10 @@ class AutoDockingNode(Node):
                 self._save_charge_latch()
                 self.get_logger().info(
                     f"Charge contact detected: value={raw_value}, dock_latched={self.is_connected}")
+            if self.charge_contact_active and self.state == DockingState.DOCKING:
+                self.get_logger().info("Charge contact event confirmed for this docking attempt.")
+                self._stop_robot()
+                self._transition_to(DockingState.CHARGING)
             elif not self.charge_contact_active and self.is_connected:
                 self.is_connected = False
                 self._save_charge_latch()
@@ -177,7 +179,14 @@ class AutoDockingNode(Node):
         return response
 
     def _start_aligned_srv_cb(self, request, response):
-        if self.state in (DockingState.IDLE, DockingState.FAILED):
+        if self.state in (DockingState.IDLE, DockingState.FAILED, DockingState.CHARGING):
+            if self.state == DockingState.CHARGING:
+                self.get_logger().warn(
+                    "Starting a new aligned docking attempt; clearing stale charging state.")
+                self.is_connected = False
+                self.charge_contact_active = False
+                self.charge_state_value = None
+                self._save_charge_latch()
             self.get_logger().info("Starting docking from externally aligned back-in yaw.")
             if self.robot_pose is not None:
                 self.target_yaw = self._get_yaw(self.robot_pose.orientation)
@@ -203,8 +212,6 @@ class AutoDockingNode(Node):
             self.rotate_aligned_since = None
         if new_state == DockingState.CHARGING:
             self.departure_confirmed = False
-        if new_state != DockingState.DOCKING:
-            self.charge_confirm_count = 0
         if new_state == DockingState.LEAVE_CHARGER and self.robot_pose is not None:
             self.leave_start_xy = (
                 self.robot_pose.position.x,
@@ -236,13 +243,6 @@ class AutoDockingNode(Node):
 
     def _clamp(self, value, low, high):
         return max(low, min(high, value))
-
-    def _charge_confirmed(self, connected):
-        if connected:
-            self.charge_confirm_count += 1
-        else:
-            self.charge_confirm_count = 0
-        return self.charge_confirm_count >= max(1, int(self.charge_confirm_required))
 
     def _docking_yaw_hold_angular(self, current_yaw):
         yaw_err = self._normalize_angle(self.target_yaw - current_yaw)
@@ -305,13 +305,6 @@ class AutoDockingNode(Node):
         elapsed = (self.get_clock().now() - self.state_start_time).nanoseconds / 1e9
         dock_distance_limit = self._effective_dock_distance()
         dock_timeout_limit = self._effective_dock_timeout()
-
-        if self._charge_confirmed(self.is_connected):
-            self.get_logger().info(
-                f"Charge connected after {self.charge_confirm_count} consecutive samples.")
-            self._stop_robot()
-            self._transition_to(DockingState.CHARGING)
-            return
 
         if self.dock_start_xy is None:
             if self.robot_pose is not None:

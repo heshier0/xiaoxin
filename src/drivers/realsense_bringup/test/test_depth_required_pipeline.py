@@ -6,6 +6,22 @@ import yaml
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_upper_camera_enables_aligned_depth_and_color():
+    with (PACKAGE_ROOT / 'config/camera_config.yaml').open(
+            'r', encoding='utf-8') as stream:
+        upper = yaml.safe_load(stream)['cameras']['upper']['realsense']
+
+    assert upper['enable_depth'] is True
+    assert upper['enable_color'] is True
+    assert upper['enable_sync'] is True
+    assert upper['publish_tf'] is True
+    assert upper['depth_qos'] == 'SENSOR_DATA'
+    assert upper['color_qos'] == 'SENSOR_DATA'
+    assert upper['align_depth.enable'] is True
+    assert upper['depth_module.depth_profile'] == '640x480x6'
+    assert upper['rgb_camera.color_profile'] == '640x480x6'
+
+
 def test_lower_camera_enables_color_and_pointcloud_for_depth_avoidance():
     with (PACKAGE_ROOT / 'config/camera_config.yaml').open(
             'r', encoding='utf-8') as stream:
@@ -14,6 +30,9 @@ def test_lower_camera_enables_color_and_pointcloud_for_depth_avoidance():
     realsense = lower['realsense']
     assert realsense['enable_depth'] is True
     assert realsense['enable_color'] is True
+    assert realsense['depth_qos'] == 'SENSOR_DATA'
+    assert realsense['color_qos'] == 'SENSOR_DATA'
+    assert realsense['unite_imu_method'] == 2
     assert realsense['pointcloud.enable'] is True
     assert realsense['pointcloud.ordered_pc'] is False
     assert realsense['rgb_camera.color_profile'] == '640x480x15'
@@ -28,6 +47,7 @@ def test_lower_camera_enables_robot_neon_pointcloud_parameter_aliases():
     assert params['pointcloud__neon_.enable'] is True
     assert params['pointcloud__neon_.ordered_pc'] is False
     assert params['pointcloud__neon_.allow_no_texture_points'] is True
+    assert params['pointcloud__neon_.pointcloud_qos'] == 'SENSOR_DATA'
 
 
 def test_depth_filter_publishes_pipeline_ready_status_at_heartbeat():
