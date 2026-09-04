@@ -1,4 +1,0 @@
-# 为三种已验证的友导 IMU USB 串口创建稳定设备名。
-SUBSYSTEM=="tty", KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ATTRS{serial}=="0003", MODE="0660", GROUP="dialout", SYMLINK+="wheeltec_IMU"
-SUBSYSTEM=="tty", KERNEL=="ttyCH343USB*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", ATTRS{serial}=="0003", MODE="0660", GROUP="dialout", SYMLINK+="wheeltec_IMU"
-SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", ATTRS{serial}=="0003", MODE="0660", GROUP="dialout", SYMLINK+="wheeltec_IMU"

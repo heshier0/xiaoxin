@@ -163,10 +163,6 @@ class PoseGraphInterface {
       InitialRelocalizationCallback callback) {
     (void)callback;
   }
-
-  virtual void SetInitialPoseAuthoritative(int trajectory_id) {
-    (void)trajectory_id;
-  }
 };
 
 }  // namespace mapping

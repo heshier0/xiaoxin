@@ -71,20 +71,13 @@ def test_localization_failure_details_include_match_evidence():
         'pose_jump',
         'relocalization_no_match',
         'relocalization_safety_gate',
-        'relocalization_score_too_low',
-        'relocalization_distance_exceeded',
-        'relocalization_yaw_exceeded',
-        'relocalization_score_improvement_too_low',
-        'relocalization_validation_failed',
-        'relocalization_timeout',
-        'startup_pose_unstable',
         'relocalization_pending',
         'localization_not_ready',
     }
     payload = {
         'error': 'Robot localization is not ready',
-        'error_code': 'relocalization_score_too_low',
-        'message': '匹配分数 0.577 低于桩位验证门限 0.500',
+        'error_code': 'relocalization_safety_gate',
+        'message': '匹配修正量超出安全阈值',
         'reason': 'safety_gate',
         'localization': {
             'mode': 'manual_initial_pose_pending',
@@ -104,7 +97,7 @@ def test_localization_failure_details_include_match_evidence():
 
     detail = helpers['_format_localization_details'](payload)
 
-    assert '错误代码：relocalization_score_too_low' in detail
+    assert '错误代码：relocalization_safety_gate' in detail
     assert '原因：safety_gate' in detail
     assert '匹配分数=0.708；原位置分数=0.385' in detail
     assert '修正距离：0.915 m' in detail

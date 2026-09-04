@@ -192,12 +192,6 @@ void OptimizationProblem2D::TrimTrajectory(const int trajectory_id) {
   odometry_data_.ClearTrajectory(trajectory_id);
   node_data_.ClearTrajectory(trajectory_id);
   submap_data_.ClearTrajectory(trajectory_id);
-  anchored_trajectories_.erase(trajectory_id);
-}
-
-void OptimizationProblem2D::SetTrajectoryAnchored(
-    const int trajectory_id) {
-  anchored_trajectories_.insert(trajectory_id);
 }
 
 void OptimizationProblem2D::SetMaxNumIterations(
@@ -224,7 +218,6 @@ void OptimizationProblem2D::Solve(
   MapById<NodeId, std::array<double, 3>> C_nodes;
   std::map<std::string, CeresPose> C_landmarks;
   bool first_submap = true;
-  std::set<int> anchored_submaps;
   bool freeze_landmarks = !frozen_trajectories.empty();
   for (const auto& submap_id_data : submap_data_) { // submap_id_data是(traj_id, global_pose)对
     const bool frozen =
@@ -232,12 +225,7 @@ void OptimizationProblem2D::Solve(
     C_submaps.Insert(submap_id_data.id,
                      FromPose(submap_id_data.data.global_pose));
     problem.AddParameterBlock(C_submaps.at(submap_id_data.id).data(), 3); // 把submap的global_pose加入到被优化变量中
-    const bool anchored =
-        anchored_trajectories_.count(
-            submap_id_data.id.trajectory_id) != 0 &&
-        anchored_submaps.insert(
-            submap_id_data.id.trajectory_id).second;
-    if (first_submap || frozen || anchored) {
+    if (first_submap || frozen) {
       first_submap = false;
       // Fix the pose of the first submap or all submaps of a frozen
       // trajectory.

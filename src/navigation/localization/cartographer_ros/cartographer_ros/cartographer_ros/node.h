@@ -73,8 +73,7 @@ class Cartographer : public rclcpp::Node
   void RunFinalOptimization();
 
   // Starts the first trajectory with the default topics.
-  int StartTrajectoryWithDefaultTopics(
-      const TrajectoryOptions& options, bool authoritative = false);
+  int StartTrajectoryWithDefaultTopics(const TrajectoryOptions& options);
   void PublishInitialRelocalizationStarted(
       int trajectory_id,
       const cartographer::transform::Rigid3d& requested_pose,
@@ -155,8 +154,7 @@ class Cartographer : public rclcpp::Node
       const TrajectoryOptions& options,
       const cartographer_ros_msgs::msg::SensorTopics& topics) const;
   int AddTrajectory(const TrajectoryOptions& options,
-                    const cartographer_ros_msgs::msg::SensorTopics& topics,
-                    bool authoritative = false);
+                    const cartographer_ros_msgs::msg::SensorTopics& topics);
   void LaunchSubscribers(const TrajectoryOptions& options,
                          const cartographer_ros_msgs::msg::SensorTopics& topics,
                          int trajectory_id);

@@ -131,10 +131,9 @@ class BasicNavigator(Node):
         self.initial_pose = initial_pose
         self._setInitialPose()
     
-    def setInitialPoseByPoint(self, x, y, yaw, authoritative=False):
+    def setInitialPoseByPoint(self, x, y, yaw):
         pose = PoseStamped()
-        pose.header.frame_id = (
-            'map_fixed_dock' if authoritative else 'map')
+        pose.header.frame_id = 'map'
         pose.header.stamp = self.get_clock().now().to_msg()
         pose.pose.position.x = x
         pose.pose.position.y = y

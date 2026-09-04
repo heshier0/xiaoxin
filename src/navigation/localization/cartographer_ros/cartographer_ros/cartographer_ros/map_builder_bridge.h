@@ -76,7 +76,6 @@ class MapBuilderBridge {
   void SetInitialRelocalizationCallback(
       ::cartographer::mapping::PoseGraphInterface::
           InitialRelocalizationCallback callback);
-  void SetInitialPoseAuthoritative(int trajectory_id);
   bool SerializeState(const std::string& filename);
 
   void HandleSubmapQuery(

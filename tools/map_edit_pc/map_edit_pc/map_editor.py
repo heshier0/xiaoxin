@@ -40,13 +40,6 @@ _LOCALIZATION_ERROR_MESSAGES = {
     'pose_jump': '定位位姿发生异常跳变',
     'relocalization_no_match': '重定位未找到匹配',
     'relocalization_safety_gate': '匹配修正量超出安全阈值',
-    'relocalization_score_too_low': '重定位匹配分数不足',
-    'relocalization_distance_exceeded': '重定位修正距离超限',
-    'relocalization_yaw_exceeded': '重定位修正角度超限',
-    'relocalization_score_improvement_too_low': '重定位分数提升不足',
-    'relocalization_validation_failed': '重定位验证失败',
-    'relocalization_timeout': '重定位验证超时',
-    'startup_pose_unstable': '约定桩位未能稳定生效',
     'relocalization_pending': '重定位正在验证',
     'localization_not_ready': '定位尚未就绪',
 }
@@ -1765,20 +1758,11 @@ class MapEditor(QMainWindow):
             # 通过 API 通知服务端切换地图
             res = self.call_api('/change_map', data={'map_name': self.file_name})
             if res and res.get('status') == 'success':
-                requires_initial_pose = res.get('requires_initial_pose') is True
                 self._mark_localization_pending(
-                    'manual_relocalization_required'
-                    if requires_initial_pose else
                     'startup_localization_pending',
-                    '地图已切换，请在地图上设置机器人初始位置'
-                    if requires_initial_pose else
                     '地图已切换，正在重新建立定位',
                     f'地图={self.file_name}',
                 )
-                if requires_initial_pose:
-                    QMessageBox.information(
-                        self, '需要设置初始位置',
-                        '运行中换图不会套用开机桩位约定。请在地图上设置机器人当前位置。')
             elif res and res.get('error'):
                 QMessageBox.critical(self, "切换地图失败", f"{res.get('error')}")
     

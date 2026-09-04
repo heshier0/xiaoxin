@@ -120,22 +120,24 @@ void Reset_InitPose_callback(geometry_msgs::msg::PoseWithCovarianceStamped::Shar
     RCLCPP_INFO(rclcpp::get_logger("cartographer_ros"), "No load_state_filename provided; mapping mode - ignoring initial pose message.");
     return;
   }
-  // 关闭当前运行的轨迹。
+  // 关闭当前运行的Trajectories
   node->FinishAllTrajectories();
-  // 使用消息中的权威位姿启动新的定位轨迹。
+  // 给轨迹设置起点 msg->pose.pose
+  // start trajectory with initial pose
   const auto requested_pose = cartographer_ros::ToRigid3d(msg->pose.pose);
-  const bool authoritative_dock_pose =
-      msg->header.frame_id == "map_fixed_dock";
   *trajectory_options.trajectory_builder_options.mutable_initial_trajectory_pose()->mutable_relative_pose()
     = cartographer::transform::ToProto(requested_pose);
-  const int trajectory_id =
-      node->StartTrajectoryWithDefaultTopics(
-          trajectory_options, authoritative_dock_pose);
-  const std::uint64_t request_id =
-      static_cast<std::uint64_t>(msg->header.stamp.sec) * 1000000000ULL +
-      static_cast<std::uint64_t>(msg->header.stamp.nanosec);
-  node->PublishInitialRelocalizationStarted(
-      trajectory_id, requested_pose, request_id);
+  // 重新开启Trajectory
+  if (FLAGS_start_trajectory_with_default_topics)
+  {
+    const int trajectory_id =
+        node->StartTrajectoryWithDefaultTopics(trajectory_options);
+    const std::uint64_t request_id =
+        static_cast<std::uint64_t>(msg->header.stamp.sec) * 1000000000ULL +
+        static_cast<std::uint64_t>(msg->header.stamp.nanosec);
+    node->PublishInitialRelocalizationStarted(
+        trajectory_id, requested_pose, request_id);
+  }
 }
 
 void Run() {
