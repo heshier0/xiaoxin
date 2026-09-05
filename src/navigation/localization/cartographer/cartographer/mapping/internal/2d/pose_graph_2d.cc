@@ -64,6 +64,12 @@ PoseGraph2D::~PoseGraph2D() {
   CHECK(work_queue_ == nullptr);
 }
 
+void PoseGraph2D::SetInitialRelocalizationGlobalSearch(
+    const int trajectory_id) {
+  common::MutexLocker locker(&mutex_);
+  initial_global_search_trajectories_.insert(trajectory_id);
+}
+
 // 创建开机重定位用的 CSM 配置。这里只用于新轨迹第一帧，不参与常规局部跟踪。
 scan_matching::proto::RealTimeCorrelativeScanMatcherOptions 
 PoseGraph2D::CreateRelocalizationCSMOptions() {
@@ -278,7 +284,8 @@ ProbabilityGrid* PoseGraph2D::GetGlobalGrid() {
 
 transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
     const int trajectory_id, const transform::Rigid3d& origin_pose,
-    std::shared_ptr<const TrajectoryNode::Data> constant_data) {
+    std::shared_ptr<const TrajectoryNode::Data> constant_data,
+    const bool global_search) {
   const auto report_result =
       [this, trajectory_id, &origin_pose](
           const bool matched, const bool accepted, const float score,
@@ -310,6 +317,7 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
   // workflow.  Only the HTTP manual path consumes rejected candidates; the
   // strict automatic acceptance gates below remain unchanged.
   constexpr double kMinInitialRelocalizationCandidateScore = 0.40;
+  constexpr double kMinGlobalRelocalizationScore = 0.72;
   constexpr double kMinInitialRelocalizationScoreFloor = 0.62;
   constexpr double kMinNontrivialInitialRelocalizationScore = 0.65;
   constexpr double kMinScoreImprovement = 0.03;
@@ -334,12 +342,16 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
   const float origin_score = fast_matcher.ScorePose(
       origin_pose_2d, constant_data->filtered_gravity_aligned_point_cloud);
   float score = 0.f;
-  const bool matched = fast_matcher.Match(
-      origin_pose_2d,
-      constant_data->filtered_gravity_aligned_point_cloud,
-      kMinInitialRelocalizationCandidateScore,
-      &score,
-      &pose_estimate);
+  const bool matched = global_search
+      ? fast_matcher.MatchFullSubmap(
+          constant_data->filtered_gravity_aligned_point_cloud,
+          kMinGlobalRelocalizationScore, &score, &pose_estimate)
+      : fast_matcher.Match(
+          origin_pose_2d,
+          constant_data->filtered_gravity_aligned_point_cloud,
+          kMinInitialRelocalizationCandidateScore,
+          &score,
+          &pose_estimate);
 
   const double correction_distance =
       (pose_estimate.translation() - origin_pose_2d.translation()).norm();
@@ -358,19 +370,22 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
       correction_yaw <= kNegligibleCorrectionYaw;
   const bool score_improves_origin =
       score - origin_score >= kMinScoreImprovement;
-  const bool accepted =
-      matched && score >= min_initial_relocalization_score &&
-      correction_distance <= kMaxAcceptedCorrectionDistance &&
-      correction_yaw <= kMaxAcceptedCorrectionYaw &&
-      (correction_is_negligible ||
-       (score >= kMinNontrivialInitialRelocalizationScore &&
-        score_improves_origin));
+  const bool accepted = global_search
+      ? matched && score >= kMinGlobalRelocalizationScore
+      : matched && score >= min_initial_relocalization_score &&
+          correction_distance <= kMaxAcceptedCorrectionDistance &&
+          correction_yaw <= kMaxAcceptedCorrectionYaw &&
+          (correction_is_negligible ||
+           (score >= kMinNontrivialInitialRelocalizationScore &&
+            score_improves_origin));
   const transform::Rigid3d matched_pose = transform::Embed3D(pose_estimate);
   report_result(matched, accepted, score, origin_score, correction_distance,
                 correction_yaw, matched_pose);
 
   if (accepted) {
-    LOG(INFO) << "Accepted initial local relocalization pose with score "
+    LOG(INFO) << "Accepted initial "
+              << (global_search ? "global" : "local")
+              << " relocalization pose with score "
               << score << ", origin score " << origin_score
               << ", matcher floor " << min_initial_relocalization_score
               << ", nontrivial min score "
@@ -397,12 +412,26 @@ NodeId PoseGraph2D::AddNode(
     const int trajectory_id,
     const std::vector<std::shared_ptr<const Submap2D>>& insertion_submaps) {
       
-  if(trajectory_id >= 1 && trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id) == 0) {
-    initial_trajectory_poses_[trajectory_id].relative_pose =
+  bool first_trajectory_node = false;
+  bool global_search = false;
+  transform::Rigid3d requested_initial_pose = transform::Rigid3d::Identity();
+  {
+    common::MutexLocker locker(&mutex_);
+    first_trajectory_node =
+        trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id) == 0;
+    global_search =
+        initial_global_search_trajectories_.erase(trajectory_id) > 0;
+    requested_initial_pose =
+        initial_trajectory_poses_[trajectory_id].relative_pose;
+  }
+  if (trajectory_id >= 1 && first_trajectory_node) {
+    const transform::Rigid3d validated_initial_pose =
         search_traj_initial_pose(
-            trajectory_id,
-            initial_trajectory_poses_[trajectory_id].relative_pose,
-            constant_data);
+            trajectory_id, requested_initial_pose, constant_data,
+            global_search);
+    common::MutexLocker locker(&mutex_);
+    initial_trajectory_poses_[trajectory_id].relative_pose =
+        validated_initial_pose;
   }
   
   transform::Rigid3d optimized_pose(
@@ -1349,6 +1378,7 @@ void PoseGraph2D::ClearTrajectoryData(const int trajectory_id) {
 
   // 5. 清理地标、起始位姿等元数据
   initial_trajectory_poses_.erase(trajectory_id);
+  initial_global_search_trajectories_.erase(trajectory_id);
   for (auto& landmark : landmark_nodes_) {
     auto& observations = landmark.second.landmark_observations;
     observations.erase(std::remove_if(observations.begin(), observations.end(),

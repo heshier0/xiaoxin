@@ -75,6 +75,7 @@ RAW_DEPTH_DEBUG_BAG_TOPICS = [
 ]
 _STATE = state_dir()
 RELOCALIZATION_LOCK_FILE = os.path.join(_STATE, "manual_relocalization_required.lock")
+TRUSTED_POSE_FILE = os.path.join(_STATE, "last_trusted_pose.json")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -278,6 +279,18 @@ STARTUP_LOCALIZATION_CONFIG = os.environ.get(
     "ROBOT_STARTUP_LOCALIZATION_CONFIG", "m10p_2d_localization.lua")
 NAVIGATION_LOCALIZATION_CONFIG = os.environ.get(
     "ROBOT_NAVIGATION_LOCALIZATION_CONFIG", "m10p_2d_localization.lua")
+GLOBAL_LOCALIZATION_CONFIG = os.environ.get(
+    "ROBOT_GLOBAL_LOCALIZATION_CONFIG", "m10p_2d_localization_global.lua")
+AUTO_GLOBAL_RELOCALIZATION_ENABLED = _env_flag(
+    "ROBOT_AUTO_GLOBAL_RELOCALIZATION_ENABLED", "true")
+AUTO_GLOBAL_RELOCALIZATION_MIN_SCORE = max(
+    0.72,
+    float(os.environ.get(
+        "ROBOT_AUTO_GLOBAL_RELOCALIZATION_MIN_SCORE", "0.72")))
+TRUSTED_POSE_PERSIST_PERIOD_SEC = max(
+    1.0,
+    float(os.environ.get(
+        "ROBOT_TRUSTED_POSE_PERSIST_PERIOD_SEC", "2.0")))
 AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION = _env_flag("ROBOT_AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION", "true")
 LOCALIZATION_SWITCH_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_READY_TIMEOUT_SEC", "45.0"))
 STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC = max(
@@ -713,6 +726,8 @@ class NavigationServer:
         self._last_navigation_finished_at = None
         self._last_reported_pose = None
         self._last_reported_pose_lock = threading.Lock()
+        self._trusted_pose_file_lock = threading.Lock()
+        self._trusted_pose_persistence_started = False
         self._pose_restore_done = threading.Event()
         self._leaving_charger_display_until = 0.0
         # Navigation health uses this; /current_pose always reports TF pose when available.
@@ -729,6 +744,7 @@ class NavigationServer:
         self._startup_relocalization_retry_after_monotonic = 0.0
         self._startup_relocalization_probe_exhausted_logged = False
         self._startup_relocalization_rejection_logged_id = None
+        self._automatic_global_relocalization_generation = None
         self._localization_mode_lock = threading.Lock()
         self._localization_mode = (
             "navigation_local_initializing"

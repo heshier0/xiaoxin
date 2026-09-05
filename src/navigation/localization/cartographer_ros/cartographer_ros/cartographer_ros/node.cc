@@ -576,11 +576,15 @@ Cartographer::ComputeExpectedSensorIds(
 }
 
 int Cartographer::AddTrajectory(const TrajectoryOptions& options,
-                        const cartographer_ros_msgs::msg::SensorTopics& topics) {
+                        const cartographer_ros_msgs::msg::SensorTopics& topics,
+                        const bool global_search) {
   const std::set<cartographer::mapping::TrajectoryBuilderInterface::SensorId>
       expected_sensor_ids = ComputeExpectedSensorIds(options, topics);
   const int trajectory_id =
       map_builder_bridge_->AddTrajectory(expected_sensor_ids, options);
+  if (global_search) {
+    map_builder_bridge_->SetInitialRelocalizationGlobalSearch(trajectory_id);
+  }
   AddExtrapolator(trajectory_id, options);
   AddSensorSamplers(trajectory_id, options);
   LaunchSubscribers(options, topics, trajectory_id);
@@ -758,17 +762,18 @@ void Cartographer::HandleStartTrajectory(
     response->status.message = error;
   }
   else {
-    response->trajectory_id = AddTrajectory(options, request->topics);
+    response->trajectory_id = AddTrajectory(
+        options, request->topics, false);
     response->status.code = cartographer_ros_msgs::msg::StatusCode::OK;
     response->status.message = "Success.";
   }
 }
 
 int Cartographer::StartTrajectoryWithDefaultTopics(
-    const TrajectoryOptions& options) {
+    const TrajectoryOptions& options, const bool global_search) {
   carto::common::MutexLocker lock(&mutex_);
   CHECK(ValidateTrajectoryOptions(options));
-  return AddTrajectory(options, DefaultSensorTopics());
+  return AddTrajectory(options, DefaultSensorTopics(), global_search);
 }
 
 void Cartographer::PublishInitialRelocalizationStarted(

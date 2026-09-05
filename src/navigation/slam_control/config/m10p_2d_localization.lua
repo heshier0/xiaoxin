@@ -1,7 +1,14 @@
 include "m10p_2d_imu_external_odom.lua"
 
 TRAJECTORY_BUILDER.pure_localization = true
-POSE_GRAPH.optimize_every_n_nodes = 10
+-- 导航控制优先：减少图优化频率，并让求解线程数匹配 Cartographer 的双核亲和设置。
+POSE_GRAPH.optimize_every_n_nodes = 20
+POSE_GRAPH.optimization_problem.ceres_solver_options.num_threads = 2
+POSE_GRAPH.log_residual_histograms = false
+POSE_GRAPH.constraint_builder.log_matches = false
+
+-- 静止充电时不再每 5 秒插入重复节点；发生实际位移或转动时仍会立即插入。
+TRAJECTORY_BUILDER_2D.motion_filter.max_time_seconds = 60.
 TRAJECTORY_BUILDER_2D.ceres_scan_matcher.occupied_space_weight = 5.  -- 短走廊弱特征下减少相似墙面对位姿的拉扯
 TRAJECTORY_BUILDER_2D.ceres_scan_matcher.translation_weight = 20.
 TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 80.

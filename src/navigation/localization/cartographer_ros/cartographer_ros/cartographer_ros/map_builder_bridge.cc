@@ -165,6 +165,12 @@ void MapBuilderBridge::SetInitialRelocalizationCallback(
   map_builder_->pose_graph()->SetInitialRelocalizationCallback(callback);
 }
 
+void MapBuilderBridge::SetInitialRelocalizationGlobalSearch(
+    const int trajectory_id) {
+  map_builder_->pose_graph()->SetInitialRelocalizationGlobalSearch(
+      trajectory_id);
+}
+
 bool MapBuilderBridge::SerializeState(const std::string& filename) {
   cartographer::io::ProtoStreamWriter writer(filename);
   map_builder_->SerializeState(&writer);

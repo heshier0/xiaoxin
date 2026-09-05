@@ -77,7 +77,7 @@ bt_navigator_navigate_to_pose_rclcpp_node:
 controller_server:
   ros__parameters:
     use_sim_time: False                    # 是否使用仿真时钟
-    controller_frequency: 15.0             # RPP 轻量单控制器主循环频率（Hz）
+    controller_frequency: 10.0             # 低速底盘使用 10Hz，给定位和代价地图留出计算余量
     min_x_velocity_threshold: 0.001      # 判定 x 向速度非零的最小阈值（m/s）
     min_y_velocity_threshold: 0.5          # 判定 y 向速度非零的最小阈值（全向底盘用，差速设为较大值）
     min_theta_velocity_threshold: 0.001    # 判定角速度非零的最小阈值（rad/s）
@@ -155,7 +155,7 @@ controller_server:
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"  # 路径跟踪控制器
 
-      desired_linear_vel: 0.20             # 期望巡航线速度（m/s），提高普通路段速度
+      desired_linear_vel: 0.30             # 开阔路段巡航速度；弯道、障碍区和门口仍由下游限速
       lookahead_dist: 0.85                 # 默认前瞻距离（米），拉长前瞻减少左右追线
       min_lookahead_dist: 0.60             # 最小前瞻距离（米），避免直线段追得过近
       max_lookahead_dist: 1.20             # 最大前瞻距离（米）
@@ -202,8 +202,8 @@ local_costmap:
   local_costmap:
     ros__parameters:
       transform_tolerance: 1.0            # TF 变换超时容差（秒）
-      update_frequency: 10.0               # 代价地图更新频率（Hz）
-      publish_frequency: 5.0               # 代价地图发布频率（Hz）
+      update_frequency: 5.0                # 5Hz 下每次更新最多前进约 6cm，覆盖当前 0.30m/s 巡航速度
+      publish_frequency: 2.0               # 降低完整代价地图发布带来的线程和 DDS 压力
       
       global_frame: odom                   # 局部代价地图坐标系（滚动窗口通常用 odom）
       robot_base_frame: base_link          # 机器人底盘坐标系
@@ -476,7 +476,7 @@ velocity_smoother:
     
     # 历史上限：max_velocity: [0.2, 0.0, 0.3]
     # 须 ≥ RPP desired_linear_vel；略留角速度余量
-    max_velocity: [0.28, 0.0, 0.52]        # 最大速度 [vx, vy, w]（m/s, m/s, rad/s）
+    max_velocity: [0.32, 0.0, 0.52]        # 为 0.30m/s 巡航保留少量平滑余量
     # 历史：min_velocity: [0.0, 0.0, -0.3]
     min_velocity: [-0.05, 0.0, -0.5]     # 允许低速倒车恢复与反向旋转
     # 历史：max_accel: [0.5, 0.0, 0.5]

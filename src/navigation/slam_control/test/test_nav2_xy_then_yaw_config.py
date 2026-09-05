@@ -142,10 +142,13 @@ def test_velocity_smoother_preserves_the_guarded_reverse_command():
     for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
         with params_file.open("r", encoding="utf-8") as stream:
             params = yaml.safe_load(stream)
-        min_velocity = params["velocity_smoother"]["ros__parameters"][
-            "min_velocity"
-        ]
+        smoother = params["velocity_smoother"]["ros__parameters"]
+        min_velocity = smoother["min_velocity"]
         assert min_velocity[0] <= -0.05
+        assert smoother["max_velocity"][0] == 0.32
+        assert params["controller_server"]["ros__parameters"]["FollowPath"][
+            "desired_linear_vel"
+        ] == 0.30
 
 
 def test_single_navigation_preserves_global_obstacles_during_controller_recovery():
@@ -175,7 +178,7 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
         "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
     )
     assert "primary_controller" not in follow_path
-    assert follow_path["desired_linear_vel"] == 0.20
+    assert follow_path["desired_linear_vel"] == 0.30
     assert follow_path["lookahead_dist"] == 0.85
     assert follow_path["min_lookahead_dist"] == 0.60
     assert follow_path["max_lookahead_dist"] == 1.20

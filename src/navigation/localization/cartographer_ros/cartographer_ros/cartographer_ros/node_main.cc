@@ -125,13 +125,15 @@ void Reset_InitPose_callback(geometry_msgs::msg::PoseWithCovarianceStamped::Shar
   // 给轨迹设置起点 msg->pose.pose
   // start trajectory with initial pose
   const auto requested_pose = cartographer_ros::ToRigid3d(msg->pose.pose);
+  const bool global_search = msg->header.frame_id == "map_global";
   *trajectory_options.trajectory_builder_options.mutable_initial_trajectory_pose()->mutable_relative_pose()
     = cartographer::transform::ToProto(requested_pose);
   // 重新开启Trajectory
   if (FLAGS_start_trajectory_with_default_topics)
   {
     const int trajectory_id =
-        node->StartTrajectoryWithDefaultTopics(trajectory_options);
+        node->StartTrajectoryWithDefaultTopics(
+            trajectory_options, global_search);
     const std::uint64_t request_id =
         static_cast<std::uint64_t>(msg->header.stamp.sec) * 1000000000ULL +
         static_cast<std::uint64_t>(msg->header.stamp.nanosec);
@@ -188,7 +190,7 @@ void Run() {
   }
 
   if (FLAGS_start_trajectory_with_default_topics) {
-    node->StartTrajectoryWithDefaultTopics(trajectory_options);
+    node->StartTrajectoryWithDefaultTopics(trajectory_options, false);
   }
 
   rclcpp::spin(node);
