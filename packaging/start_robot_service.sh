@@ -4,14 +4,15 @@
 set -Eeuo pipefail
 
 echo "等待时间同步...当前系统时间: $(date '+%Y-%m-%d %H:%M:%S')"
-deadline=$((SECONDS + 120))
-while ((SECONDS < deadline)); do
-  if timedatectl status | grep -q 'System clock synchronized: yes'; then
-    echo "时间同步完成！当前系统时间: $(date '+%Y-%m-%d %H:%M:%S')"
-    break
-  fi
-  sleep 2
+deadline=$((SECONDS + 30))
+while [[ ! -e /run/systemd/timesync/synchronized ]] && ((SECONDS < deadline)); do
+  sleep 1
 done
+if [[ -e /run/systemd/timesync/synchronized ]]; then
+  echo "时间同步完成！当前系统时间: $(date '+%Y-%m-%d %H:%M:%S')"
+else
+  echo "WARN: 30 秒内未完成时间同步，继续启动机器人服务"
+fi
 
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-31}"
 export RCUTILS_CONSOLE_OUTPUT_FORMAT='[{severity} {date_time_with_ms}] [{name}]: {message}'

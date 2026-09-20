@@ -1,0 +1,120 @@
+aruco_detector:
+  ros__parameters:
+    image_topic: /camera_lower/camera_lower/color/image_raw
+    camera_info_topic: /camera_lower/camera_lower/color/camera_info
+    pose_topic: /docking/marker_pose
+    base_frame: base_link
+    marker_id: 3
+    marker_size_m: 0.12
+    dictionary: DICT_APRILTAG_36H11
+    max_reprojection_error_px: 2.5
+    min_marker_side_px: 28.0
+    tf_timeout_sec: 0.08
+    # RealSense rotation_filter 把图像旋转了 180°，PnP 位姿需旋回原光学坐标系。
+    optical_rotation_correction_degrees: -180.0
+    # 标定时可临时通过 ros2 param set 打开，正常运行保持 false 以节省算力。
+    detect_while_idle: false
+
+auto_docking_node:
+  ros__parameters:
+    # 实机测量下列两个距离后才可改为 true；false 时启动服务拒绝运动。
+    calibration_confirmed: true
+
+    marker_pose_topic: /docking/marker_pose
+    base_frame: base_link
+    odom_topic: /odom
+    # 回充与服务器直接对准共用最高优先级输入，由 velocity_command_mux 仲裁。
+    cmd_vel_topic: /cmd_vel_alignment
+
+    # MCU 当前使用 /alarm_state；另两个标准接口可在硬件支持后直接启用。
+    alarm_topic: /alarm_state
+    charge_contact_topic: /charging_contact
+    battery_topic: /battery_state
+
+    # camera_lower 朝前：Nav2 送到桩前约 1.1m 后，视觉闭环收到 ~0.65m 再转 180° 倒车。
+    target_marker_x_m: 0.65
+    target_marker_y_m: 0.0
+    # 码的正面法向量朝向机器人，理想时在 base_link 中指向 -X。
+    target_normal_yaw_rad: 3.141592653589793
+
+    final_x_tol_m: 0.035
+    final_y_tol_m: 0.025
+    final_yaw_tol_rad: 0.05236
+    # 放宽：横向 ±12cm、前后再近 18cm 即可转身，不再用 3.5cm 精对准。
+    turn_y_tol_m: 0.12
+    turn_x_tol_m: 0.18
+    turn_max_marker_x_m: 2.2
+    alignment_hold_sec: 0.2
+
+    k_x: 0.45
+    k_y: 1.2
+    k_yaw: 1.5
+    min_approach_speed: 0.02
+    max_forward_speed: 0.10
+    max_approach_reverse_speed: 0.04
+    max_angular_speed: 0.18
+    align_angular_speed: 0.14
+    # 中等横向偏差仍允许前进，避免 |y|~10cm 时原地空转把码转丢。
+    drive_bearing_tol_rad: 0.18
+    drive_yaw_tol_rad: 0.20
+    yaw_mix_near_m: 0.75
+    yaw_mix_far_m: 1.05
+    slow_down_yaw_rad: 0.25
+
+    visual_hold_sec: 0.20
+    visual_abort_sec: 0.70
+    visual_approach_timeout_sec: 20.0
+    # 前置相机近距离看不到码时，仅从已对准姿态直行补足有限距离。
+    odom_approach_speed: 0.035
+    odom_approach_max_distance_m: 0.70
+    odom_approach_y_tol_m: 0.12
+    odom_approach_yaw_tol_rad: 0.18
+    odom_approach_timeout_sec: 24.0
+    # 已前进后被前向碰撞监控稳定停住，视为到达桩前安全转身线。
+    odom_approach_stall_sec: 2.0
+    odom_approach_progress_epsilon_m: 0.01
+    odom_approach_min_progress_m: 0.20
+    search_angular_speed: 0.22
+    search_switch_sec: 1.6
+    search_timeout_sec: 20.0
+    search_look_ahead_sec: 0.3
+    search_initial_amplitude_rad: 0.50
+    search_max_amplitude_rad: 3.1416
+    search_amplitude_step_rad: 0.50
+
+    turn_yaw_tolerance: 0.025
+    turn_settle_sec: 0.30
+    turn_min_speed: 0.06
+    turn_max_speed: 0.28
+
+    blind_reverse_distance_m: 0.30
+    contact_creep_distance_m: 0.08
+    reverse_contact_extra_m: 0.18
+    max_reverse_distance_m: 1.20
+    blind_reverse_speed: 0.05
+    contact_creep_speed: 0.025
+    blind_reverse_timeout_sec: 10.0
+    contact_creep_timeout_sec: 5.0
+    yaw_hold_gain: 0.70
+    yaw_hold_max: 0.08
+    # MCU 触点必须稳定，过滤本轮出现的不足 0.1 秒瞬时脉冲。
+    charge_confirm_sec: 1.0
+    charge_release_sec: 0.5
+
+    max_retries: 3
+    retry_forward_speed: 0.10
+    retry_clearance_m: 0.20
+    retry_timeout_sec: 6.0
+    leave_speed: 0.10
+    leave_distance: 0.45
+    leave_timeout: 7.0
+
+    auto_start_on_low_battery: false
+    low_battery_threshold: 0.20
+    low_battery_hysteresis: 0.05
+    low_battery_request_period_sec: 30.0
+
+    ekf_q_xy: 0.0008
+    ekf_q_yaw: 0.0015
+    ekf_r_xy: 0.0015
+    ekf_r_yaw: 0.0040

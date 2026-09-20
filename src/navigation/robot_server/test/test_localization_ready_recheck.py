@@ -58,8 +58,8 @@ def _load_method(name):
         'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC': 5.0,
         'STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC': 12.0,
         'STARTUP_DOCK_REVERSE_YAW': True,
-        'STARTUP_DOCK_FORWARD_OFFSET': -0.27,
-        'STARTUP_DOCK_LATERAL_OFFSET': -0.045,
+        'STARTUP_DOCK_FORWARD_OFFSET': 0.050,
+        'STARTUP_DOCK_LATERAL_OFFSET': 0.026,
         'STARTUP_LOCALIZATION_CONFIG': NAVIGATION_CONFIG,
         'logger': FakeLogger(),
         'math': math,
@@ -75,8 +75,8 @@ def _load_method(name):
 def test_startup_pose_always_uses_calibrated_dock_pose():
     text = HTTP_SERVER.read_text(encoding='utf-8')
     assert 'ROBOT_STARTUP_DOCK_REVERSE_YAW", "true"' in text
-    assert 'ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"' in text
-    assert 'ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"' in text
+    assert 'ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "0.050"' in text
+    assert 'ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "0.026"' in text
     assert 'last_known_pose' not in text
     assert 'AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING' not in text
     assert '_maybe_trigger_dock_startup_recovery' not in text
@@ -85,8 +85,8 @@ def test_startup_pose_always_uses_calibrated_dock_pose():
     server._normalize_angle = lambda angle: math.atan2(
         math.sin(angle), math.cos(angle))
     server._load_home_pose_from_current_map = lambda: {
-        'x': 0.2495,
-        'y': 0.0835,
+        'x': 0.06498591184635139,
+        'y': 0.13372448993935038,
         'theta': math.pi,
         'source': 'home_tag_0',
     }
@@ -96,8 +96,8 @@ def test_startup_pose_always_uses_calibrated_dock_pose():
     pose = types.MethodType(_load_method('_resolve_startup_pose'), server)()
 
     assert pose['source'] == 'dock_pose_from_home_tag_0'
-    assert pose['x'] == pytest.approx(-0.0205)
-    assert pose['y'] == pytest.approx(0.0385)
+    assert pose['x'] == pytest.approx(0.11498591184635139)
+    assert pose['y'] == pytest.approx(0.15972448993935038)
     assert pose['theta'] == pytest.approx(0.0)
 
 

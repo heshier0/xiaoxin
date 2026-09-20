@@ -88,6 +88,7 @@ def generate_launch_description():
 
     bt_nav_to_pose = os.path.join(bringup_dir, 'behavior_trees', 'single.xml')
     bt_nav_through = os.path.join(bringup_dir, 'behavior_trees', 'multiple.xml')
+    docking_params = os.path.join(bringup_dir, 'config', 'docking.yaml')
 
     # Create our own temporary YAML files that include substitutions
     param_substitutions = {
@@ -256,16 +257,18 @@ def generate_launch_description():
         executable='auto_docking_node',
         name='auto_docking_node',
         prefix=['taskset -c ', auto_docking_cpu_affinity],
-        parameters=[{
-            'cmd_vel_topic': 'cmd_vel_pre_collision',
-            'dock_speed': 0.04,
-            'dock_distance': 1.20,
-            'dock_distance_min': 1.20,
-            'dock_timeout': 45.0,
-            'dock_timeout_margin': 10.0,
-            'dock_yaw_hold_gain': 0.35,
-            'dock_yaw_hold_max': 0.05,
+        parameters=[docking_params, {
+            'cmd_vel_topic': alignment_cmd_topic,
         }],
+        output='screen',
+    )
+
+    aruco_detector_node = Node(
+        package='slam_control',
+        executable='aruco_detector',
+        name='aruco_detector',
+        prefix=['taskset -c ', auto_docking_cpu_affinity],
+        parameters=[docking_params],
         output='screen',
     )
 
@@ -332,6 +335,7 @@ def generate_launch_description():
     ld.add_action(declare_sim_cmd)
 
     ld.add_action(auto_docking_node)
+    ld.add_action(aruco_detector_node)
     ld.add_action(velocity_command_mux_node)
     ld.add_action(simple_odom_node)
     ld.add_action(collision_monitor_node)
