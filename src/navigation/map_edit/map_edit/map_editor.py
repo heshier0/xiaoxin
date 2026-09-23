@@ -1764,8 +1764,8 @@ class MapEditor(QMainWindow):
                     )
                     QMessageBox.information(
                         self, "验证中",
-                        "重定位请求已提交。仅位置误差不超过1.2米、"
-                        "方向误差不超过45度的匹配结果会生效。")
+                        "重定位请求已提交。仅位置误差不超过0.65米、"
+                        "方向误差不超过约20度的匹配结果会生效。")
                 else:
                     self.statusBar().showMessage(
                         f"初始位姿设定成功: x={x:.2f}, y={y:.2f}, theta={theta:.2f}")

@@ -27,7 +27,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time', default='false')
     cpu_affinity = LaunchConfiguration('cpu_affinity', default='4,6')
     wheel_ekf_cpu_affinity = LaunchConfiguration('wheel_ekf_cpu_affinity', default='1')
-    wheel_base_m = LaunchConfiguration('wheel_base_m', default='0.298')
+    wheel_base_m = LaunchConfiguration('wheel_base_m', default='0.349')
     foot_state_topic = LaunchConfiguration('foot_state_topic', default='/foot_state')
     launch_wheel_odometry_ekf = LaunchConfiguration(
         'launch_wheel_odometry_ekf', default='true')
@@ -134,7 +134,7 @@ def generate_launch_description():
             description='CPU affinity passed to wheel_odometry_ekf.launch.py.'),
         DeclareLaunchArgument(
             'wheel_base_m',
-            default_value='0.298',
+            default_value='0.349',
             description='Must match robot_control_node wheel_base_m (m).'),
         DeclareLaunchArgument(
             'foot_state_topic',

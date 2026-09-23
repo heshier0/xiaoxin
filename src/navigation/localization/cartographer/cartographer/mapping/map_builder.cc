@@ -152,7 +152,7 @@ int MapBuilder::AddTrajectoryBuilder(
   }
   // 创建纯定位轨迹时，增加纯定位修剪器，删除多余子图or全部子图（如果轨迹结束）
   if (trajectory_options.pure_localization()) {
-    constexpr int kSubmapsToKeep = 3;
+    constexpr int kSubmapsToKeep = 6;  // xiaoxin: keep a wider anchored localization window
     pose_graph_->AddTrimmer(common::make_unique<PureLocalizationTrimmer>(
         trajectory_id, kSubmapsToKeep));
   }

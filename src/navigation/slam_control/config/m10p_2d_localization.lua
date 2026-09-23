@@ -15,6 +15,8 @@ TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 80.
 
 -- 允许冻结地图在 1 m 局部窗口内持续拉回累计误差；0.8/0.6 的旧门限会让弱特征走廊长期没有约束。
 POSE_GRAPH.constraint_builder.max_constraint_distance = 1.0
+-- 提高冻结地图约束采样，配合 anchor-aware trimmer，避免长走廊中全局锚点长期稀疏。
+POSE_GRAPH.constraint_builder.sampling_ratio = 0.45
 POSE_GRAPH.constraint_builder.min_score = 0.65
 POSE_GRAPH.constraint_builder.global_localization_min_score = 0.82
 POSE_GRAPH.global_sampling_ratio = 0.0 -- 导航过程中禁止全局重定位，避免相似门口/走廊误匹配

@@ -499,18 +499,24 @@ void RobotFoot::deal_upload_value(const std::vector<int16_t>& raw_val) {
     foot_state->speeds[1] = speed1;
     foot_state->update_flags[1] |= 0x08;
     
-    // 编码器位置 (0x104-0x107)
-    int32_t encoder1_low = (static_cast<int32_t>(raw_val[motor1_start + 4]) << 16) | (static_cast<uint16_t>(raw_val[motor1_start + 5]) & 0xFFFF);
-    int32_t encoder1_high = (static_cast<int32_t>(raw_val[motor1_start + 6]) << 16) | (static_cast<uint16_t>(raw_val[motor1_start + 7]) & 0xFFFF);
-    // 组合成 64 位（无符号）
-    uint64_t encoder1_combined = (static_cast<uint64_t>(encoder1_high) << 32) | encoder1_low;
-    // 转为有符号 64 位（如果协议定义编码器值为有符号数）
-    int64_t encoder1_corrected = static_cast<int64_t>(encoder1_combined);
-    int64_t encoder1_value = encoder1_low; // 
-    float motor1_rev = encoder1_value / cfg_.ENCODER_RESOLUTION;
-    float wheel1_rev = motor1_rev / cfg_.gear_ratio;
-    float distance1_m = wheel1_rev * cfg_.WHEEL_CIRCUMFERENCE;
-    foot_state->positions[1] = static_cast<int32_t>(distance1_m * 1000);
+    // 编码器位置 (0x104-0x107)。MCU 上报的是有符号 64 位累计计数。
+    // 这里必须显式按 uint32_t 拼接高/低 32 位；直接把负的 int32_t
+    // 参与 uint64_t OR 会发生符号扩展，且旧代码左轮最终只使用了 low 32 位，
+    // 会在低 32 位翻转时表现成单边 encoder jump。
+    const uint32_t encoder1_low =
+        (static_cast<uint32_t>(static_cast<uint16_t>(raw_val[motor1_start + 4])) << 16) |
+        static_cast<uint16_t>(raw_val[motor1_start + 5]);
+    const uint32_t encoder1_high =
+        (static_cast<uint32_t>(static_cast<uint16_t>(raw_val[motor1_start + 6])) << 16) |
+        static_cast<uint16_t>(raw_val[motor1_start + 7]);
+    const uint64_t encoder1_bits =
+        (static_cast<uint64_t>(encoder1_high) << 32) |
+        static_cast<uint64_t>(encoder1_low);
+    const int64_t encoder1_value = static_cast<int64_t>(encoder1_bits);
+    const double motor1_rev = static_cast<double>(encoder1_value) / cfg_.ENCODER_RESOLUTION;
+    const double wheel1_rev = motor1_rev / cfg_.gear_ratio;
+    const double distance1_m = wheel1_rev * cfg_.WHEEL_CIRCUMFERENCE;
+    foot_state->positions[1] = static_cast<int32_t>(distance1_m * 1000.0);
     foot_state->update_flags[1] |= 0x10;
     
     // 底盘电机2 (0x108-0x10F) - 索引 8-15
@@ -530,19 +536,23 @@ void RobotFoot::deal_upload_value(const std::vector<int16_t>& raw_val) {
     foot_state->speeds[0] = -speed2; // 右电机反转
     foot_state->update_flags[0] |= 0x08;
     
-    // 编码器位置 (0x10C-0x10F)
-    int32_t encoder2_low = (static_cast<int32_t>(raw_val[motor2_start + 4]) << 16) | (static_cast<uint16_t>(raw_val[motor2_start + 5]) & 0xFFFF);
-    int32_t encoder2_high = (static_cast<int32_t>(raw_val[motor2_start + 6]) << 16) | (static_cast<uint16_t>(raw_val[motor2_start + 7]) & 0xFFFF);
-    // 组合成 64 位（无符号）
-    uint64_t encoder2_combined = (static_cast<uint64_t>(encoder2_high) << 32) | encoder2_low;
-    // 转为有符号 64 位（如果协议定义编码器值为有符号数）
-    int64_t encoder2_value = static_cast<int64_t>(encoder2_combined);
-    
-    int64_t encoder2_corrected = -encoder2_value; // 右电机反转
-    float motor2_rev = encoder2_corrected / cfg_.ENCODER_RESOLUTION;
-    float wheel2_rev = motor2_rev / cfg_.gear_ratio;
-    float distance2_m = wheel2_rev * cfg_.WHEEL_CIRCUMFERENCE;
-    foot_state->positions[0] = static_cast<int32_t>(distance2_m * 1000);
+    // 编码器位置 (0x10C-0x10F)，与左轮使用完全一致的 64 位拼接方式。
+    const uint32_t encoder2_low =
+        (static_cast<uint32_t>(static_cast<uint16_t>(raw_val[motor2_start + 4])) << 16) |
+        static_cast<uint16_t>(raw_val[motor2_start + 5]);
+    const uint32_t encoder2_high =
+        (static_cast<uint32_t>(static_cast<uint16_t>(raw_val[motor2_start + 6])) << 16) |
+        static_cast<uint16_t>(raw_val[motor2_start + 7]);
+    const uint64_t encoder2_bits =
+        (static_cast<uint64_t>(encoder2_high) << 32) |
+        static_cast<uint64_t>(encoder2_low);
+    const int64_t encoder2_value = static_cast<int64_t>(encoder2_bits);
+
+    const int64_t encoder2_corrected = -encoder2_value; // 右电机反转
+    const double motor2_rev = static_cast<double>(encoder2_corrected) / cfg_.ENCODER_RESOLUTION;
+    const double wheel2_rev = motor2_rev / cfg_.gear_ratio;
+    const double distance2_m = wheel2_rev * cfg_.WHEEL_CIRCUMFERENCE;
+    foot_state->positions[0] = static_cast<int32_t>(distance2_m * 1000.0);
     foot_state->update_flags[0] |= 0x10;
 
     // 伺服使能防抖动逻辑：首次立即使能，之后每50次才使能一次

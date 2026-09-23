@@ -84,6 +84,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
+NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r2"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -189,9 +190,9 @@ POST_GOAL_SELF_LOCALIZATION_MIN_SCORE = float(os.environ.get("ROBOT_POST_GOAL_SE
 POST_GOAL_SELF_LOCALIZATION_NONTRIVIAL_MIN_SCORE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NONTRIVIAL_MIN_SCORE", "0.65"))
 POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_DISTANCE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_DISTANCE", "0.50"))
 POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW", "0.30"))
-MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE", "0.40"))
-MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE", "1.20"))
-MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW", "0.7853981634"))
+MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE", "0.58"))
+MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE", "0.65"))
+MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW", "0.35"))
 POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT", "0.03"))
 POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE", "0.08"))
 POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW", "0.05"))
@@ -312,10 +313,10 @@ SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE = max(
 LOCALIZATION_SWITCH_SETTLE_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_SETTLE_SEC", "2.0"))
 POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "2.0"))
 POSE_HEALTH_MAP_MARGIN_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAP_MARGIN_M", "0.20"))
-POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "0.75"))
-POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "1.2"))
+POSE_HEALTH_MAX_JUMP_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_JUMP_M", "0.35"))
+POSE_HEALTH_MAX_SPEED_MPS = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_SPEED_MPS", "0.9"))
 POSE_HEALTH_MAX_CONSECUTIVE_JUMPS = int(
-    os.environ.get("ROBOT_POSE_HEALTH_MAX_CONSECUTIVE_JUMPS", "2"))
+    os.environ.get("ROBOT_POSE_HEALTH_MAX_CONSECUTIVE_JUMPS", "1"))
 QUEUE_ODOM_MAP_FUSION_ENABLED = _env_flag("ROBOT_QUEUE_ODOM_MAP_FUSION_ENABLED", "false")
 QUEUE_ODOM_MAP_DIVERGENCE_THRESHOLD_M = float(
     os.environ.get("ROBOT_QUEUE_ODOM_MAP_DIVERGENCE_THRESHOLD_M", "0.8"))
@@ -413,6 +414,7 @@ class DockingClient:
 
 class NavigationServer:
     def __init__(self, host='0.0.0.0', port=2333, debug=False):
+        logger.info("Navigation build: %s", NAVIGATION_BUILD_ID)
         if not rclpy.ok():
             rclpy.init()
         self.host = host
@@ -580,9 +582,9 @@ class NavigationServer:
         self.manual_relocalization_min_candidate_score = max(
             0.0, MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE)
         self.manual_relocalization_max_correction_distance = min(
-            1.20, max(0.0, MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE))
+            0.65, max(0.0, MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE))
         self.manual_relocalization_max_correction_yaw = min(
-            math.pi / 4.0,
+            0.35,
             max(0.0, MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW))
         self.post_goal_self_localization_min_score_improvement = max(
             0.0, POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT)
@@ -2983,6 +2985,7 @@ class NavigationServer:
 
         return {
             'accepted': False,
+            'retryable': True,
             # Compatibility for existing clients.
             'error': 'Robot localization is not ready',
             'error_code': error_code,
@@ -3549,10 +3552,45 @@ class NavigationServer:
         ok, reason = self._check_pose_health()
         if ok:
             return True
+
         msg = f"{context}: {reason}"
         self.navigator.cancelTask()
         self._mark_pose_untrusted(msg)
-        logger.warning("Navigation cancelled because localization is unhealthy: %s", msg)
+        logger.warning(
+            "Navigation cancelled because localization is unhealthy: %s; "
+            "waiting for pose to settle before retry", msg)
+
+        # A pose-graph/local-SLAM correction invalidates the plan and the
+        # robot footprint already stored in both costmaps.  Do not immediately
+        # dispatch the same goal against stale costmaps (this produced
+        # 'Starting point in lethal space' in the 2026-09-22 logs).
+        healthy_samples = 0
+        last_reason = reason
+        for _ in range(8):
+            time.sleep(0.25)
+            ok, last_reason = self._check_pose_health()
+            if ok:
+                healthy_samples += 1
+                if healthy_samples >= 3:
+                    try:
+                        self.navigator.clearAllCostmaps()
+                    except Exception as error:
+                        logger.warning(
+                            "Failed to clear costmaps after pose correction: %s", error)
+                    self._mark_pose_trusted(
+                        f"{context}: pose stabilized after correction")
+                    logger.warning(
+                        "%s: pose stabilized after correction; current Nav2 "
+                        "attempt remains canceled and may be retried", context)
+                    # False tells the current wait loop to end this Nav2
+                    # attempt; its outer retry loop will dispatch a fresh plan.
+                    return False
+            else:
+                healthy_samples = 0
+
+        logger.error(
+            "%s: localization did not stabilize after cancellation: %s",
+            context, last_reason)
         return False
 
     def _wheel_odom_callback(self, msg):
@@ -4043,7 +4081,40 @@ class NavigationServer:
         generation = None
         data = request.get_json() or {}
         pose = data.get('pose')
-        if not pose: return jsonify({'error': 'No pose'}), 400
+        if not pose:
+            return jsonify({'error': 'No pose'}), 400
+
+        # /initialpose is destructive in the current Cartographer integration:
+        # it finishes the active trajectory before the replacement is scan
+        # validated.  Never allow UI/API timing to restart localization while
+        # Nav2 (or docking/undocking) is still moving the robot.  The caller
+        # should retry the same pose after nav_state becomes idle.
+        task_manager = getattr(self, 'task_manager', None)
+        task_active = bool(task_manager and task_manager.active.is_set())
+        current_state = self._get_state()
+        motion_state = current_state in (
+            RobotState.NAVIGATING,
+            RobotState.CANCELLING,
+            RobotState.DOCKING,
+            RobotState.LEAVING_CHARGER,
+        )
+        if task_active or motion_state:
+            logger.warning(
+                "Manual initial pose rejected while robot task is active: "
+                "state=%s task_active=%s", current_state, task_active)
+            return jsonify({
+                'accepted': False,
+                'error_code': 'ROBOT_TASK_ACTIVE',
+                'retryable': True,
+                'message': 'Stop/wait for the active navigation task before relocalization.',
+            }), 409
+        if self._localization_switching.is_set():
+            return jsonify({
+                'accepted': False,
+                'error_code': 'LOCALIZATION_BUSY',
+                'retryable': True,
+                'message': 'A localization transition is already in progress.',
+            }), 409
         try:
             x = float(pose['x'])
             y = float(pose['y'])
@@ -4109,6 +4180,7 @@ class NavigationServer:
         is_busy = nav_task_active or state not in (
             RobotState.IDLE, RobotState.CHARGING)
         return jsonify({
+            'build_id': NAVIGATION_BUILD_ID,
             'state': state.value,
             'is_busy': is_busy,
             'internal_state': internal_state,
@@ -4245,7 +4317,7 @@ class NavigationServer:
         
         if not self.task_manager.start_single(pose):
             return jsonify({'error': 'Robot is busy'}), 409
-        return jsonify({'status': 'success'})
+        return jsonify({'status': 'success', 'accepted': True})
     
     def _handle_follow_waypoints(self):
         if not self._navigation_request_allowed():
@@ -4279,7 +4351,7 @@ class NavigationServer:
         logger.info(f"[API] 接收到 {len(processed)} 个路径点任务")
         if not self.task_manager.start_waypoints(queue_request):
             return jsonify({'error': 'Robot is busy'}), 409
-        return jsonify({'status': 'success'})
+        return jsonify({'status': 'success', 'accepted': True})
 
     def _handle_go_home(self):
         if not self._navigation_request_allowed():
@@ -4297,7 +4369,7 @@ class NavigationServer:
 
         if not self.task_manager.start_go_home(pose):
             return jsonify({'error': 'Robot is busy'}), 409
-        return jsonify({'status': 'success'})
+        return jsonify({'status': 'success', 'accepted': True})
 
     def _handle_check_reachability(self):
         """

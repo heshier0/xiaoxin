@@ -41,7 +41,7 @@ class WheelOdomFromFoot(Node):
         self.declare_parameter('linear_source', 'foot_speed')
         self.declare_parameter('cmd_vel_timeout_sec', 0.5)
         self.declare_parameter('integrate_pose', False)
-        self.declare_parameter('wheel_base_m', 0.298)
+        self.declare_parameter('wheel_base_m', 0.349)
         self.declare_parameter('wheel_diameter_m', 0.245)
         self.declare_parameter('gear_ratio', 50.0)
         self.declare_parameter('foot_speed_linear_scale', 1.0)
@@ -51,6 +51,10 @@ class WheelOdomFromFoot(Node):
         self.declare_parameter('min_integration_dt_sec', 0.06)
         self.declare_parameter('max_wheel_delta_m', 0.50)
         self.declare_parameter('max_wheel_speed_mps', 1.50)
+        self.declare_parameter('max_wheel_accel_mps2', 5.0)
+        self.declare_parameter('feedback_encoder_residual_warn_mps', 0.35)
+        self.declare_parameter('feedback_encoder_residual_reject_mps', 0.90)
+        self.declare_parameter('reject_feedback_encoder_mismatch', False)
         self.declare_parameter('max_linear_speed_mps', 1.20)
         self.declare_parameter('max_yaw_rate_rps', 4.50)
         self.declare_parameter('sync_reset_delta_tolerance_m', 0.08)
@@ -75,6 +79,13 @@ class WheelOdomFromFoot(Node):
         self._min_integration_dt = float(self.get_parameter('min_integration_dt_sec').value)
         self._max_delta = float(self.get_parameter('max_wheel_delta_m').value)
         self._max_wheel_speed = float(self.get_parameter('max_wheel_speed_mps').value)
+        self._max_wheel_accel = float(self.get_parameter('max_wheel_accel_mps2').value)
+        self._feedback_encoder_residual_warn = float(
+            self.get_parameter('feedback_encoder_residual_warn_mps').value)
+        self._feedback_encoder_residual_reject = float(
+            self.get_parameter('feedback_encoder_residual_reject_mps').value)
+        self._reject_feedback_encoder_mismatch = bool(
+            self.get_parameter('reject_feedback_encoder_mismatch').value)
         self._max_linear_speed = float(self.get_parameter('max_linear_speed_mps').value)
         self._max_yaw_rate = float(self.get_parameter('max_yaw_rate_rps').value)
         self._sync_reset_delta_tol = float(
@@ -107,6 +118,10 @@ class WheelOdomFromFoot(Node):
         self._glitch_warn_count = 0
         self._single_hold_warn_count = 0
         self._sync_reset_warn_count = 0
+        self._feedback_glitch_warn_count = 0
+        self._feedback_encoder_warn_count = 0
+        self._prev_feedback_left_mps = None
+        self._prev_feedback_right_mps = None
         self._last_cmd_vel = Twist()
         self._last_cmd_vel_stamp = None
 
@@ -123,6 +138,10 @@ class WheelOdomFromFoot(Node):
             f'stamp_source={self._stamp_source}, min_integration_dt={self._min_integration_dt}s, '
             f'max_wheel_delta={self._max_delta}m, '
             f'max_wheel_speed={self._max_wheel_speed}m/s, '
+            f'max_wheel_accel={self._max_wheel_accel}m/s^2, '
+            f'feedback_encoder_residual_warn={self._feedback_encoder_residual_warn}m/s, '
+            f'feedback_encoder_residual_reject={self._feedback_encoder_residual_reject}m/s, '
+            f'reject_feedback_encoder_mismatch={self._reject_feedback_encoder_mismatch}, '
             f'max_linear_speed={self._max_linear_speed}m/s, '
             f'max_yaw_rate={self._max_yaw_rate}rad/s, '
             f'sync_reset_delta_tolerance={self._sync_reset_delta_tol}m, '
@@ -191,10 +210,18 @@ class WheelOdomFromFoot(Node):
 
         if self._linear_source == 'foot_speed':
             self._log_encoder_anomalies(left_bad, right_bad, dsl, dsr, dt)
+            encoder_left_speed = None if left_bad else dsl / dt
+            encoder_right_speed = None if right_bad else dsr / dt
+            feedback = self._foot_speed_twist(
+                msg, dt, encoder_left_speed, encoder_right_speed)
             self._prev_sl = sl
             self._prev_sr = sr
-            self._integrate_and_publish(*self._foot_speed_twist(msg), dt, stamp)
             self._prev_stamp = stamp
+            if feedback is None:
+                return
+            vx, wz, left_speed, right_speed = feedback
+            self._integrate_and_publish(
+                vx, wz, dt, stamp, left_speed, right_speed)
             return
 
         if left_bad and right_bad:
@@ -250,11 +277,14 @@ class WheelOdomFromFoot(Node):
             return 0.0, 0.0
         return ds / dt, d_yaw / dt
 
-    def _integrate_and_publish(self, vx: float, wz: float, dt: float, stamp):
+    def _integrate_and_publish(self, vx: float, wz: float, dt: float, stamp,
+                               left_speed=None, right_speed=None):
         ds = vx * dt
         d_yaw = wz * dt
-        left_speed = 0.0
-        right_speed = 0.0
+        if left_speed is None or right_speed is None:
+            half_delta = 0.5 * wz * self._wheel_base
+            left_speed = vx - half_delta
+            right_speed = vx + half_delta
 
         if dt <= 1e-6 or (
                 abs(left_speed) > self._max_wheel_speed or
@@ -313,10 +343,19 @@ class WheelOdomFromFoot(Node):
                  min(self._max_yaw_rate, float(self._last_cmd_vel.angular.z)))
         return vx, wz
 
-    def _foot_speed_twist(self, msg: FootSideState):
+    def _foot_speed_twist(self, msg: FootSideState, dt: float,
+                          encoder_left_speed=None, encoder_right_speed=None):
+        """Convert MCU-reported *actual* motor feedback speed to chassis twist.
+
+        The 0x0103/0x010B fields are actual feedback RPM.  We still validate
+        each wheel independently so a transient MCU/transport sample cannot
+        become a false odometry impulse.  Encoder-derived speed is used only
+        as a diagnostic cross-check by default; it can be promoted to a reject
+        gate after field calibration.
+        """
         left, right = self._extract_wheel_feedback(msg)
         if left is None or right is None:
-            return 0.0, 0.0
+            return None
 
         if int(left.servo_state) == 0 or int(right.servo_state) == 0:
             if self._single_hold_warn_count < 20 or self._single_hold_warn_count % 50 == 0:
@@ -324,7 +363,9 @@ class WheelOdomFromFoot(Node):
                     'Foot speed odom held at zero because a wheel servo is disabled '
                     f'(left_servo={int(left.servo_state)}, right_servo={int(right.servo_state)})')
             self._single_hold_warn_count += 1
-            return 0.0, 0.0
+            self._prev_feedback_left_mps = 0.0
+            self._prev_feedback_right_mps = 0.0
+            return 0.0, 0.0, 0.0, 0.0
 
         left_motor_rpm = float(left.speed)
         right_motor_rpm = float(right.speed)
@@ -333,9 +374,68 @@ class WheelOdomFromFoot(Node):
         rpm_to_mps = (2.0 * math.pi * self._wheel_radius) / 60.0
         left_mps = left_wheel_rpm * rpm_to_mps
         right_mps = right_wheel_rpm * rpm_to_mps
+
+        feedback_bad = (
+            not math.isfinite(left_mps) or not math.isfinite(right_mps) or
+            abs(left_mps) > self._max_wheel_speed or
+            abs(right_mps) > self._max_wheel_speed)
+        if (
+                not feedback_bad and dt > 1e-6 and
+                self._prev_feedback_left_mps is not None and
+                self._prev_feedback_right_mps is not None):
+            left_accel = abs(left_mps - self._prev_feedback_left_mps) / dt
+            right_accel = abs(right_mps - self._prev_feedback_right_mps) / dt
+            feedback_bad = (
+                left_accel > self._max_wheel_accel or
+                right_accel > self._max_wheel_accel)
+            if feedback_bad and (
+                    self._feedback_glitch_warn_count < 20 or
+                    self._feedback_glitch_warn_count % 50 == 0):
+                self.get_logger().warning(
+                    'MCU wheel-speed feedback acceleration glitch ignored '
+                    f'(dt={dt:.4f}s, left={left_mps:.3f}m/s, right={right_mps:.3f}m/s, '
+                    f'left_accel={left_accel:.2f}m/s^2, right_accel={right_accel:.2f}m/s^2)')
+
+        if feedback_bad:
+            if self._feedback_glitch_warn_count < 20 or self._feedback_glitch_warn_count % 50 == 0:
+                self.get_logger().warning(
+                    'MCU wheel-speed feedback sample rejected '
+                    f'(left_rpm={left_motor_rpm:.1f}, right_rpm={right_motor_rpm:.1f}, '
+                    f'left={left_mps:.3f}m/s, right={right_mps:.3f}m/s)')
+            self._feedback_glitch_warn_count += 1
+            # Do not advance the accepted feedback baseline on a rejected sample.
+            return None
+
+        mismatch = False
+        residual_left = residual_right = 0.0
+        if encoder_left_speed is not None and encoder_right_speed is not None:
+            residual_left = abs(left_mps - encoder_left_speed)
+            residual_right = abs(right_mps - encoder_right_speed)
+            max_residual = max(residual_left, residual_right)
+            if max_residual > self._feedback_encoder_residual_warn:
+                if self._feedback_encoder_warn_count < 20 or self._feedback_encoder_warn_count % 50 == 0:
+                    self.get_logger().warning(
+                        'Wheel feedback/encoder speed mismatch '
+                        f'(feedback=({left_mps:.3f},{right_mps:.3f})m/s, '
+                        f'encoder=({encoder_left_speed:.3f},{encoder_right_speed:.3f})m/s, '
+                        f'residual=({residual_left:.3f},{residual_right:.3f})m/s)')
+                self._feedback_encoder_warn_count += 1
+            mismatch = max_residual > self._feedback_encoder_residual_reject
+
+        if mismatch and self._reject_feedback_encoder_mismatch:
+            if self._feedback_glitch_warn_count < 20 or self._feedback_glitch_warn_count % 50 == 0:
+                self.get_logger().warning(
+                    'MCU wheel-speed feedback rejected by encoder consistency gate '
+                    f'(residual_left={residual_left:.3f}m/s, residual_right={residual_right:.3f}m/s)')
+            self._feedback_glitch_warn_count += 1
+            return None
+
+        self._prev_feedback_left_mps = left_mps
+        self._prev_feedback_right_mps = right_mps
+
         vx = 0.5 * (left_mps + right_mps) * self._foot_speed_linear_scale
         wz = ((right_mps - left_mps) / self._wheel_base) * self._foot_speed_angular_scale
-        return vx, wz
+        return vx, wz, left_mps, right_mps
 
     def _log_encoder_anomalies(self, left_bad: bool, right_bad: bool,
                                dsl: float, dsr: float, dt: float):
@@ -343,13 +443,13 @@ class WheelOdomFromFoot(Node):
             if self._is_synchronized_reset(dsl, dsr):
                 if self._sync_reset_warn_count < 20 or self._sync_reset_warn_count % 50 == 0:
                     self.get_logger().warning(
-                        'Encoder synchronized jump observed; command odom ignores encoder distance '
+                        f'Encoder synchronized jump observed; {self._linear_source} odom ignores encoder distance '
                         f'(dt={dt:.4f}s, dsl={dsl:.3f}m, dsr={dsr:.3f}m)')
                 self._sync_reset_warn_count += 1
             else:
                 if self._glitch_warn_count < 20 or self._glitch_warn_count % 50 == 0:
                     self.get_logger().warning(
-                        'Encoder dual asynchronous jump observed; command odom ignores encoder distance '
+                        f'Encoder dual asynchronous jump observed; {self._linear_source} odom ignores encoder distance '
                         f'(dt={dt:.4f}s, dsl={dsl:.3f}m, dsr={dsr:.3f}m, '
                         f'vl={dsl / dt:.2f}m/s, vr={dsr / dt:.2f}m/s)')
                 self._glitch_warn_count += 1
@@ -357,7 +457,7 @@ class WheelOdomFromFoot(Node):
             if self._single_hold_warn_count < 20 or self._single_hold_warn_count % 50 == 0:
                 held = 'left' if left_bad else 'right'
                 self.get_logger().warning(
-                    f'Encoder single-side jump observed on {held}; command odom ignores encoder distance '
+                    f'Encoder single-side jump observed on {held}; {self._linear_source} odom ignores encoder distance '
                     f'(dt={dt:.4f}s, raw_dsl={dsl:.3f}m, raw_dsr={dsr:.3f}m, '
                     f'vl={dsl / dt:.2f}m/s, vr={dsr / dt:.2f}m/s)')
             self._single_hold_warn_count += 1

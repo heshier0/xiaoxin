@@ -17,6 +17,7 @@
 #ifndef CARTOGRAPHER_MAPPING_INTERNAL_TESTING_FAKE_TRIMMABLE_H_
 #define CARTOGRAPHER_MAPPING_INTERNAL_TESTING_FAKE_TRIMMABLE_H_
 
+#include <set>
 #include <vector>
 
 #include "cartographer/mapping/pose_graph_trimmer.h"
@@ -94,8 +95,20 @@ class FakeTrimmable : public Trimmable {
     trimmed_submaps_.push_back(submap_id);
   }
 
-  bool IsFinished(const int trajectory_id) const override { return false; }
-  bool IsFrozen(const int trajectory_id) const override { return false; }
+  void set_finished(const int trajectory_id) {
+    finished_trajectories_.insert(trajectory_id);
+  }
+
+  void set_frozen(const int trajectory_id) {
+    frozen_trajectories_.insert(trajectory_id);
+  }
+
+  bool IsFinished(const int trajectory_id) const override {
+    return finished_trajectories_.count(trajectory_id) != 0;
+  }
+  bool IsFrozen(const int trajectory_id) const override {
+    return frozen_trajectories_.count(trajectory_id) != 0;
+  }
 
   std::vector<SubmapId> trimmed_submaps() { return trimmed_submaps_; }
 
@@ -105,6 +118,8 @@ class FakeTrimmable : public Trimmable {
   std::vector<PoseGraphInterface::Constraint> constraints_;
   MapById<NodeId, TrajectoryNode> trajectory_nodes_;
   MapById<SubmapId, PoseGraphInterface::SubmapData> submap_data_;
+  std::set<int> finished_trajectories_;
+  std::set<int> frozen_trajectories_;
 };
 
 }  // namespace testing

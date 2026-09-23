@@ -70,7 +70,7 @@ def generate_launch_description():
             description='CPU affinity for wheel odometry, IMU filtering and EKF; CPU1-4 are high-performance cores on the robot.'),
         DeclareLaunchArgument(
             'wheel_base_m',
-            default_value='0.298',
+            default_value='0.349',
             description='Must match robot_control_node wheel_base_m (m).'),
         DeclareLaunchArgument(
             'foot_state_topic',

@@ -26,16 +26,40 @@ namespace cartographer {
 namespace mapping {
 namespace {
 
-TEST(PureLocalizationTrimmerTest, MarksSubmapsAsExpected) {
+TEST(PureLocalizationTrimmerTest, PostponesWithoutFrozenMapAnchors) {
   const int kTrajectoryId = 42;
   PureLocalizationTrimmer trimmer(kTrajectoryId, 15);
   testing::FakeTrimmable fake_pose_graph(kTrajectoryId, 17);
   trimmer.Trim(&fake_pose_graph);
 
+  EXPECT_TRUE(fake_pose_graph.trimmed_submaps().empty());
+}
+
+TEST(PureLocalizationTrimmerTest, TrimsOneSubmapWhenRecentWindowIsAnchored) {
+  const int kTrajectoryId = 42;
+  const int kFrozenTrajectoryId = 0;
+  PureLocalizationTrimmer trimmer(kTrajectoryId, 15);
+  testing::FakeTrimmable fake_pose_graph(kTrajectoryId, 17);
+  fake_pose_graph.set_frozen(kFrozenTrajectoryId);
+
+  auto* constraints = fake_pose_graph.mutable_constraints();
+  for (int node_index = 0; node_index < 3; ++node_index) {
+    const NodeId node_id{kTrajectoryId, node_index};
+    constraints->push_back(PoseGraphInterface::Constraint{
+        SubmapId{kTrajectoryId, 16}, node_id,
+        {transform::Rigid3d::Identity(), 1., 1.},
+        PoseGraphInterface::Constraint::INTRA_SUBMAP});
+    constraints->push_back(PoseGraphInterface::Constraint{
+        SubmapId{kFrozenTrajectoryId, node_index}, node_id,
+        {transform::Rigid3d::Identity(), 1., 1.},
+        PoseGraphInterface::Constraint::INTER_SUBMAP});
+  }
+
+  trimmer.Trim(&fake_pose_graph);
+
   const auto trimmed_submaps = fake_pose_graph.trimmed_submaps();
-  ASSERT_EQ(2, trimmed_submaps.size());
+  ASSERT_EQ(1, trimmed_submaps.size());
   EXPECT_EQ((SubmapId{kTrajectoryId, 0}), trimmed_submaps[0]);
-  EXPECT_EQ((SubmapId{kTrajectoryId, 1}), trimmed_submaps[1]);
 }
 
 }  // namespace
