@@ -211,6 +211,11 @@ Cartographer::Cartographer(
   // map-frame poses there pollutes the EKF/Nav2 odometry stream.
   odom_publisher_ = this->create_publisher<nav_msgs::msg::Odometry>(
       "cartographer_pose", 10);
+  local_slam_pose_publisher_ = this->create_publisher<nav_msgs::msg::Odometry>(
+      "cartographer/local_slam_pose", 20);
+  map_to_published_pose_publisher_ =
+      this->create_publisher<nav_msgs::msg::Odometry>(
+          "cartographer/map_to_published_pose", 20);
   relocalization_status_publisher_ =
       this->create_publisher<std_msgs::msg::String>(
           "/cartographer/relocalization_status", 10);
@@ -408,6 +413,22 @@ void Cartographer::PublishTrajectoryStates() {
             carto::sensor::TransformTimedPointCloud(
                 point_cloud, trajectory_state.local_to_map.cast<float>())));
       }
+      // Publish the raw local-SLAM pose before pose-graph/global-map
+      // correction.  This is diagnostic data only.  The trajectory id is
+      // encoded in frame_id so consumers can reset their baselines when a
+      // relocalization starts a new trajectory.
+      if (local_slam_pose_publisher_ != nullptr) {
+        nav_msgs::msg::Odometry local_pose_msg;
+        local_pose_msg.header.stamp =
+            ToRos(trajectory_state.local_slam_data->time);
+        local_pose_msg.header.frame_id =
+            "cartographer_local_" + std::to_string(entry.first);
+        local_pose_msg.child_frame_id =
+            trajectory_state.trajectory_options.tracking_frame;
+        local_pose_msg.pose.pose = ToGeometryMsgPose(
+            trajectory_state.local_slam_data->local_pose);
+        local_slam_pose_publisher_->publish(local_pose_msg);
+      }
       extrapolator.AddPose(trajectory_state.local_slam_data->time,
                            trajectory_state.local_slam_data->local_pose);
     }
@@ -457,6 +478,21 @@ void Cartographer::PublishTrajectoryStates() {
 
     const Rigid3d tracking_to_map =
         trajectory_state.local_to_map * tracking_to_local;
+
+    // Publish the true map->published_frame transform separately for drift
+    // diagnostics.  With the xiaoxin external-odometry localization config
+    // published_frame is "odom", so this is the map->odom correction.
+    if (map_to_published_pose_publisher_ != nullptr &&
+        trajectory_state.published_to_tracking != nullptr) {
+      nav_msgs::msg::Odometry map_to_published_msg;
+      map_to_published_msg.header.stamp = ToRos(publish_time);
+      map_to_published_msg.header.frame_id = node_options_.map_frame;
+      map_to_published_msg.child_frame_id =
+          trajectory_state.trajectory_options.published_frame;
+      map_to_published_msg.pose.pose = ToGeometryMsgPose(
+          tracking_to_map * (*trajectory_state.published_to_tracking));
+      map_to_published_pose_publisher_->publish(map_to_published_msg);
+    }
 
     // Publish Odometry message derived from the current SLAM pose (tracking_to_map).
     // This publishes a simple odometry message with pose in the map frame and

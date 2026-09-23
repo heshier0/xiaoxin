@@ -190,6 +190,11 @@ class Cartographer : public rclcpp::Node
   ::rclcpp::Publisher<::visualization_msgs::msg::MarkerArray>::SharedPtr constraint_list_publisher_;
   ::rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr scan_matched_point_cloud_publisher_;
   ::rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_publisher_;
+  // Diagnostic-only raw local-SLAM pose.  This deliberately does not
+  // publish TF: consumers compare increments against EKF /odom to
+  // separate corridor scan-matching drift from wheel/IMU odometry.
+  ::rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr local_slam_pose_publisher_;
+  ::rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr map_to_published_pose_publisher_;
   ::rclcpp::Publisher<std_msgs::msg::String>::SharedPtr relocalization_status_publisher_;
   cartographer::common::Mutex relocalization_status_mutex_;
   std::unordered_map<int, std::uint64_t> relocalization_request_ids_
