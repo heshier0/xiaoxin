@@ -315,6 +315,8 @@ def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
         "/camera_lower/camera_lower/color/camera_info",
         "/docking/marker_pose", "/docking/aruco_reprojection_error",
         "/auto_dock/state", "/charging_contact", "/battery_state", "/alarm_state",
+        "/cartographer_pose", "/cartographer/local_slam_pose",
+        "/cartographer/map_to_published_pose", "/localization_drift_diagnostics",
         "/parameter_events",
     ]
 
@@ -388,3 +390,27 @@ def test_velocity_commands_have_one_writer_into_smoother():
     assert "[('cmd_vel', '/cmd_vel_recovery')]" in text
     assert "'output_topic': '/cmd_vel_nav'" in text
     assert "('cmd_vel', '/cmd_vel_nav')," in text
+
+
+def test_localization_launch_starts_r3_drift_monitor():
+    text = LOCALIZATION_LAUNCH_FILE.read_text(encoding="utf-8")
+    assert "executable='localization_drift_monitor'" in text
+    assert "'launch_drift_monitor', default='true'" in text
+
+
+def test_r3_drift_monitor_compares_raw_local_slam_odom_wheel_and_imu():
+    monitor_file = REPO_ROOT / "src/navigation/slam_control/slam_control/localization_drift_monitor.py"
+    text = monitor_file.read_text(encoding="utf-8")
+    assert "LOCAL_SLAM_VS_ODOM_DIVERGENCE" in text
+    assert "WHEEL_EKF_PATH_MISMATCH" in text
+    assert "IMU_ODOM_YAW_MISMATCH" in text
+    assert "ODOM_SCALE_CANDIDATE" in text
+    assert "/cartographer/local_slam_pose" in text
+    assert "/cartographer_pose" in text
+    assert "/cartographer/map_to_published_pose" in text
+
+
+def test_task_manager_owns_final_stable_hold_constant():
+    text = NAVIGATION_TASK_MANAGER_FILE.read_text(encoding="utf-8")
+    assert 'ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC' in text
+    assert 'SINGLE_FINAL_STABLE_HOLD_SEC = float(' in text

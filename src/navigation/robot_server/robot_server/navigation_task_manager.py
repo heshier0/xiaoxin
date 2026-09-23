@@ -10,6 +10,10 @@ from geometry_msgs.msg import PoseStamped, Twist
 logger = logging.getLogger("NavigationTaskManager")
 
 DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"))
+# Keep this constant in the task-manager module because the final-goal
+# convergence loop executes here, not in http_server.py.
+SINGLE_FINAL_STABLE_HOLD_SEC = float(
+    os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
 
 
 def depth_obstacle_status_error(

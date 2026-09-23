@@ -33,6 +33,10 @@ def generate_launch_description():
         'launch_wheel_odometry_ekf', default='true')
     configuration_basename = LaunchConfiguration(
         'configuration_basename', default='m10p_2d_localization.lua')
+    launch_drift_monitor = LaunchConfiguration(
+        'launch_drift_monitor', default='true')
+    drift_monitor_cpu_affinity = LaunchConfiguration(
+        'drift_monitor_cpu_affinity', default='7')
 
     slam_share = get_package_share_directory('slam_control')
     wheel_ekf_launch = os.path.join(slam_share, 'launch', 'wheel_odometry_ekf.launch.py')
@@ -64,6 +68,25 @@ def generate_launch_description():
             '-load_state_filename', pbstream_filename
         ],
         remappings=[('/imu', '/imu/data_nav')],
+        output='screen',
+    )
+
+    drift_monitor = Node(
+        package='slam_control',
+        executable='localization_drift_monitor',
+        name='localization_drift_monitor',
+        condition=IfCondition(launch_drift_monitor),
+        prefix=['taskset -c ', drift_monitor_cpu_affinity],
+        parameters=[{
+            'use_sim_time': use_sim_time,
+            'diagnostic_period_sec': 1.0,
+            'window_sec': 5.0,
+            'global_correction_warn_m': 0.10,
+            'global_correction_critical_m': 0.20,
+            'local_vs_odom_warn_m': 0.10,
+            'local_vs_odom_warn_ratio': 0.08,
+            'wheel_vs_odom_warn_ratio': 0.06,
+        }],
         output='screen',
     )
 
@@ -145,11 +168,20 @@ def generate_launch_description():
             default_value='true',
             description='Set false when wheel_odometry_ekf is already running (e.g. start_robot_service / xiaoxin.service).'),
         DeclareLaunchArgument(
+            'launch_drift_monitor',
+            default_value='true',
+            description='Publish/log local-SLAM vs EKF/wheel drift diagnostics.'),
+        DeclareLaunchArgument(
+            'drift_monitor_cpu_affinity',
+            default_value='7',
+            description='CPU affinity for low-rate localization drift diagnostics.'),
+        DeclareLaunchArgument(
             'configuration_basename',
             default_value='m10p_2d_localization.lua',
             description='Cartographer localization lua config basename. Use m10p_2d_localization_global.lua for boot global localization.'),
         wheel_ekf,
         cartographer_node,
+        drift_monitor,
         map_server,
         delayed_map_server_configure,
         activate_map_server,

@@ -48,6 +48,7 @@ setup(
             'auto_docking_node = slam_control.auto_docking_node:main',
             'aruco_detector = slam_control.aruco_detector:main',
             'wheel_odom_from_foot = slam_control.wheel_odom_from_foot:main',
+            'localization_drift_monitor = slam_control.localization_drift_monitor:main',
             'imu_gyro_bias_filter = slam_control.imu_gyro_bias_filter:main',
             'rotation_safety_filter = slam_control.rotation_safety_filter:main',
             'velocity_command_mux = slam_control.velocity_command_mux:main',

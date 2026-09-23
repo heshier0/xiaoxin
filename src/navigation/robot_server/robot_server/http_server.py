@@ -70,6 +70,8 @@ NAVIGATION_DEBUG_BAG_TOPICS = [
     "/camera_lower/camera_lower/color/camera_info",
     "/docking/marker_pose", "/docking/aruco_reprojection_error",
     "/auto_dock/state", "/charging_contact", "/battery_state", "/alarm_state",
+    "/cartographer_pose", "/cartographer/local_slam_pose",
+    "/cartographer/map_to_published_pose", "/localization_drift_diagnostics",
     "/parameter_events",
 ]
 RAW_DEPTH_DEBUG_BAG_TOPICS = [
@@ -88,7 +90,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r2"
+NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r3.1-generic"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -446,6 +448,9 @@ class NavigationServer:
         self._depth_status = None
         self._depth_status_time = 0.0
         self._depth_pipeline_ready = None
+        self._drift_status_lock = threading.Lock()
+        self._drift_status = None
+        self._drift_status_time = 0.0
 
         # 静态地图可达性检测器
         self.static_map_checker = StaticMapReachabilityChecker()
@@ -474,6 +479,11 @@ class NavigationServer:
             String,
             '/cartographer/relocalization_status',
             self._relocalization_status_callback,
+            10)
+        self.localization_drift_status_sub = self.navigator.create_subscription(
+            String,
+            '/localization_drift_diagnostics',
+            self._localization_drift_status_callback,
             10)
         self._docking_collision_bypass_active = False
         logger.info("Direct finalize cmd_vel publisher uses %s", DIRECT_CMD_TOPIC)
@@ -1828,6 +1838,32 @@ class NavigationServer:
             qos_profile_sensor_data
         )
         logger.info("Subscribed to /scan for stuck recovery side-clearance decisions")
+
+    def _localization_drift_status_callback(self, msg):
+        try:
+            status = json.loads(msg.data)
+            if not isinstance(status, dict):
+                return
+        except Exception:
+            return
+        with self._drift_status_lock:
+            self._drift_status = status
+            self._drift_status_time = time.time()
+
+    def _localization_drift_status_snapshot(self):
+        with self._drift_status_lock:
+            status = dict(self._drift_status) if isinstance(self._drift_status, dict) else None
+            stamp = self._drift_status_time
+        if status is None:
+            return {
+                'available': False,
+                'age_sec': None,
+                'classification': ['NOT_READY'],
+            }
+        status['available'] = True
+        status['age_sec'] = max(0.0, time.time() - stamp)
+        status['fresh'] = status['age_sec'] <= 3.0
+        return status
 
     def _relocalization_status_callback(self, msg):
         try:
@@ -4179,6 +4215,7 @@ class NavigationServer:
             'charge_signal_active': self._is_charge_signal_active(),
             'motion': motion,
             'localization': self._get_localization_client_status(),
+            'localization_drift': self._localization_drift_status_snapshot(),
             'last_queue_summary': self._get_last_queue_summary(),
         }), 200
 
