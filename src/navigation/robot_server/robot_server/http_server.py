@@ -68,6 +68,7 @@ NAVIGATION_DEBUG_BAG_TOPICS = [
     "/cartographer/relocalization_status",
     "/cartographer_pose", "/cartographer/local_slam_pose",
     "/cartographer/map_to_published_pose", "/localization_drift_diagnostics",
+    "/localization_drift_event",
     "/parameter_events",
 ]
 RAW_DEPTH_DEBUG_BAG_TOPICS = [
@@ -86,7 +87,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r3.1-generic"
+NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r3.2-generic"
 logger.propagate = True # 确保日志向上层传播
 
 

@@ -48,6 +48,13 @@ def generate_launch_description():
     max_w_arg = DeclareLaunchArgument("max_w", default_value="0.3")
     max_alpha_arg = DeclareLaunchArgument("max_alpha", default_value="0.3")
     max_alpha_decel_arg = DeclareLaunchArgument("max_alpha_decel", default_value="0.6")
+    encoder_counts_per_motor_rev_arg = DeclareLaunchArgument(
+        "encoder_counts_per_motor_rev",
+        default_value="65536.0",
+        description=(
+            "MCU encoder position counts per motor revolution. Keep 65536 "
+            "until calibrated from a measured wheel revolution."),
+    )
     log_level_arg = DeclareLaunchArgument(
         'log_level',
         default_value='info',
@@ -82,6 +89,8 @@ def generate_launch_description():
                 "max_w": LaunchConfiguration("max_w"),
                 "max_alpha": LaunchConfiguration("max_alpha"),
                 "max_alpha_decel": LaunchConfiguration("max_alpha_decel"),
+                "encoder_counts_per_motor_rev": LaunchConfiguration(
+                    "encoder_counts_per_motor_rev"),
             }
         ],
         arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level')],
@@ -115,6 +124,7 @@ def generate_launch_description():
             max_w_arg,
             max_alpha_arg,
             max_alpha_decel_arg,
+            encoder_counts_per_motor_rev_arg,
             log_level_arg,
             rsp_launch,
             static_tf_launch,

@@ -74,9 +74,11 @@ struct FootKinematicsConfig {
     float max_decel = 0.5f;   // 最大线减速度（用于减速/停止，通常比加速度大）
     float max_alpha_decel = 0.5f;  // 最大角减速度（用于减速/停止）
 
-    // 编码器参数（用于位置计算）
-    static constexpr float ENCODER_RESOLUTION = 65536.0f;           // 编码器分辨率（脉冲/转）
-    static constexpr float WHEEL_CIRCUMFERENCE = 3.14159f * 0.245f; // 轮周长（m）
+    // 编码器参数（仅用于累计位置/诊断）。不同 MCU/驱动器可能对 position
+    // register 使用不同计数单位，因此必须做成可配置参数，不能把 65536
+    // 当作未经标定的硬件真值。默认值保持旧行为，现场可通过“车轮精确转一圈”
+    // 实验标定 encoder_counts_per_motor_rev。
+    double encoder_counts_per_motor_rev = 65536.0;
 };
 
 struct WheelRPM {

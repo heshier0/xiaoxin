@@ -390,6 +390,8 @@ RobotNode::RobotNode() : Node("robot_controller") {
     foot_config.wheel_base_m = declare_parameter<float>("wheel_base_m", 0.349f);
     foot_config.wheel_diameter_m = declare_parameter<float>("wheel_diameter_m", 0.245f);
     foot_config.gear_ratio = declare_parameter<float>("gear_ratio", 50.0f);
+    foot_config.encoder_counts_per_motor_rev =
+        declare_parameter<double>("encoder_counts_per_motor_rev", 65536.0);
     foot_config.motor_rpm_limit = declare_parameter<float>("motor_rpm_limit", 3000.0f);
     foot_config.max_v = declare_parameter<float>("max_v", 0.3f);
     foot_config.max_w = declare_parameter<float>("max_w", 0.3f);

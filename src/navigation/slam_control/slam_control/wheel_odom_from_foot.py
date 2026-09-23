@@ -2,6 +2,8 @@
 """Integrate differential-drive odometry from robot_control_node /foot_state (mm travel per wheel)."""
 
 import math
+import statistics
+from collections import deque
 
 import rclpy
 from geometry_msgs.msg import Twist
@@ -54,6 +56,9 @@ class WheelOdomFromFoot(Node):
         self.declare_parameter('max_wheel_accel_mps2', 5.0)
         self.declare_parameter('feedback_encoder_residual_warn_mps', 0.35)
         self.declare_parameter('feedback_encoder_residual_reject_mps', 0.90)
+        self.declare_parameter('feedback_encoder_ratio_min_speed_mps', 0.08)
+        self.declare_parameter('feedback_encoder_ratio_history_size', 40)
+        self.declare_parameter('feedback_encoder_ratio_log_every', 20)
         self.declare_parameter('reject_feedback_encoder_mismatch', False)
         self.declare_parameter('max_linear_speed_mps', 1.20)
         self.declare_parameter('max_yaw_rate_rps', 4.50)
@@ -84,6 +89,12 @@ class WheelOdomFromFoot(Node):
             self.get_parameter('feedback_encoder_residual_warn_mps').value)
         self._feedback_encoder_residual_reject = float(
             self.get_parameter('feedback_encoder_residual_reject_mps').value)
+        self._feedback_encoder_ratio_min_speed = float(
+            self.get_parameter('feedback_encoder_ratio_min_speed_mps').value)
+        ratio_history_size = max(5, int(
+            self.get_parameter('feedback_encoder_ratio_history_size').value))
+        self._feedback_encoder_ratio_log_every = max(1, int(
+            self.get_parameter('feedback_encoder_ratio_log_every').value))
         self._reject_feedback_encoder_mismatch = bool(
             self.get_parameter('reject_feedback_encoder_mismatch').value)
         self._max_linear_speed = float(self.get_parameter('max_linear_speed_mps').value)
@@ -120,6 +131,9 @@ class WheelOdomFromFoot(Node):
         self._sync_reset_warn_count = 0
         self._feedback_glitch_warn_count = 0
         self._feedback_encoder_warn_count = 0
+        self._feedback_encoder_ratio_count = 0
+        self._feedback_encoder_left_ratios = deque(maxlen=ratio_history_size)
+        self._feedback_encoder_right_ratios = deque(maxlen=ratio_history_size)
         self._prev_feedback_left_mps = None
         self._prev_feedback_right_mps = None
         self._last_cmd_vel = Twist()
@@ -141,6 +155,7 @@ class WheelOdomFromFoot(Node):
             f'max_wheel_accel={self._max_wheel_accel}m/s^2, '
             f'feedback_encoder_residual_warn={self._feedback_encoder_residual_warn}m/s, '
             f'feedback_encoder_residual_reject={self._feedback_encoder_residual_reject}m/s, '
+            f'feedback_encoder_ratio_min_speed={self._feedback_encoder_ratio_min_speed}m/s, '
             f'reject_feedback_encoder_mismatch={self._reject_feedback_encoder_mismatch}, '
             f'max_linear_speed={self._max_linear_speed}m/s, '
             f'max_yaw_rate={self._max_yaw_rate}rad/s, '
@@ -421,6 +436,37 @@ class WheelOdomFromFoot(Node):
                         f'residual=({residual_left:.3f},{residual_right:.3f})m/s)')
                 self._feedback_encoder_warn_count += 1
             mismatch = max_residual > self._feedback_encoder_residual_reject
+
+            # Estimate encoder-position scale relative to MCU actual speed.
+            # This is diagnostic only: no scale is auto-applied because either
+            # side may still require field calibration. Use signed magnitudes
+            # only when both estimates are moving fast enough to avoid noisy
+            # near-zero ratios.
+            if (abs(left_mps) >= self._feedback_encoder_ratio_min_speed and
+                    abs(right_mps) >= self._feedback_encoder_ratio_min_speed and
+                    abs(encoder_left_speed) >= self._feedback_encoder_ratio_min_speed and
+                    abs(encoder_right_speed) >= self._feedback_encoder_ratio_min_speed):
+                left_ratio = abs(encoder_left_speed / left_mps)
+                right_ratio = abs(encoder_right_speed / right_mps)
+                if math.isfinite(left_ratio) and math.isfinite(right_ratio):
+                    self._feedback_encoder_left_ratios.append(left_ratio)
+                    self._feedback_encoder_right_ratios.append(right_ratio)
+                    self._feedback_encoder_ratio_count += 1
+                    if (
+                            len(self._feedback_encoder_left_ratios) >= 5 and
+                            self._feedback_encoder_ratio_count %
+                            self._feedback_encoder_ratio_log_every == 0):
+                        left_median = statistics.median(
+                            self._feedback_encoder_left_ratios)
+                        right_median = statistics.median(
+                            self._feedback_encoder_right_ratios)
+                        self.get_logger().warning(
+                            'ENCODER_SCALE_DIAGNOSTIC diagnostic_only=true '
+                            f'samples={len(self._feedback_encoder_left_ratios)} '
+                            f'encoder_over_feedback_median=({left_median:.4f},'
+                            f'{right_median:.4f}) current=({left_ratio:.4f},'
+                            f'{right_ratio:.4f}); calibrate encoder_counts_per_motor_rev '
+                            'before enabling encoder distance as an odometry source')
 
         if mismatch and self._reject_feedback_encoder_mismatch:
             if self._feedback_glitch_warn_count < 20 or self._feedback_glitch_warn_count % 50 == 0:

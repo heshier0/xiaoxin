@@ -313,7 +313,7 @@ def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
         "/cartographer/relocalization_status",
         "/cartographer_pose", "/cartographer/local_slam_pose",
         "/cartographer/map_to_published_pose", "/localization_drift_diagnostics",
-        "/parameter_events",
+        "/localization_drift_event", "/parameter_events",
     ]
 
 
@@ -410,3 +410,25 @@ def test_task_manager_owns_final_stable_hold_constant():
     text = NAVIGATION_TASK_MANAGER_FILE.read_text(encoding="utf-8")
     assert 'ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC' in text
     assert 'SINGLE_FINAL_STABLE_HOLD_SEC = float(' in text
+
+
+def test_r32_drift_monitor_is_route_agnostic_and_emits_context_snapshots():
+    monitor_file = REPO_ROOT / "src/navigation/slam_control/slam_control/localization_drift_monitor.py"
+    text = monitor_file.read_text(encoding="utf-8")
+    assert "_hotspots" not in text
+    assert "DRIFT_SNAPSHOT" in text
+    assert "ODOM_SCALE_PERSISTENT_CANDIDATE" in text
+    assert "/localization_drift_event" in text
+
+
+def test_r32_encoder_scale_is_configurable_not_auto_guessed():
+    common_file = REPO_ROOT / "src/hardware/robot_control_node/src/robot_unit/common.hpp"
+    node_file = REPO_ROOT / "src/hardware/robot_control_node/src/robot_node.cpp"
+    foot_file = REPO_ROOT / "src/hardware/robot_control_node/src/robot_unit/robot_foot.cpp"
+    common = common_file.read_text(encoding="utf-8")
+    node = node_file.read_text(encoding="utf-8")
+    foot = foot_file.read_text(encoding="utf-8")
+    assert "encoder_counts_per_motor_rev = 65536.0" in common
+    assert 'declare_parameter<double>("encoder_counts_per_motor_rev", 65536.0)' in node
+    assert "cfg_.encoder_counts_per_motor_rev" in foot
+    assert "196608" not in common + node + foot
