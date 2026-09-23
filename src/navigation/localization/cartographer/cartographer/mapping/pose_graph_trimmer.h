@@ -77,6 +77,14 @@ class PureLocalizationTrimmer : public PoseGraphTrimmer {
   const int trajectory_id_;
   int num_submaps_to_keep_;
   bool finished_ = false;
+
+  // Do not retire an old global anchor while the retained localization
+  // window is still moving significantly between pose-graph optimizations.
+  // The reference is the oldest submap in the retained window.
+  bool has_stability_reference_ = false;
+  SubmapId stability_reference_submap_{-1, -1};
+  transform::Rigid3d stability_reference_pose_ = transform::Rigid3d::Identity();
+  int stable_optimization_cycles_ = 0;
 };
 
 }  // namespace mapping

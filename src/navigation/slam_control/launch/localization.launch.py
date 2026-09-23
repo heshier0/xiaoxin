@@ -86,6 +86,9 @@ def generate_launch_description():
             'local_vs_odom_warn_m': 0.10,
             'local_vs_odom_warn_ratio': 0.08,
             'wheel_vs_odom_warn_ratio': 0.06,
+            'scale_history_size': 30,
+            'scale_min_samples': 6,
+            'scale_stddev_max': 0.025,
         }],
         output='screen',
     )

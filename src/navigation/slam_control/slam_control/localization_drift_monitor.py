@@ -21,6 +21,7 @@ visible even when a later pose-graph optimization pulls the robot back.
 from collections import deque
 import json
 import math
+import statistics
 import time
 from typing import Deque, Dict, Optional, Tuple
 
@@ -32,7 +33,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 
-BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r3.1-generic"
+BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r3.2-generic"
 
 
 def _normalize_angle(angle: float) -> float:
@@ -104,6 +105,8 @@ class LocalizationDriftMonitor(Node):
             'map_to_odom_topic', '/cartographer/map_to_published_pose')
         self.declare_parameter(
             'diagnostics_topic', '/localization_drift_diagnostics')
+        self.declare_parameter(
+            'event_topic', '/localization_drift_event')
         self.declare_parameter('diagnostic_period_sec', 1.0)
         self.declare_parameter('window_sec', 5.0)
         self.declare_parameter('max_stream_age_sec', 0.6)
@@ -118,6 +121,9 @@ class LocalizationDriftMonitor(Node):
         self.declare_parameter('imu_vs_odom_warn_yaw_rad', 0.08)
         self.declare_parameter('event_log_throttle_sec', 2.0)
         self.declare_parameter('history_sec', 30.0)
+        self.declare_parameter('scale_history_size', 30)
+        self.declare_parameter('scale_min_samples', 6)
+        self.declare_parameter('scale_stddev_max', 0.025)
 
         gp = self.get_parameter
         self._window = float(gp('window_sec').value)
@@ -133,6 +139,10 @@ class LocalizationDriftMonitor(Node):
         self._imu_odom_yaw_warn = float(gp('imu_vs_odom_warn_yaw_rad').value)
         self._event_throttle = float(gp('event_log_throttle_sec').value)
         self._history_sec = max(self._window + 2.0, float(gp('history_sec').value))
+        self._scale_min_samples = max(3, int(gp('scale_min_samples').value))
+        self._scale_stddev_max = max(0.001, float(gp('scale_stddev_max').value))
+        scale_history_size = max(self._scale_min_samples, int(
+            gp('scale_history_size').value))
 
         self._local: Deque[Tuple[float, Tuple[float, float, float], str]] = deque()
         self._odom: Deque[Tuple[float, Tuple[float, float, float]]] = deque()
@@ -156,9 +166,14 @@ class LocalizationDriftMonitor(Node):
         self._last_global_step_m = 0.0
         self._last_global_step_yaw = 0.0
         self._last_global_step_dt = 0.0
+        self._last_global_step_time: Optional[float] = None
+        self._pending_global_events: Deque[Dict] = deque(maxlen=20)
+        self._scale_samples: Deque[float] = deque(maxlen=scale_history_size)
 
         self._pub = self.create_publisher(
             String, str(gp('diagnostics_topic').value), 10)
+        self._event_pub = self.create_publisher(
+            String, str(gp('event_topic').value), 10)
         self.create_subscription(
             Odometry, str(gp('wheel_odom_topic').value),
             self._on_wheel, qos_profile_sensor_data)
@@ -184,7 +199,7 @@ class LocalizationDriftMonitor(Node):
             f'Localization drift monitor {BUILD_ID}: window={self._window:.1f}s, '
             f'global_warn={self._global_warn:.2f}m, '
             f'local_vs_odom_warn={self._local_odom_warn:.2f}m, '
-            f'hotspots={list(self._hotspots.keys())}')
+            f'event_context={self._window:.1f}s, route_agnostic=true')
 
     def _now_sec(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -205,6 +220,8 @@ class LocalizationDriftMonitor(Node):
                 f'LOCALIZATION_TRAJECTORY_RESET old={self._last_local_frame} new={frame}; '
                 'resetting local-SLAM comparison baseline')
             self._local.clear()
+            self._scale_samples.clear()
+            self._pending_global_events.clear()
         self._last_local_frame = frame
         self._local.append((t, _pose_from_odom(msg), frame))
         self._trim(now)
@@ -261,10 +278,19 @@ class LocalizationDriftMonitor(Node):
                 self._last_global_step_m = trans
                 self._last_global_step_yaw = yaw
                 self._last_global_step_dt = dt
+                self._last_global_step_time = t
                 if trans >= self._global_warn or yaw >= self._global_yaw_warn:
                     level = ('GLOBAL_CORRECTION_CRITICAL'
                              if trans >= self._global_critical
                              else 'GLOBAL_CORRECTION_WARN')
+                    event = {
+                        'classification': level,
+                        'stamp': t,
+                        'step_m': trans,
+                        'step_yaw_rad': yaw,
+                        'dt_sec': dt,
+                    }
+                    self._pending_global_events.append(event)
                     self._event(
                         level,
                         f'map->odom step={trans:.3f}m/{yaw:.3f}rad '
@@ -482,12 +508,31 @@ class LocalizationDriftMonitor(Node):
                         'local_over_odom': round(scale, 5),
                         'deviation_pct': round((scale - 1.0) * 100.0, 3),
                     }
+                    if 0.70 <= scale <= 1.30:
+                        self._scale_samples.append(scale)
                     if 0.70 <= scale <= 1.30 and abs(scale - 1.0) >= 0.03:
                         classifications.append('ODOM_SCALE_CANDIDATE')
                         self._event(
                             'ODOM_SCALE_CANDIDATE',
                             f'local/odom straight scale={scale:.4f} '
                             f'({(scale - 1.0) * 100.0:+.2f}%)')
+
+        if len(self._scale_samples) >= self._scale_min_samples:
+            scale_median = statistics.median(self._scale_samples)
+            scale_stddev = statistics.pstdev(self._scale_samples)
+            status['straight_scale_history'] = {
+                'samples': len(self._scale_samples),
+                'median': round(scale_median, 5),
+                'stddev': round(scale_stddev, 5),
+                'deviation_pct': round((scale_median - 1.0) * 100.0, 3),
+            }
+            if (abs(scale_median - 1.0) >= 0.03 and
+                    scale_stddev <= self._scale_stddev_max):
+                classifications.append('ODOM_SCALE_PERSISTENT_CANDIDATE')
+                self._event(
+                    'ODOM_SCALE_PERSISTENT_CANDIDATE',
+                    f'median={scale_median:.4f} stddev={scale_stddev:.4f} '
+                    f'samples={len(self._scale_samples)}; diagnostic_only=true')
 
         if self._cartographer_pose and self._map_odom and self._odom:
             if (abs(self._map_odom[-1][0] - self._odom[-1][0]) <= self._max_age and
@@ -514,6 +559,16 @@ class LocalizationDriftMonitor(Node):
                 'yaw': round(map_base[2], 5),
             }
 
+        if self._last_global_step_time is not None:
+            global_event_age = max(0.0, now - self._last_global_step_time)
+            status['last_global_correction_age_sec'] = round(global_event_age, 4)
+            if global_event_age <= max(2.0, 2.0 * self._last_global_step_dt):
+                if self._last_global_step_m >= self._global_critical:
+                    classifications.append('GLOBAL_CORRECTION_CRITICAL')
+                elif (self._last_global_step_m >= self._global_warn or
+                      self._last_global_step_yaw >= self._global_yaw_warn):
+                    classifications.append('GLOBAL_CORRECTION_WARN')
+
         status['classification'] = sorted(set(classifications)) or ['OK']
         critical_labels = {
             'GLOBAL_CORRECTION_CRITICAL',
@@ -525,6 +580,33 @@ class LocalizationDriftMonitor(Node):
             status['pose_health'] = 'GOOD'
         else:
             status['pose_health'] = 'DEGRADED'
+        # A global correction is the moment when retrospective context is most
+        # useful. Publish one compact snapshot containing the preceding rolling
+        # window so field logs can tell whether wheel/EKF or raw local SLAM
+        # diverged first. This remains diagnostic-only and never feeds control.
+        while self._pending_global_events:
+            event = self._pending_global_events.popleft()
+            snapshot = {
+                'build_id': BUILD_ID,
+                'event': event,
+                'context_window_sec': self._window,
+                'pose_health': status['pose_health'],
+                'classification': status['classification'],
+            }
+            for key in (
+                    'wheel_vs_odom', 'odom_motion', 'local_slam_motion',
+                    'local_vs_odom', 'imu_vs_odom', 'map_to_odom',
+                    'straight_scale_estimate', 'straight_scale_history'):
+                if key in status:
+                    snapshot[key] = status[key]
+            event_msg = String()
+            event_msg.data = json.dumps(
+                snapshot, ensure_ascii=False, separators=(',', ':'))
+            self._event_pub.publish(event_msg)
+            self.get_logger().warning(
+                'DRIFT_SNAPSHOT ' + json.dumps(
+                    snapshot, ensure_ascii=False, separators=(',', ':')))
+
         msg = String()
         msg.data = json.dumps(status, ensure_ascii=False, separators=(',', ':'))
         self._pub.publish(msg)

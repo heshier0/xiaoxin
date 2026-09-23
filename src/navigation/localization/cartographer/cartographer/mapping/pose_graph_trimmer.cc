@@ -19,6 +19,7 @@
 #include <set>
 
 #include "glog/logging.h"
+#include "cartographer/transform/transform.h"
 
 namespace cartographer {
 namespace mapping {
@@ -48,6 +49,63 @@ void PureLocalizationTrimmer::Trim(Trimmable* const pose_graph) {
   }
 
   if (submap_ids.size() <= static_cast<std::size_t>(num_submaps_to_keep_)) {
+    return;
+  }
+
+  // Stability gate: compare the optimized global pose of the oldest submap
+  // that would remain after trimming. If that retained window is still being
+  // corrected appreciably, trimming now can remove historical constraints
+  // while the graph has not settled yet. Require several consecutive stable
+  // optimization cycles before retiring another old submap.
+  const SubmapId stability_id =
+      *(submap_ids.end() - num_submaps_to_keep_);
+  const auto optimized_submaps = pose_graph->GetOptimizedSubmapData();
+  if (!optimized_submaps.Contains(stability_id)) {
+    stable_optimization_cycles_ = 0;
+    has_stability_reference_ = false;
+    LOG_EVERY_N(WARNING, 20)
+        << "PureLocalizationTrimmer postponed for trajectory "
+        << trajectory_id_ << ": no optimized pose for retained reference "
+        << stability_id;
+    return;
+  }
+
+  const transform::Rigid3d current_reference_pose =
+      optimized_submaps.at(stability_id).pose;
+  constexpr double kMaxStableTranslationMeters = 0.08;
+  constexpr double kMaxStableRotationRadians = 0.04;
+  constexpr int kRequiredStableOptimizationCycles = 3;
+
+  double stability_translation = 0.;
+  double stability_rotation = 0.;
+  if (!has_stability_reference_ ||
+      stability_reference_submap_ != stability_id) {
+    stability_reference_submap_ = stability_id;
+    stability_reference_pose_ = current_reference_pose;
+    has_stability_reference_ = true;
+    stable_optimization_cycles_ = 0;
+  } else {
+    const transform::Rigid3d correction =
+        stability_reference_pose_.inverse() * current_reference_pose;
+    stability_translation = correction.translation().norm();
+    stability_rotation = transform::GetAngle(correction);
+    stability_reference_pose_ = current_reference_pose;
+    if (stability_translation <= kMaxStableTranslationMeters &&
+        stability_rotation <= kMaxStableRotationRadians) {
+      ++stable_optimization_cycles_;
+    } else {
+      stable_optimization_cycles_ = 0;
+    }
+  }
+
+  if (stable_optimization_cycles_ < kRequiredStableOptimizationCycles) {
+    LOG_EVERY_N(INFO, 10)
+        << "PureLocalizationTrimmer stability gate postpones trajectory "
+        << trajectory_id_ << ": reference=" << stability_id
+        << " correction=" << stability_translation << "m/"
+        << stability_rotation << "rad stable_cycles="
+        << stable_optimization_cycles_ << "/"
+        << kRequiredStableOptimizationCycles;
     return;
   }
 
@@ -124,6 +182,8 @@ void PureLocalizationTrimmer::Trim(Trimmable* const pose_graph) {
             << ", frozen_anchor_submaps=" << frozen_anchor_submaps.size()
             << ")";
   pose_graph->MarkSubmapAsTrimmed(trim_id);
+  stable_optimization_cycles_ = 0;
+  has_stability_reference_ = false;
 }
 
 bool PureLocalizationTrimmer::IsFinished() { return finished_; }

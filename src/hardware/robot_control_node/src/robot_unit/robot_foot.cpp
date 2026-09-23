@@ -11,8 +11,22 @@
 
 namespace unit {
 
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+}
+
 void RobotFoot::init(const FootKinematicsConfig& cfg) {
     cfg_ = cfg;
+    if (cfg_.encoder_counts_per_motor_rev <= 1.0) {
+        std::printf("Invalid encoder_counts_per_motor_rev=%.3f, fallback to 65536\n",
+                    cfg_.encoder_counts_per_motor_rev);
+        cfg_.encoder_counts_per_motor_rev = 65536.0;
+    }
+    std::printf(
+        "RobotFoot kinematics: wheel_diameter=%.4fm wheel_base=%.4fm "
+        "gear_ratio=%.4f encoder_counts_per_motor_rev=%.3f\n",
+        cfg_.wheel_diameter_m, cfg_.wheel_base_m, cfg_.gear_ratio,
+        cfg_.encoder_counts_per_motor_rev);
 }
 
 void RobotFoot::MotorSpeedData::reset() {
@@ -513,9 +527,9 @@ void RobotFoot::deal_upload_value(const std::vector<int16_t>& raw_val) {
         (static_cast<uint64_t>(encoder1_high) << 32) |
         static_cast<uint64_t>(encoder1_low);
     const int64_t encoder1_value = static_cast<int64_t>(encoder1_bits);
-    const double motor1_rev = static_cast<double>(encoder1_value) / cfg_.ENCODER_RESOLUTION;
+    const double motor1_rev = static_cast<double>(encoder1_value) / cfg_.encoder_counts_per_motor_rev;
     const double wheel1_rev = motor1_rev / cfg_.gear_ratio;
-    const double distance1_m = wheel1_rev * cfg_.WHEEL_CIRCUMFERENCE;
+    const double distance1_m = wheel1_rev * (kPi * static_cast<double>(cfg_.wheel_diameter_m));
     foot_state->positions[1] = static_cast<int32_t>(distance1_m * 1000.0);
     foot_state->update_flags[1] |= 0x10;
     
@@ -549,9 +563,9 @@ void RobotFoot::deal_upload_value(const std::vector<int16_t>& raw_val) {
     const int64_t encoder2_value = static_cast<int64_t>(encoder2_bits);
 
     const int64_t encoder2_corrected = -encoder2_value; // 右电机反转
-    const double motor2_rev = static_cast<double>(encoder2_corrected) / cfg_.ENCODER_RESOLUTION;
+    const double motor2_rev = static_cast<double>(encoder2_corrected) / cfg_.encoder_counts_per_motor_rev;
     const double wheel2_rev = motor2_rev / cfg_.gear_ratio;
-    const double distance2_m = wheel2_rev * cfg_.WHEEL_CIRCUMFERENCE;
+    const double distance2_m = wheel2_rev * (kPi * static_cast<double>(cfg_.wheel_diameter_m));
     foot_state->positions[0] = static_cast<int32_t>(distance2_m * 1000.0);
     foot_state->update_flags[0] |= 0x10;
 

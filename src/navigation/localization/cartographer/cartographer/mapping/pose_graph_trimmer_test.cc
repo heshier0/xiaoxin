@@ -55,6 +55,12 @@ TEST(PureLocalizationTrimmerTest, TrimsOneSubmapWhenRecentWindowIsAnchored) {
         PoseGraphInterface::Constraint::INTER_SUBMAP});
   }
 
+  // r3.2 requires the retained localization window to remain stable across
+  // several pose-graph optimizations before an old anchor is retired.
+  trimmer.Trim(&fake_pose_graph);
+  trimmer.Trim(&fake_pose_graph);
+  trimmer.Trim(&fake_pose_graph);
+  EXPECT_TRUE(fake_pose_graph.trimmed_submaps().empty());
   trimmer.Trim(&fake_pose_graph);
 
   const auto trimmed_submaps = fake_pose_graph.trimmed_submaps();
