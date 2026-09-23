@@ -70,8 +70,8 @@ ros2 run tf2_ros static_transform_publisher 0.294 0 0 0 0 3.14159 base_link lase
 # 深度相机见 src/drivers/realsense_bringup
 # ros2 launch realsense_bringup d435i.launch.py
 
-# 二维码充电识别
-ros2 launch charging_docking docking_all.launch.py
+# ArUco 回充检测器和控制器已由 navigation.launch.py 启动
+ros2 topic echo /docking/marker_pose
 
 # 直接发速度
 ros2 topic pub --rate 20 /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0.0, y: 0.0, z: 0.0}, angular: {x: 0.0, y: 0.0, z: 0.1}}'
@@ -155,13 +155,40 @@ ros2 run rmw_zenoh_cpp rmw_zenohd
 定位/建图模式在线切换，地图切换，通过切换mappling.launch和localization.launch（切换时重启cartograhper_node）实现
 
 ## 充电对接 auto_docking_node.py
+
+`camera_lower` 的深度点云继续供 Nav2 避障使用；ArUco 节点只共享彩色图像，且只在回充视觉阶段处理帧。
+
 ```shell
-# 开始充电
-ros2 service call /start_docking std_srvs/srv/Empty {}
+# 构建
+cd $ROBOT_XIAOXIN_WS
+colcon build --packages-select slam_control robot_server --merge-install
+source install/setup.bash
+
+# 检查相机话题和 TF
+ros2 topic hz /camera_lower/camera_lower/color/image_raw
+ros2 topic echo /camera_lower/camera_lower/color/camera_info --once
+ros2 run tf2_ros tf2_echo base_link camera_lower_color_optical_frame
+
+# 无运动标定：临时允许空闲状态识别
+ros2 param set /aruco_detector detect_while_idle true
+ros2 topic echo /docking/marker_pose
+
+# 首次使用必须先标定 config/docking.yaml，并确认 calibration_confirmed=true
+# 正常回充由 /go_home 接口先调用 Nav2 到预停靠点，再自动进入视觉阶段
+# 单独调试近距离视觉阶段
+ros2 service call /auto_dock/start std_srvs/srv/Trigger '{}'
+# 取消回充
+ros2 service call /auto_dock/cancel std_srvs/srv/Trigger '{}'
 # 离开充电桩
-ros2 service call /leave_charger std_srvs/srv/Empty {}
-# 提供/docking/status查询对接状态
+ros2 service call /auto_dock/leave std_srvs/srv/Trigger '{}'
+# 查询详细状态和视觉测量
+ros2 topic echo /auto_dock/state
+ros2 topic echo /docking/marker_pose
+ros2 topic echo /docking/aruco_reprojection_error
 ```
+
+前置相机方案先面对码完成视觉对准，再原地转身并限距倒车。必须实测
+`target_marker_x_m` 和 `blind_reverse_distance_m`；未确认标定时控制器会拒绝运动。
 
 ## 其它说明
   日志放在/home/user/ros_log中

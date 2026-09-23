@@ -16,7 +16,7 @@ from flask_cors import CORS
 import math
 import rclpy
 from rclpy.node import Node
-from std_srvs.srv import Empty
+from std_srvs.srv import Trigger
 from std_msgs.msg import Bool, String
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
@@ -66,6 +66,10 @@ NAVIGATION_DEBUG_BAG_TOPICS = [
     "/task_goal", "/map", "/depth_obstacles/points",
     "/depth_obstacle_filter/status", "/bypass_events",
     "/cartographer/relocalization_status",
+    "/camera_lower/camera_lower/color/image_raw",
+    "/camera_lower/camera_lower/color/camera_info",
+    "/docking/marker_pose", "/docking/aruco_reprojection_error",
+    "/auto_dock/state", "/charging_contact", "/battery_state", "/alarm_state",
     "/parameter_events",
 ]
 RAW_DEPTH_DEBUG_BAG_TOPICS = [
@@ -272,8 +276,8 @@ if DIRECT_CMD_TOPIC in {"cmd_vel_nav", "/cmd_vel_nav"}:
 DOCK_DIRECT_CMD_TOPIC = os.environ.get("ROBOT_DOCK_DIRECT_CMD_TOPIC", "/cmd_vel")
 POST_GOAL_REFINE_ENABLED = _env_flag("ROBOT_POST_GOAL_REFINE_ENABLED", "true")
 STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "true")
-STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"))
-STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"))
+STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "0.050"))
+STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "0.026"))
 BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC", "30.0"))
 BOOT_INITIAL_POSE_SETTLE_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SETTLE_SEC", "3.0"))
 STARTUP_LOCALIZATION_CONFIG = os.environ.get(
@@ -324,35 +328,17 @@ QUEUE_ODOM_MAP_FUSION_MIN_TRAVEL_M = float(
     os.environ.get("ROBOT_QUEUE_ODOM_MAP_FUSION_MIN_TRAVEL_M", "2.0"))
 QUEUE_ODOM_MAP_FUSION_COOLDOWN_SEC = float(
     os.environ.get("ROBOT_QUEUE_ODOM_MAP_FUSION_COOLDOWN_SEC", "4.0"))
-HOME_DOCK_POSITION_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_POSITION_TOLERANCE", "0.18"))
-HOME_DOCK_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_YAW_TOLERANCE", "0.10"))
-HOME_DOCK_LATERAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LATERAL_TOLERANCE", "0.06"))
-HOME_DOCK_LONGITUDINAL_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_LONGITUDINAL_TOLERANCE", "0.18"))
-HOME_DOCK_REFINE_ATTEMPTS = int(os.environ.get("ROBOT_HOME_DOCK_REFINE_ATTEMPTS", "3"))
-HOME_DOCK_REFINE_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_REFINE_TIMEOUT", "30.0"))
-HOME_DOCK_DIRECT_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_TIMEOUT", "12.0"))
-HOME_DOCK_DIRECT_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MIN_SPEED", "0.035"))
-HOME_DOCK_DIRECT_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MAX_SPEED", "0.18"))
+HOME_DOCK_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_YAW_TOLERANCE", "0.15"))
+HOME_DOCK_DIRECT_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_TIMEOUT", "20.0"))
+HOME_DOCK_DIRECT_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MIN_SPEED", "0.06"))
+HOME_DOCK_DIRECT_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_ALIGN_MAX_SPEED", "0.24"))
 HOME_DOCK_DIRECT_CONTROL_RADIUS = float(os.environ.get("ROBOT_HOME_DOCK_DIRECT_CONTROL_RADIUS", "1.20"))
-HOME_DOCK_BACK_IN_STANDOFF = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_STANDOFF", "0.45"))
-HOME_DOCK_BACK_IN_STANDOFF_TOLERANCE = float(
-    os.environ.get("ROBOT_HOME_DOCK_BACK_IN_STANDOFF_TOLERANCE", "0.05"))
-HOME_DOCK_BACK_IN_Y_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_TOLERANCE", "0.035"))
-HOME_DOCK_BACK_IN_Y_RETRIM_TOLERANCE = float(
-    os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_RETRIM_TOLERANCE", "0.050"))
-HOME_DOCK_BACK_IN_Y_DIRECT_STEP = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_DIRECT_STEP", "0.025"))
-HOME_DOCK_BACK_IN_Y_DIRECT_MAX = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y_DIRECT_MAX", "0.35"))
-HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS = int(
-    os.environ.get("ROBOT_HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS", "25"))
 HOME_DOCK_APPROACH_ENABLED = _env_flag("ROBOT_HOME_DOCK_APPROACH_ENABLED", "true")
-HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "0.80"))
+HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "1.10"))
 HOME_DOCK_APPROACH_RETRIES = int(os.environ.get("ROBOT_HOME_DOCK_APPROACH_RETRIES", "2"))
 HOME_DOCK_APPROACH_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_TIMEOUT", "90.0"))
-HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "60.0"))
-HOME_DOCK_BACK_IN_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_YAW_TOLERANCE", "0.05"))
-HOME_DOCK_BACK_IN_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_TIMEOUT", "30.0"))
-HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED", "0.025"))
-HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED", "0.12"))
+HOME_DOCK_STAGING_ACCEPT_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_STAGING_ACCEPT_DISTANCE", "0.45"))
+HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "90.0"))
 GO_HOME_BEHAVIOR_TREE = os.environ.get(
     "ROBOT_GO_HOME_BEHAVIOR_TREE",
     _default_go_home_behavior_tree())
@@ -371,17 +357,16 @@ DOCK_CLEARANCE_MAX_DISTANCE = float(os.environ.get(
     "ROBOT_DOCK_CLEARANCE_MAX_DISTANCE", "0.45"))
 
 class DockingClient:
-    """负责与 auto_docking_node 通信的 ROS2 客户端"""
+    """负责与 ArUco 回充控制器通信的 ROS 2 客户端。"""
     def __init__(self, node_name='docking_client'):
         self.node = Node(node_name)
         self.last_status = None
         self._lock = threading.Lock()
 
-        # 订阅对接节点的状态
-        self.node.create_subscription(String, '/docking/status', self._status_cb, 10)
-        self.start_client = self.node.create_client(Empty, '/start_docking')
-        self.start_aligned_client = self.node.create_client(Empty, '/start_docking_aligned')
-        self.leave_client = self.node.create_client(Empty, '/leave_charger')
+        self.node.create_subscription(String, '/auto_dock/state', self._status_cb, 10)
+        self.start_client = self.node.create_client(Trigger, '/auto_dock/start')
+        self.cancel_client = self.node.create_client(Trigger, '/auto_dock/cancel')
+        self.leave_client = self.node.create_client(Trigger, '/auto_dock/leave')
 
     def _status_cb(self, msg: String):
         with self._lock:
@@ -391,26 +376,25 @@ class DockingClient:
         with self._lock:
             return self.last_status
 
-    def start_docking(self, timeout=10.0):
-        if not self.start_client.wait_for_service(timeout_sec=2.0):
+    @staticmethod
+    def _call(client, timeout):
+        if not client.wait_for_service(timeout_sec=min(2.0, timeout)):
             return False
-        req = Empty.Request()
-        fut = self.start_client.call_async(req)
-        return True # 异步触发成功
+        future = client.call_async(Trigger.Request())
+        deadline = time.monotonic() + timeout
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        result = future.result() if future.done() else None
+        return bool(result and result.success)
 
-    def start_docking_aligned(self, timeout=10.0):
-        if not self.start_aligned_client.wait_for_service(timeout_sec=2.0):
-            return False
-        req = Empty.Request()
-        self.start_aligned_client.call_async(req)
-        return True
+    def start_docking(self, timeout=10.0):
+        return self._call(self.start_client, timeout)
+
+    def cancel_docking(self, timeout=3.0):
+        return self._call(self.cancel_client, timeout)
 
     def leave_charger(self, timeout=10.0):
-        if not self.leave_client.wait_for_service(timeout_sec=2.0):
-            return False
-        req = Empty.Request()
-        self.leave_client.call_async(req)
-        return True
+        return self._call(self.leave_client, timeout)
 
 class NavigationServer:
     def __init__(self, host='0.0.0.0', port=2333, debug=False):
@@ -688,34 +672,17 @@ class NavigationServer:
         self._wheel_odom_lock = threading.Lock()
         self._latest_wheel_odom = None
         self._last_odom_map_fusion_time = 0.0
-        self.home_dock_position_tolerance = HOME_DOCK_POSITION_TOLERANCE
         self.home_dock_yaw_tolerance = HOME_DOCK_YAW_TOLERANCE
-        self.home_dock_lateral_tolerance = HOME_DOCK_LATERAL_TOLERANCE
-        self.home_dock_longitudinal_tolerance = HOME_DOCK_LONGITUDINAL_TOLERANCE
-        self.home_dock_refine_attempts = max(0, HOME_DOCK_REFINE_ATTEMPTS)
-        self.home_dock_refine_timeout = HOME_DOCK_REFINE_TIMEOUT
         self.home_dock_direct_align_timeout = HOME_DOCK_DIRECT_ALIGN_TIMEOUT
         self.home_dock_direct_align_min_speed = HOME_DOCK_DIRECT_ALIGN_MIN_SPEED
         self.home_dock_direct_align_max_speed = HOME_DOCK_DIRECT_ALIGN_MAX_SPEED
         self.home_dock_direct_control_radius = max(0.05, HOME_DOCK_DIRECT_CONTROL_RADIUS)
-        self.home_dock_back_in_standoff = max(0.05, HOME_DOCK_BACK_IN_STANDOFF)
-        self.home_dock_back_in_standoff_tolerance = max(0.01, HOME_DOCK_BACK_IN_STANDOFF_TOLERANCE)
-        self.home_dock_back_in_y_tolerance = max(0.005, HOME_DOCK_BACK_IN_Y_TOLERANCE)
-        self.home_dock_back_in_y_retrim_tolerance = max(
-            self.home_dock_back_in_y_tolerance,
-            HOME_DOCK_BACK_IN_Y_RETRIM_TOLERANCE)
-        self.home_dock_back_in_y_direct_step = max(0.005, HOME_DOCK_BACK_IN_Y_DIRECT_STEP)
-        self.home_dock_back_in_y_direct_max = max(0.02, HOME_DOCK_BACK_IN_Y_DIRECT_MAX)
-        self.home_dock_back_in_line_align_attempts = max(1, HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS)
         self.home_dock_approach_enabled = HOME_DOCK_APPROACH_ENABLED
         self.home_dock_approach_distance = HOME_DOCK_APPROACH_DISTANCE
         self.home_dock_approach_retries = max(0, HOME_DOCK_APPROACH_RETRIES)
         self.home_dock_approach_timeout = HOME_DOCK_APPROACH_TIMEOUT
+        self.home_dock_staging_accept_distance = HOME_DOCK_STAGING_ACCEPT_DISTANCE
         self.home_dock_final_timeout = HOME_DOCK_FINAL_TIMEOUT
-        self.home_dock_back_in_yaw_tolerance = HOME_DOCK_BACK_IN_YAW_TOLERANCE
-        self.home_dock_back_in_align_timeout = HOME_DOCK_BACK_IN_ALIGN_TIMEOUT
-        self.home_dock_back_in_align_min_speed = HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED
-        self.home_dock_back_in_align_max_speed = HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED
         self.go_home_behavior_tree = GO_HOME_BEHAVIOR_TREE
         logger.info("Go-home behavior tree: %s", self.go_home_behavior_tree or "<Nav2 default>")
         self._last_pose_health_sample = None
@@ -1813,6 +1780,8 @@ class NavigationServer:
     def _setup_motion_state_subscriptions(self):
         self.navigator.create_subscription(Twist, '/cmd_vel', self._cmd_vel_callback, 10)
         self.navigator.create_subscription(String, '/alarm_state', self._alarm_state_callback, 10)
+        self.navigator.create_subscription(
+            Bool, '/auto_dock/request', self._auto_dock_request_callback, 10)
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         wheel_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.navigator.create_subscription(
@@ -1835,6 +1804,20 @@ class NavigationServer:
                 10
             )
         logger.info("Subscribed to motion/action topics for robot state synthesis")
+
+    def _auto_dock_request_callback(self, msg):
+        """把低电量请求接入现有 Nav2 回家任务，避免近距节点越权控制导航。"""
+        if not bool(msg.data) or not hasattr(self, 'task_manager'):
+            return
+        if not self.task_manager.request_allowed():
+            logger.info("Ignoring low-battery auto-dock request while robot is busy")
+            return
+        home_pose = self._load_home_pose_from_current_map()
+        if not home_pose:
+            logger.error("Low-battery auto-dock request failed: current map has no tag_0")
+            return
+        if self.task_manager.start_go_home(home_pose):
+            logger.warning("Low battery triggered automatic return to tag_0")
 
     def _setup_scan_subscription(self):
         from rclpy.qos import qos_profile_sensor_data
@@ -2339,7 +2322,12 @@ class NavigationServer:
         if internal == RobotState.CANCELLING:
             return RobotState.CANCELLING
 
-        if internal == RobotState.DOCKING or docking_status in {"APPROACHING", "ROTATING", "DOCKING"}:
+        if internal == RobotState.DOCKING or docking_status in {
+            "SEARCH_ARUCO", "VISUAL_APPROACH", "ODOM_APPROACH",
+            "TURN_TO_DOCK",
+            "BACK_IN_CONTACT", "CONTACT_CREEP", "RETRY_FORWARD",
+            "TURN_TO_MARKER",
+        }:
             return RobotState.DOCKING
 
         if internal == RobotState.LEAVING_CHARGER or docking_status == "LEAVE_CHARGER":
@@ -3958,18 +3946,10 @@ class NavigationServer:
         return self.task_manager._direct_align_yaw(*args, **kwargs)
     def _direct_forward(self, *args, **kwargs):
         return self.task_manager._direct_forward(*args, **kwargs)
-    def _direct_align_home_yaw(self, *args, **kwargs):
-        return self.task_manager._direct_align_home_yaw(*args, **kwargs)
-    def _direct_align_home_back_in_yaw(self, *args, **kwargs):
-        return self.task_manager._direct_align_home_back_in_yaw(*args, **kwargs)
-    def _home_dock_pose_error(self, *args, **kwargs):
-        return self.task_manager._home_dock_pose_error(*args, **kwargs)
     def _home_dock_approach_pose(self, *args, **kwargs):
         return self.task_manager._home_dock_approach_pose(*args, **kwargs)
     def _prepare_home_docking_pose(self, *args, **kwargs):
         return self.task_manager._prepare_home_docking_pose(*args, **kwargs)
-    def _ensure_home_docking_pose(self, *args, **kwargs):
-        return self.task_manager._ensure_home_docking_pose(*args, **kwargs)
     def _maybe_refine_queue_segment_pose(self, *args, **kwargs):
         return self.task_manager._maybe_refine_queue_segment_pose(*args, **kwargs)
     def _wait_queue_segment_idle(self, *args, **kwargs):

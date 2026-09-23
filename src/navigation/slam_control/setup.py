@@ -46,6 +46,7 @@ setup(
             'slam_control_node = slam_control.slam_control_node:main',
             'fake_localizition_node = slam_control.fake_localizition_node:main',
             'auto_docking_node = slam_control.auto_docking_node:main',
+            'aruco_detector = slam_control.aruco_detector:main',
             'wheel_odom_from_foot = slam_control.wheel_odom_from_foot:main',
             'imu_gyro_bias_filter = slam_control.imu_gyro_bias_filter:main',
             'rotation_safety_filter = slam_control.rotation_safety_filter:main',

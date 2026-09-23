@@ -311,6 +311,10 @@ def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
         "/task_goal", "/map", "/depth_obstacles/points",
         "/depth_obstacle_filter/status", "/bypass_events",
         "/cartographer/relocalization_status",
+        "/camera_lower/camera_lower/color/image_raw",
+        "/camera_lower/camera_lower/color/camera_info",
+        "/docking/marker_pose", "/docking/aruco_reprojection_error",
+        "/auto_dock/state", "/charging_contact", "/battery_state", "/alarm_state",
         "/parameter_events",
     ]
 
