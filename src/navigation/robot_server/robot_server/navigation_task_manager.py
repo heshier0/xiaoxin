@@ -2344,7 +2344,10 @@ class NavigationTaskManager:
                         f"Queue segment {idx}/{total} escape")
 
             if not recovery_ok:
-                self.navigator.clearAllCostmaps()
+                # Preserve the global obstacle layer.  Clearing both costmaps
+                # here erased the person/obstacle that the global planner
+                # needed in order to route around a blockage.
+                self.navigator.clearLocalCostmap()
                 time.sleep(0.2)
                 spin_delta, spin_reason = self._queue_recovery_spin_delta(recovery_count)
             else:
@@ -2371,7 +2374,10 @@ class NavigationTaskManager:
 
             with self._scan_lock:
                 previous_scan_generation = getattr(self, '_scan_generation', 0)
-            self.navigator.clearAllCostmaps()
+            # Keep the global costmap obstacle evidence across bounded stuck
+            # recovery.  Planner-specific failures still own the decision to
+            # clear the global costmap.
+            self.navigator.clearLocalCostmap()
             if recovery_ok and not self._wait_for_new_queue_scan(previous_scan_generation):
                 logger.error(
                     "Queue segment %d/%d recovery succeeded but no fresh scan arrived after clearing.",

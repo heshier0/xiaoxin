@@ -91,7 +91,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260924-noqr-r3.5-dock-startup-fix"
+NAVIGATION_BUILD_ID = "xiaoxin-stabilization-20260924-noqr-r3.6"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -197,9 +197,12 @@ POST_GOAL_SELF_LOCALIZATION_MIN_SCORE = float(os.environ.get("ROBOT_POST_GOAL_SE
 POST_GOAL_SELF_LOCALIZATION_NONTRIVIAL_MIN_SCORE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NONTRIVIAL_MIN_SCORE", "0.65"))
 POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_DISTANCE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_DISTANCE", "0.50"))
 POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW", "0.30"))
-MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE", "0.58"))
-MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE", "0.65"))
-MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW", "0.35"))
+MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE", "0.52"))
+MANUAL_RELOCALIZATION_STRICT_SCORE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_STRICT_SCORE", "0.60"))
+MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE", "1.00"))
+MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW = float(os.environ.get("ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW", "0.70"))
+SOFT_DRIFT_GRACE_SEC = float(os.environ.get("ROBOT_SOFT_DRIFT_GRACE_SEC", "2.0"))
+SOFT_DRIFT_HEALTHY_SAMPLES = int(os.environ.get("ROBOT_SOFT_DRIFT_HEALTHY_SAMPLES", "2"))
 POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT", "0.03"))
 POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE", "0.08"))
 POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW", "0.05"))
@@ -631,10 +634,15 @@ class NavigationServer:
             0.0, POST_GOAL_SELF_LOCALIZATION_MAX_CORRECTION_YAW)
         self.manual_relocalization_min_candidate_score = max(
             0.0, MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE)
+        self.manual_relocalization_strict_score = max(
+            self.manual_relocalization_min_candidate_score,
+            MANUAL_RELOCALIZATION_STRICT_SCORE)
+        self.soft_drift_grace_sec = max(0.0, SOFT_DRIFT_GRACE_SEC)
+        self.soft_drift_healthy_samples = max(1, SOFT_DRIFT_HEALTHY_SAMPLES)
         self.manual_relocalization_max_correction_distance = min(
-            0.65, max(0.0, MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE))
+            1.50, max(0.0, MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE))
         self.manual_relocalization_max_correction_yaw = min(
-            0.35,
+            0.80,
             max(0.0, MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW))
         self.post_goal_self_localization_min_score_improvement = max(
             0.0, POST_GOAL_SELF_LOCALIZATION_MIN_SCORE_IMPROVEMENT)
@@ -3435,19 +3443,31 @@ class NavigationServer:
             self.post_goal_self_localization_negligible_yaw)
 
     def _manual_relocalization_candidate_ok(self, status):
-        """Allow a low-score candidate only inside the operator tolerance."""
+        """Accept a coarse manual candidate for a strict second-pass check.
+
+        The operator click is only a search center.  A candidate may be rejected
+        by Cartographer's one-shot safety gate and still be useful when it
+        clearly improves scan alignment and remains inside the bounded local
+        search window.  The candidate is never committed here; it must pass an
+        independent strict re-seed below.
+        """
         try:
             score = float(status['score'])
         except (KeyError, TypeError, ValueError):
             return False
-        return (
-            status.get('matched') is True
-            and status.get('accepted') is False
-            and status.get('reason') == 'safety_gate'
-            and math.isfinite(score)
-            and score >= self.manual_relocalization_min_candidate_score
-            and self._manual_relocalization_within_tolerance(status)
-        )
+        if not (math.isfinite(score) and score >= self.manual_relocalization_min_candidate_score):
+            return False
+        if status.get('matched') is not True:
+            return False
+        if status.get('accepted') is True:
+            return self._manual_relocalization_within_tolerance(status)
+        if status.get('reason') != 'safety_gate':
+            return False
+        # For a manual map click, the first pass is intentionally coarse.
+        # Do not require score improvement relative to the clicked seed: in
+        # repetitive corridors origin_score may already be high.  Safety comes
+        # from the independent strict re-seed, not from a cliff threshold here.
+        return self._manual_relocalization_within_tolerance(status)
 
     def _manual_relocalization_within_tolerance(self, status):
         try:
@@ -3485,15 +3505,13 @@ class NavigationServer:
         )
 
     def _manual_relocalization_recheck_ok(self, status, requested_pose):
-        """Confirm the same coarse candidate on a second independent scan."""
-        if (
-                status.get('matched') is not True
-                or status.get('accepted') is not False
-                or status.get('reason') != 'safety_gate'):
+        """Strictly confirm a coarse candidate on an independent re-seed."""
+        if status.get('matched') is not True:
+            return False
+        if status.get('accepted') is False and status.get('reason') != 'safety_gate':
             return False
         try:
             score = float(status['score'])
-            origin_score = float(status['origin_score'])
             local_correction_distance = float(status['correction_distance'])
             local_correction_yaw = float(status['correction_yaw'])
             matched_pose = self._matched_pose_from_status(status)
@@ -3502,10 +3520,8 @@ class NavigationServer:
         return (
             matched_pose is not None
             and all(math.isfinite(value) for value in (
-                score, origin_score, local_correction_distance,
-                local_correction_yaw))
-            and score >= self.manual_relocalization_min_candidate_score
-            and origin_score >= self.manual_relocalization_min_candidate_score
+                score, local_correction_distance, local_correction_yaw))
+            and score >= self.manual_relocalization_strict_score
             and 0.0 <= local_correction_distance <=
             self.post_goal_self_localization_negligible_distance
             and 0.0 <= local_correction_yaw <=
@@ -4148,17 +4164,48 @@ class NavigationServer:
         if ok:
             return True
 
+        # Drift-monitor CRITICAL samples are often one pose-graph correction
+        # that settles within ~1 s.  Do not turn a recoverable correction into
+        # a failed queue/go-home attempt.  Hard TF/pose failures still cancel
+        # immediately; soft drift gets a short grace window first.
+        base_ok, base_reason = self._check_pose_health()
+        soft_drift = (
+            base_ok and
+            str(reason).startswith('localization drift monitor critical:')
+        )
+        if soft_drift and self.soft_drift_grace_sec > 0.0:
+            logger.warning(
+                "%s: transient localization correction observed: %s; "
+                "holding the current Nav2 action for up to %.1fs before escalation",
+                context, reason, self.soft_drift_grace_sec)
+            interval = 0.25
+            checks = max(1, int(math.ceil(self.soft_drift_grace_sec / interval)))
+            healthy_samples = 0
+            for _ in range(checks):
+                time.sleep(interval)
+                base_ok, base_reason = self._check_pose_health()
+                drift_ok, drift_reason = self._localization_drift_health()
+                if base_ok and drift_ok:
+                    healthy_samples += 1
+                    if healthy_samples >= self.soft_drift_healthy_samples:
+                        logger.info(
+                            "%s: localization correction settled without canceling Nav2",
+                            context)
+                        return True
+                else:
+                    healthy_samples = 0
+                    if not base_ok:
+                        reason = base_reason
+                        break
+                    reason = drift_reason
+
         msg = f"{context}: {reason}"
         self.navigator.cancelTask()
         self._mark_pose_untrusted(msg)
         logger.warning(
-            "Navigation cancelled because localization is unhealthy: %s; "
+            "Navigation cancelled because localization remained unhealthy: %s; "
             "waiting for pose to settle before retry", msg)
 
-        # A pose-graph/local-SLAM correction invalidates the plan and the
-        # robot footprint already stored in both costmaps.  Do not immediately
-        # dispatch the same goal against stale costmaps (this produced
-        # 'Starting point in lethal space' in the 2026-09-22 logs).
         healthy_samples = 0
         last_reason = reason
         for _ in range(8):
@@ -4168,17 +4215,15 @@ class NavigationServer:
                 healthy_samples += 1
                 if healthy_samples >= 3:
                     try:
-                        self.navigator.clearAllCostmaps()
+                        self.navigator.clearLocalCostmap()
                     except Exception as error:
                         logger.warning(
-                            "Failed to clear costmaps after pose correction: %s", error)
+                            "Failed to clear local costmap after pose correction: %s", error)
                     self._mark_pose_trusted(
                         f"{context}: pose stabilized after correction")
                     logger.warning(
                         "%s: pose stabilized after correction; current Nav2 "
                         "attempt remains canceled and may be retried", context)
-                    # False tells the current wait loop to end this Nav2
-                    # attempt; its outer retry loop will dispatch a fresh plan.
                     return False
             else:
                 healthy_samples = 0

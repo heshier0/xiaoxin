@@ -333,9 +333,10 @@ class FakeServer:
         self.post_goal_self_localization_max_correction_yaw = 0.30
         self.post_goal_self_localization_negligible_distance = 0.08
         self.post_goal_self_localization_negligible_yaw = 0.05
-        self.manual_relocalization_min_candidate_score = 0.58
-        self.manual_relocalization_max_correction_distance = 0.65
-        self.manual_relocalization_max_correction_yaw = 0.35
+        self.manual_relocalization_min_candidate_score = 0.52
+        self.manual_relocalization_strict_score = 0.60
+        self.manual_relocalization_max_correction_distance = 1.00
+        self.manual_relocalization_max_correction_yaw = 0.70
         self.manual_relocalization_updates = []
 
     def _get_localization_status(self):
@@ -706,16 +707,17 @@ def test_manual_map_click_uses_tightened_relocalization_tolerances():
         'matched': True,
         'accepted': False,
         'reason': 'safety_gate',
-        'score': 0.58,
-        'origin_score': 0.62,
-        'correction_distance': 0.65,
-        'correction_yaw': 0.35,
+        'score': 0.56,
+        'origin_score': 0.45,
+        'correction_distance': 0.90,
+        'correction_yaw': 0.60,
     }
 
     assert candidate_ok(candidate)
-    assert not candidate_ok({**candidate, 'correction_distance': 0.651})
-    assert not candidate_ok({**candidate, 'correction_yaw': 0.351})
-    assert not candidate_ok({**candidate, 'score': 0.579})
+    assert not candidate_ok({**candidate, 'correction_distance': 1.001})
+    assert not candidate_ok({**candidate, 'correction_yaw': 0.701})
+    assert not candidate_ok({**candidate, 'score': 0.519})
+    assert candidate_ok({**candidate, 'origin_score': 0.90})
     assert not candidate_ok({**candidate, 'matched': False})
 
 
@@ -739,19 +741,19 @@ def test_manual_coarse_recheck_confirms_candidate_on_a_second_scan():
     }
 
     assert recheck_ok(status, (1.0, 2.0, 0.0))
-    assert not recheck_ok({**status, 'score': 0.579}, (1.0, 2.0, 0.0))
-    assert not recheck_ok({**status, 'origin_score': 0.579}, (1.0, 2.0, 0.0))
-    assert not recheck_ok({**status, 'accepted': True}, (1.0, 2.0, 0.0))
+    assert not recheck_ok({**status, 'score': 0.599}, (1.0, 2.0, 0.0))
+    assert recheck_ok({**status, 'origin_score': 0.20}, (1.0, 2.0, 0.0))
+    assert recheck_ok({**status, 'accepted': True}, (1.0, 2.0, 0.0))
     assert not recheck_ok({
         **status, 'correction_distance': 0.081}, (1.0, 2.0, 0.0))
     assert not recheck_ok({
         **status, 'correction_yaw': 0.051}, (1.0, 2.0, 0.0))
     assert not recheck_ok({
-        **status, 'matched_pose': {'x': 1.651, 'y': 2.0, 'yaw': 0.30}},
+        **status, 'matched_pose': {'x': 2.001, 'y': 2.0, 'yaw': 0.30}},
         (1.0, 2.0, 0.0))
     assert not recheck_ok({
         **status,
-        'matched_pose': {'x': 1.08, 'y': 2.0, 'yaw': 0.351}},
+        'matched_pose': {'x': 1.08, 'y': 2.0, 'yaw': 0.701}},
         (1.0, 2.0, 0.0))
 
 
@@ -795,9 +797,9 @@ def test_manual_pose_commits_only_inside_operator_tolerance():
         'reason': 'accepted',
         'score': 0.68,
         'origin_score': 0.61,
-        'correction_distance': 0.65,
-        'correction_yaw': 0.35,
-        'matched_pose': {'x': 1.649999999, 'y': 2.0, 'yaw': 0.3},
+        'correction_distance': 1.0,
+        'correction_yaw': 0.70,
+        'matched_pose': {'x': 1.999999999, 'y': 2.0, 'yaw': 0.7},
     }
     accepted, accepted_events, apply_accepted = prepare(valid_status)
     apply_accepted(1.0, 2.0, 0.3, 7)
@@ -806,7 +808,7 @@ def test_manual_pose_commits_only_inside_operator_tolerance():
 
     rejected_status = {
         **valid_status,
-        'correction_distance': 0.651,
+        'correction_distance': 1.001,
     }
     rejected, rejected_events, apply_rejected = prepare(rejected_status)
     apply_rejected(1.0, 2.0, 0.3, 7)
@@ -906,7 +908,7 @@ def test_two_relocalization_hops_cannot_exceed_total_operator_tolerance():
     server = FakeServer()
     requested_pose = (1.0, 2.0, 0.0)
     first_match = (1.60, 2.0, 0.30)
-    accumulated_match = (1.80, 2.0, 0.45)
+    accumulated_match = (2.10, 2.0, 0.75)
     statuses = [
         {
             'matched': True,
@@ -925,8 +927,8 @@ def test_two_relocalization_hops_cannot_exceed_total_operator_tolerance():
             'reason': 'accepted',
             'score': 0.68,
             'origin_score': 0.61,
-            'correction_distance': 0.20,
-            'correction_yaw': 0.15,
+            'correction_distance': 0.50,
+            'correction_yaw': 0.45,
             'matched_pose': dict(zip(
                 ('x', 'y', 'yaw'), accumulated_match)),
         },

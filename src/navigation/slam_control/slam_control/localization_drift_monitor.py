@@ -33,7 +33,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 
-BUILD_ID = "xiaoxin-driftfix-20260924-noqr-r3.5-dock-startup-fix"
+BUILD_ID = "xiaoxin-stabilization-20260924-noqr-r3.6"
 
 
 def _normalize_angle(angle: float) -> float:
