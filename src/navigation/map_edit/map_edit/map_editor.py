@@ -256,6 +256,7 @@ class MapEditor(QMainWindow):
     signal_show_info = pyqtSignal(str, str)  # (title, message)
     signal_depth_status = pyqtSignal(str, str, str)  # (text, style, tooltip)
     signal_poll_result = pyqtSignal(str, object)
+    signal_mapping_ui = pyqtSignal(str, bool, str)  # (state, active, message)
     
     def __init__(self, ip=None):
         super().__init__()
@@ -280,6 +281,7 @@ class MapEditor(QMainWindow):
         self.tag_prefix = "tag"  # tag前缀
         self.tag_counter = 0  # tag计数器
         self.is_mapping_active = False
+        self._mapping_request_in_progress = False
         self.map_pixmap = None
         self.file_name = map_config.default_map_stem()
         self.base_dir = map_config.map_dir()
@@ -317,6 +319,7 @@ class MapEditor(QMainWindow):
         self.signal_show_info.connect(self._on_show_info)
         self.signal_depth_status.connect(self._on_depth_status)
         self.signal_poll_result.connect(self._on_poll_result)
+        self.signal_mapping_ui.connect(self._on_mapping_ui)
         self._poll_executor = ThreadPoolExecutor(
             max_workers=3, thread_name_prefix="map-edit-http")
         self._poll_futures = {}
@@ -689,6 +692,21 @@ class MapEditor(QMainWindow):
     def _on_show_info(self, title, message):
         """线程安全：显示信息对话框"""
         QMessageBox.information(self, title, message)
+
+    @pyqtSlot(str, bool, str)
+    def _on_mapping_ui(self, state, active, message):
+        self._mapping_request_in_progress = False
+        self.is_mapping_active = bool(active)
+        if hasattr(self, 'btn_mapping'):
+            self.btn_mapping.setEnabled(not active)
+            self.btn_mapping.setText('建图模式' if not active else '建图中')
+        if message:
+            self.statusBar().showMessage(message)
+        if state == 'MAPPING':
+            QMessageBox.information(self, 'info', '已进入建图模式')
+        elif state == 'ERROR':
+            QMessageBox.critical(self, '建图启动失败', message or '请检查服务端日志')
+
 
     def _submit_poll(self, name, fetch):
         """Run one HTTP poll off the UI thread, without building a backlog."""
@@ -1476,6 +1494,9 @@ class MapEditor(QMainWindow):
 
         if res and res.get('status') == 'success':
             self.is_mapping_active = False
+            if hasattr(self, 'btn_mapping'):
+                self.btn_mapping.setEnabled(True)
+                self.btn_mapping.setText('建图模式')
             if res.get('requires_map_reload'):
                 self._mark_localization_pending(
                     'map_reload_required',
@@ -1684,14 +1705,48 @@ class MapEditor(QMainWindow):
         if self.is_mapping_active:
             QMessageBox.warning(self, "警告", "当前已处于建图模式，请勿重复操作！")
             return
+        if self._mapping_request_in_progress:
+            self.statusBar().showMessage('建图模式正在启动，请勿重复点击')
+            return
 
-        # 原：self.navigation_manager.start_mapping_launch()
-        res = self.call_api('/start_mapping')
-        if res and res.get('status') == 'success':
-            self.is_mapping_active = True
-            QMessageBox.information(self, "info", "已进入建图模式")
-        else:
-            QMessageBox.critical(self, "错误", "失败。请检查服务端日志获取更多信息。")
+        self._mapping_request_in_progress = True
+        self.btn_mapping.setEnabled(False)
+        self.btn_mapping.setText('启动建图中...')
+        self.statusBar().showMessage('正在请求切换到建图模式...')
+
+        def do_start_mapping():
+            res = self.call_api('/start_mapping', timeout=5.0)
+            if not res or res.get('accepted') is not True:
+                detail = '无法连接服务端或建图请求被拒绝'
+                if isinstance(res, dict):
+                    detail = res.get('error') or res.get('message') or detail
+                self.signal_mapping_ui.emit('ERROR', False, detail)
+                return
+
+            self.signal_status_message.emit('建图请求已接受，等待 Cartographer 首个节点...')
+            deadline = time.monotonic() + 25.0
+            last_state = res.get('state', 'MAPPING_STARTING')
+            last_error = ''
+            while time.monotonic() < deadline:
+                status = self.call_api('/slam_state', method='GET', timeout=2.0)
+                if isinstance(status, dict):
+                    last_state = status.get('state', last_state)
+                    last_error = status.get('error') or ''
+                    if last_state == 'MAPPING':
+                        self.signal_mapping_ui.emit(
+                            'MAPPING', True, 'Cartographer 已产生首个建图节点，进入建图模式')
+                        return
+                    if last_state == 'MAPPING_ERROR':
+                        self.signal_mapping_ui.emit(
+                            'ERROR', False, last_error or 'Cartographer 建图启动失败')
+                        return
+                time.sleep(0.5)
+
+            self.signal_mapping_ui.emit(
+                'ERROR', False,
+                f'建图启动超时，最后状态={last_state} {last_error}'.strip())
+
+        Thread(target=do_start_mapping, daemon=True).start()
 
     def start_update_mapping(self):
         if self.is_mapping_active:

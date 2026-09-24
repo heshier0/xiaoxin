@@ -1444,7 +1444,14 @@ class NavigationTaskManager:
     def _queue_clearance_snapshot(self):
         with self._scan_lock:
             scan = self._last_scan
-            scan_age = time.time() - self._last_scan_time
+            received_at = getattr(self.server, '_last_scan_time', 0.0)
+            if received_at > 0.0:
+                scan_age = time.time() - received_at
+            else:
+                received_mono = getattr(self.server, '_last_scan_monotonic', 0.0)
+                scan_age = (
+                    time.monotonic() - received_mono
+                    if received_mono > 0.0 else float('inf'))
 
         if scan is None or scan_age > self.queue_stuck_scan_max_age:
             return None
@@ -2256,7 +2263,7 @@ class NavigationTaskManager:
 
         if reason == "blocked_obstacle":
             logger.error(
-                "Queue segment %d/%d %s is blocked after bounded spin/backup recovery; "
+                "Queue segment %d/%d %s remains blocked after deterministic obstacle recovery; "
                 "stopping queue without skipping later waypoints.",
                 idx, total, label)
             return False
@@ -2285,113 +2292,242 @@ class NavigationTaskManager:
             idx, total, label, result)
         return True
 
-    def _run_queue_stuck_recovery(
-            self, idx, total, attempt, recovery_count, allow_direct_backup=True):
-        logger.warning(
-            "Queue segment %d/%d attempt %d stuck for %.1fs; running recovery %d/%d.",
-            idx,
-            total,
-            attempt,
-            self.queue_stuck_timeout,
-            recovery_count,
-            self.queue_stuck_max_recoveries)
+    def _queue_front_obstacle_distance(self, max_x=None):
+        """Return the closest obstacle in the robot's forward center corridor.
+
+        This deliberately uses the validated 2D lidar path. The D435i remains
+        diagnostic-only in r3.7 until its ground/self-filtering has passed a
+        separate field acceptance test.
+        """
+        with self._scan_lock:
+            scan = self._last_scan
+            received_at = getattr(self.server, '_last_scan_time', 0.0)
+            if received_at > 0.0:
+                scan_age = time.time() - received_at
+            else:
+                received_mono = getattr(self.server, '_last_scan_monotonic', 0.0)
+                scan_age = (
+                    time.monotonic() - received_mono
+                    if received_mono > 0.0 else float('inf'))
+        if scan is None or scan_age > self.queue_stuck_scan_max_age:
+            return None
+
+        limit_x = float(max_x if max_x is not None else self.queue_obstacle_replan_distance)
+        half_width = float(self.queue_obstacle_front_half_width)
+        closest = None
+        angle = float(scan.angle_min)
+        for raw_range in scan.ranges:
+            if math.isfinite(raw_range) and scan.range_min <= raw_range <= scan.range_max:
+                lx = float(raw_range) * math.cos(angle)
+                ly = float(raw_range) * math.sin(angle)
+                if self.queue_stuck_laser_flip_y:
+                    ly = -ly
+                x = (
+                    self.queue_stuck_laser_offset_x
+                    + self.queue_stuck_laser_cos_yaw * lx
+                    - self.queue_stuck_laser_sin_yaw * ly
+                )
+                y = (
+                    self.queue_stuck_laser_offset_y
+                    + self.queue_stuck_laser_sin_yaw * lx
+                    + self.queue_stuck_laser_cos_yaw * ly
+                )
+                if 0.05 <= x <= limit_x and abs(y) <= half_width:
+                    closest = x if closest is None else min(closest, x)
+            angle += float(scan.angle_increment)
+        return closest
+
+    def _cancel_queue_nav_and_wait(self, label, timeout_sec=3.0):
         try:
             self.navigator.cancelTask()
-            cancel_deadline = time.time() + 3.0
-            while not self.navigator.isTaskComplete() and time.time() < cancel_deadline:
-                time.sleep(0.1)
-
-            recovery_ok = False
-            direct_backup_attempted = False
-            if (
-                self.queue_stuck_backup_enabled and
-                not self._cancel_requested.is_set() and
-                self._get_state() != self.RobotState.CANCELLING
-            ):
-                logger.warning(
-                    "Queue segment %d/%d trying Nav2 backup %.2f m at %.3f m/s.",
-                    idx, total,
-                    self.queue_stuck_backup_distance,
-                    self.queue_stuck_backup_speed)
-                if self.navigator.backup(
-                    backup_dist=self.queue_stuck_backup_distance,
-                    backup_speed=self.queue_stuck_backup_speed,
-                    time_allowance=int(math.ceil(self.queue_stuck_backup_timeout))
-                ):
-                    backup_result = self._wait_current_task_result(
-                        f"queue_segment_{idx}_stuck_backup",
-                        timeout_sec=self.queue_stuck_backup_timeout,
-                        drift_recovery=False)
-                    recovery_ok = backup_result == self.TaskResult.SUCCEEDED
-                    logger.info(
-                        "Queue segment %d/%d Nav2 backup result: %s",
-                        idx, total, backup_result)
-                else:
-                    logger.warning(
-                        "Queue segment %d/%d Nav2 backup was rejected", idx, total)
-
-                if (
-                    not recovery_ok and
-                    allow_direct_backup and
-                    self.queue_stuck_direct_backup_enabled and
-                    not self._cancel_requested.is_set() and
-                    self._get_state() != self.RobotState.CANCELLING
-                ):
-                    direct_backup_attempted = True
-                    recovery_ok = self._run_queue_direct_backup(
-                        self.queue_stuck_backup_distance,
-                        self.queue_stuck_backup_speed,
-                        f"Queue segment {idx}/{total} escape")
-
-            if not recovery_ok:
-                # Preserve the global obstacle layer.  Clearing both costmaps
-                # here erased the person/obstacle that the global planner
-                # needed in order to route around a blockage.
-                self.navigator.clearLocalCostmap()
-                time.sleep(0.2)
-                spin_delta, spin_reason = self._queue_recovery_spin_delta(recovery_count)
-            else:
-                spin_delta, spin_reason = 0.0, 'backup_succeeded'
-
-            if not recovery_ok and abs(spin_delta) > 0.0:
-                logger.info(
-                    "Queue segment %d/%d recovery spin %.2f rad: %s",
-                    idx, total, spin_delta, spin_reason)
-                if self.navigator.spin(
-                    spin_dist=float(spin_delta),
-                    time_allowance=int(math.ceil(self.queue_stuck_spin_timeout))
-                ):
-                    spin_result = self._wait_current_task_result(
-                        f"queue_segment_{idx}_stuck_spin",
-                        timeout_sec=self.queue_stuck_spin_timeout,
-                        drift_recovery=False)
-                    recovery_ok = spin_result == self.TaskResult.SUCCEEDED
-                    logger.info(
-                        "Queue segment %d/%d stuck spin result: %s",
-                        idx, total, spin_result)
-                else:
-                    logger.warning("Queue segment %d/%d stuck spin was rejected", idx, total)
-
-            with self._scan_lock:
-                previous_scan_generation = getattr(self, '_scan_generation', 0)
-            # Keep the global costmap obstacle evidence across bounded stuck
-            # recovery.  Planner-specific failures still own the decision to
-            # clear the global costmap.
-            self.navigator.clearLocalCostmap()
-            if recovery_ok and not self._wait_for_new_queue_scan(previous_scan_generation):
-                logger.error(
-                    "Queue segment %d/%d recovery succeeded but no fresh scan arrived after clearing.",
-                    idx, total)
-                recovery_ok = False
-            time.sleep(max(0.0, self.queue_segment_retry_delay))
-            return recovery_ok, direct_backup_attempted
-        except Exception as e:
-            logger.error("Queue segment %d/%d stuck recovery exception: %s", idx, total, e)
+        except Exception as error:
+            logger.warning('%s cancel warning: %s', label, error)
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while time.monotonic() < deadline:
+            if self._get_state() == self.RobotState.CANCELLING:
+                return False
             try:
-                self.navigator.cancelTask()
+                if self.navigator.isTaskComplete():
+                    return True
             except Exception:
-                pass
-            self._stop_queue_escape_cmd()
+                return True
+            time.sleep(0.05)
+        return True
+
+    def _redispatch_queue_goal(self, idx, total, target_x, target_y, target_theta, reason):
+        if not self._cancel_queue_nav_and_wait(
+                f'queue_segment_{idx}_{reason}', timeout_sec=3.0):
+            return None
+        if self._get_state() == self.RobotState.CANCELLING:
+            return None
+        logger.warning(
+            'OBSTACLE_REPLAN segment=%d/%d reason=%s goal=(%.2f, %.2f, %.2f)',
+            idx, total, reason, target_x, target_y, target_theta)
+        return self._dispatch_nav2_action(
+            lambda: self.navigator.goToPoseByPoint(
+                float(target_x), float(target_y), float(target_theta)))
+
+    def _wait_dynamic_obstacle_clear(self, idx, total, wait_sec):
+        """Stop and give a transient pedestrian a chance to leave."""
+        deadline = time.monotonic() + max(0.0, float(wait_sec))
+        clear_samples = 0
+        while time.monotonic() < deadline:
+            if (
+                self._cancel_requested.is_set() or
+                self._get_state() == self.RobotState.CANCELLING
+            ):
+                return None
+            distance = self._queue_front_obstacle_distance(
+                max_x=self.queue_obstacle_emergency_distance)
+            if distance is None:
+                clear_samples += 1
+                if clear_samples >= self.queue_obstacle_clear_samples:
+                    logger.info(
+                        'DYNAMIC_OBSTACLE_CLEARED segment=%d/%d during %.1fs wait',
+                        idx, total, wait_sec)
+                    return True
+            else:
+                clear_samples = 0
+            time.sleep(0.10)
+        return False
+
+    def _probe_queue_bypass_side(
+            self, idx, total, label, probe_yaw, target_x, target_y, target_theta):
+        if not self._direct_align_yaw(
+                self._normalize_angle(probe_yaw),
+                0.08,
+                max(12.0, self.queue_stuck_spin_timeout),
+                self.queue_final_align_min_speed,
+                self.queue_final_align_max_speed,
+                f'Queue obstacle {label} probe',
+                gain=0.65):
+            logger.warning(
+                'OBSTACLE_PROBE segment=%d/%d side=%s result=rotation_failed',
+                idx, total, label)
+            return False
+
+        time.sleep(self.queue_obstacle_probe_settle_sec)
+        path_ok = self._queue_target_has_path(target_x, target_y, target_theta)
+        front = self._queue_front_obstacle_distance(
+            max_x=self.queue_obstacle_emergency_distance)
+        logger.warning(
+            'OBSTACLE_PROBE segment=%d/%d side=%s path=%s front=%s',
+            idx, total, label, path_ok,
+            'clear' if front is None else f'{front:.2f}m')
+        return bool(path_ok and front is None)
+
+    def _run_queue_obstacle_state_machine(
+            self, idx, total, target_x, target_y, target_theta):
+        """Deterministic dynamic-obstacle recovery requested by the product.
+
+        STOP -> wait -> probe +90deg -> probe -90deg -> blocked wait. There is
+        no blind backup and no alternating relative spin recovery. Probe angles
+        are absolute around the heading captured when the blockage was observed.
+        """
+        if not self.queue_obstacle_state_machine_enabled:
+            return False
+
+        if not self._cancel_queue_nav_and_wait(
+                f'queue_segment_{idx}_dynamic_obstacle', timeout_sec=3.0):
+            return None
+
+        self._stop_direct_cmd()
+        cleared = self._wait_dynamic_obstacle_clear(
+            idx, total, self.queue_obstacle_dynamic_wait_sec)
+        if cleared is None:
+            return None
+        if cleared:
+            return True
+
+        try:
+            _, _, blocked_heading = self.navigator.getCurrentPose()
+        except Exception as error:
+            logger.error('Unable to read blocked heading: %s', error)
+            return False
+
+        left_yaw = self._normalize_angle(
+            float(blocked_heading) + self.queue_obstacle_probe_yaw)
+        if self._probe_queue_bypass_side(
+                idx, total, 'left', left_yaw,
+                target_x, target_y, target_theta):
+            logger.warning('OBSTACLE_BYPASS_SELECTED segment=%d/%d side=left', idx, total)
+            return True
+
+        right_yaw = self._normalize_angle(
+            float(blocked_heading) - self.queue_obstacle_probe_yaw)
+        if self._probe_queue_bypass_side(
+                idx, total, 'right', right_yaw,
+                target_x, target_y, target_theta):
+            logger.warning('OBSTACLE_BYPASS_SELECTED segment=%d/%d side=right', idx, total)
+            return True
+
+        # Neither side produced a valid route. Return to the original heading
+        # and wait. No more recovery motion is generated until the obstruction
+        # actually clears and the planner has a route again.
+        self._direct_align_yaw(
+            float(blocked_heading),
+            0.08,
+            max(12.0, self.queue_stuck_spin_timeout),
+            self.queue_final_align_min_speed,
+            self.queue_final_align_max_speed,
+            'Queue obstacle blocked-wait heading restore',
+            gain=0.65)
+        logger.warning(
+            'OBSTACLE_BLOCKED_WAIT segment=%d/%d both probe routes unavailable',
+            idx, total)
+
+        next_plan_check = 0.0
+        clear_samples = 0
+        while True:
+            if (
+                self._cancel_requested.is_set() or
+                self._get_state() == self.RobotState.CANCELLING
+            ):
+                return None
+            front = self._queue_front_obstacle_distance(
+                max_x=self.queue_obstacle_emergency_distance)
+            if front is None:
+                clear_samples += 1
+            else:
+                clear_samples = 0
+            now = time.monotonic()
+            if (
+                clear_samples >= self.queue_obstacle_clear_samples and
+                now >= next_plan_check
+            ):
+                next_plan_check = now + self.queue_obstacle_blocked_replan_period_sec
+                if self._queue_target_has_path(target_x, target_y, target_theta):
+                    logger.info(
+                        'OBSTACLE_BLOCKED_WAIT_CLEARED segment=%d/%d; replanning original goal',
+                        idx, total)
+                    return True
+            time.sleep(0.10)
+
+    def _run_queue_stuck_recovery(
+            self, idx, total, attempt, recovery_count, allow_direct_backup=True):
+        """Legacy no-motion fallback.
+
+        r3.7 intentionally removes blind backup/spin from queue-level recovery.
+        A stopped robot with a front obstacle is handled by the explicit
+        obstacle state machine; a no-obstacle stall only triggers a fresh plan.
+        """
+        logger.warning(
+            'Queue segment %d/%d attempt %d stalled for %.1fs; '
+            'requesting no-motion replan %d/%d.',
+            idx, total, attempt, self.queue_stuck_timeout,
+            recovery_count, self.queue_stuck_max_recoveries)
+        try:
+            self._cancel_queue_nav_and_wait(
+                f'queue_segment_{idx}_passive_stall', timeout_sec=3.0)
+            # Keep the global obstacle evidence. Local clearing is allowed only
+            # to discard stale controller geometry before a fresh NavToPose.
+            self.navigator.clearLocalCostmap()
+            time.sleep(0.2)
+            return True, False
+        except Exception as error:
+            logger.error(
+                'Queue segment %d/%d passive replan exception: %s',
+                idx, total, error)
             return False, False
 
     def _run_queue_waypoints_sequentially(self, waypoints, allow_structured=True):
@@ -2470,6 +2606,9 @@ class NavigationTaskManager:
                     bx, by, btheta = self.navigator.getCurrentPose()
                     stuck_baseline_pose = (float(bx), float(by), float(btheta))
                     stuck_baseline_time = time.time()
+                    near_obstacle_since = None
+                    far_obstacle_since = None
+                    far_replan_done = False
                     while not self.navigator.isTaskComplete():
                         if self._get_state() == self.RobotState.CANCELLING:
                             self.navigator.cancelTask()
@@ -2492,6 +2631,86 @@ class NavigationTaskManager:
                             self.navigator.cancelTask()
                             return self.TaskResult.CANCELED
                         cx, cy, ctheta = self.navigator.getCurrentPose()
+
+                        goal_distance_now = self._distance_xy(cx, cy, x, y)
+                        if (
+                            self.queue_obstacle_state_machine_enabled and
+                            goal_distance_now > self.queue_stuck_goal_distance_skip
+                        ):
+                            obstacle_now = time.monotonic()
+                            front_obstacle = self._queue_front_obstacle_distance(
+                                max_x=self.queue_obstacle_replan_distance)
+                            if front_obstacle is None:
+                                near_obstacle_since = None
+                                far_obstacle_since = None
+                                far_replan_done = False
+                            elif front_obstacle <= self.queue_obstacle_emergency_distance:
+                                far_obstacle_since = None
+                                if near_obstacle_since is None:
+                                    near_obstacle_since = obstacle_now
+                                    logger.warning(
+                                        'OBSTACLE_EMERGENCY_STOP segment=%d/%d distance=%.2fm',
+                                        idx, total, front_obstacle)
+                                if obstacle_now - near_obstacle_since >= 0.25:
+                                    recovery_ok = self._run_queue_obstacle_state_machine(
+                                        idx, total, x, y, theta)
+                                    if recovery_ok is None:
+                                        return self.TaskResult.CANCELED
+                                    if not recovery_ok:
+                                        segment_result = self.TaskResult.FAILED
+                                        task_failed_by_stuck = True
+                                        segment_failure_reason = 'blocked_obstacle'
+                                        break
+                                    accepted = self._dispatch_nav2_action(
+                                        lambda: self.navigator.goToPoseByPoint(x, y, theta))
+                                    if accepted is None:
+                                        return self.TaskResult.CANCELED
+                                    if not accepted:
+                                        segment_result = self.TaskResult.FAILED
+                                        task_failed_by_stuck = True
+                                        segment_failure_reason = 'blocked_obstacle'
+                                        break
+                                    bx, by, btheta = self.navigator.getCurrentPose()
+                                    stuck_baseline_pose = (float(bx), float(by), float(btheta))
+                                    stuck_baseline_time = time.time()
+                                    near_obstacle_since = None
+                                    far_obstacle_since = None
+                                    far_replan_done = False
+                                    logger.info(
+                                        'OBSTACLE_NAV_RESUMED segment=%d/%d after dynamic-obstacle recovery',
+                                        idx, total)
+                                    continue
+                            else:
+                                near_obstacle_since = None
+                                if front_obstacle <= self.queue_obstacle_replan_distance:
+                                    if far_obstacle_since is None:
+                                        far_obstacle_since = obstacle_now
+                                    if (
+                                        not far_replan_done and
+                                        obstacle_now - far_obstacle_since >=
+                                            self.queue_obstacle_far_persist_sec
+                                    ):
+                                        logger.info(
+                                            'OBSTACLE_AHEAD_FAR segment=%d/%d distance=%.2fm; '
+                                            'requesting a fresh global plan',
+                                            idx, total, front_obstacle)
+                                        if self._queue_target_has_path(x, y, theta):
+                                            accepted = self._redispatch_queue_goal(
+                                                idx, total, x, y, theta,
+                                                reason='far_obstacle_replan')
+                                            if accepted is None:
+                                                return self.TaskResult.CANCELED
+                                            if accepted:
+                                                bx, by, btheta = self.navigator.getCurrentPose()
+                                                stuck_baseline_pose = (
+                                                    float(bx), float(by), float(btheta))
+                                                stuck_baseline_time = time.time()
+                                                far_replan_done = True
+                                                continue
+                                        far_replan_done = True
+                                else:
+                                    far_obstacle_since = None
+
                         moved = self._distance_xy(cx, cy, stuck_baseline_pose[0], stuck_baseline_pose[1])
                         yaw_moved = abs(self._normalize_angle(ctheta - stuck_baseline_pose[2]))
                         if moved >= self.queue_stuck_min_move or yaw_moved >= self.queue_stuck_min_yaw:
@@ -2514,7 +2733,15 @@ class NavigationTaskManager:
                                 task_failed_by_stuck = True
                                 segment_failure_reason = "blocked_obstacle"
                                 break
-                            if doorway_centering_used < self.queue_doorway_centering_max_attempts:
+                            front_blocked = self._queue_front_obstacle_distance(
+                                max_x=self.queue_obstacle_replan_distance)
+                            # Doorway centering is a geometry assist, not an obstacle
+                            # escape. Never let it pre-empt the explicit dynamic
+                            # obstacle state machine when the forward corridor is blocked.
+                            if (
+                                front_blocked is None and
+                                doorway_centering_used < self.queue_doorway_centering_max_attempts
+                            ):
                                 centering_ok = self._run_queue_doorway_centering_assist(
                                     idx, total, attempt, doorway_centering_used + 1,
                                     x, y, theta, tag=tag)
@@ -2525,9 +2752,17 @@ class NavigationTaskManager:
                                     stuck_recovery_ran = True
                                     break
                             stuck_recoveries_used += 1
-                            recovery_ok, direct_attempted = self._run_queue_stuck_recovery(
-                                idx, total, attempt, stuck_recoveries_used,
-                                allow_direct_backup=not direct_backup_used)
+                            if (
+                                self.queue_obstacle_state_machine_enabled and
+                                front_blocked is not None
+                            ):
+                                recovery_ok = self._run_queue_obstacle_state_machine(
+                                    idx, total, x, y, theta)
+                                direct_attempted = False
+                            else:
+                                recovery_ok, direct_attempted = self._run_queue_stuck_recovery(
+                                    idx, total, attempt, stuck_recoveries_used,
+                                    allow_direct_backup=False)
                             direct_backup_used = direct_backup_used or direct_attempted
                             if self._get_state() == self.RobotState.CANCELLING:
                                 return self.TaskResult.CANCELED
@@ -2601,9 +2836,19 @@ class NavigationTaskManager:
                             recovery_retry_budget += 1
                             attempt += 1
                             continue
-                    recovery_ok, direct_attempted = self._run_queue_stuck_recovery(
-                        idx, total, attempt, nav2_failure_recoveries_used,
-                        allow_direct_backup=not direct_backup_used)
+                    front_blocked = self._queue_front_obstacle_distance(
+                        max_x=self.queue_obstacle_replan_distance)
+                    if (
+                        self.queue_obstacle_state_machine_enabled and
+                        front_blocked is not None
+                    ):
+                        recovery_ok = self._run_queue_obstacle_state_machine(
+                            idx, total, x, y, theta)
+                        direct_attempted = False
+                    else:
+                        recovery_ok, direct_attempted = self._run_queue_stuck_recovery(
+                            idx, total, attempt, nav2_failure_recoveries_used,
+                            allow_direct_backup=False)
                     direct_backup_used = direct_backup_used or direct_attempted
                     if self._get_state() == self.RobotState.CANCELLING:
                         return self.TaskResult.CANCELED

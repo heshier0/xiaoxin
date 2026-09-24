@@ -151,6 +151,17 @@ class FakeServer:
         self.queue_stuck_laser_cos_yaw = 1.0
         self.queue_stuck_laser_sin_yaw = 0.0
         self.queue_stuck_laser_flip_y = True
+        self.queue_obstacle_state_machine_enabled = True
+        self.queue_obstacle_replan_distance = 1.80
+        self.queue_obstacle_emergency_distance = 0.65
+        self.queue_obstacle_front_half_width = 0.22
+        self.queue_obstacle_far_persist_sec = 0.8
+        self.queue_obstacle_replan_cooldown_sec = 5.0
+        self.queue_obstacle_dynamic_wait_sec = 2.5
+        self.queue_obstacle_clear_samples = 3
+        self.queue_obstacle_probe_yaw = math.pi / 2.0
+        self.queue_obstacle_probe_settle_sec = 0.8
+        self.queue_obstacle_blocked_replan_period_sec = 1.5
         self._scan_lock = threading.Lock()
         self._last_scan = None
         self._last_scan_monotonic = 0.0
@@ -1354,7 +1365,7 @@ def test_waypoint_summary_preserves_partial_success(monkeypatch):
     assert summary["skipped"] == [{"index": 1, "label": "tag_1"}]
 
 
-def test_queue_stuck_recovery_uses_guarded_direct_backup_after_nav2_failure(monkeypatch):
+def test_queue_stuck_recovery_is_no_motion_and_preserves_global_obstacles(monkeypatch):
     manager = make_manager((0.0, 0.0, 0.0))
     manager.server.queue_stuck_timeout = 8.0
     manager.server.queue_stuck_max_recoveries = 2
@@ -1383,16 +1394,10 @@ def test_queue_stuck_recovery_uses_guarded_direct_backup_after_nav2_failure(monk
     monkeypatch.setattr(
         "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
-    assert manager._run_queue_stuck_recovery(9, 17, 1, 1) == (True, True)
-    backup_call = next(call for call in calls if call[0] == "backup")
-    assert backup_call[1] == {
-        "backup_dist": 0.20,
-        "backup_speed": 0.035,
-        "time_allowance": 10,
-    }
-    assert next(call for call in calls if call[0] == "direct_backup")[1:3] == (
-        0.20, 0.035)
-    assert not any(call[0] == "spin" for call in calls if isinstance(call, tuple))
+    assert manager._run_queue_stuck_recovery(9, 17, 1, 1) == (True, False)
+    assert not any(
+        isinstance(call, tuple) and call[0] in {"backup", "direct_backup", "spin"}
+        for call in calls)
     assert "clear_local" in calls
     assert "clear_global" not in calls
 
@@ -1433,6 +1438,8 @@ def test_failed_stuck_backup_stops_queue_without_dispatching_next_waypoint(monke
     navigator.cancelTask = cancel
     navigator.isTaskComplete = lambda: not navigator.active
     navigator.clearAllCostmaps = lambda: None
+    navigator.clearLocalCostmap = lambda: None
+    manager.server.queue_obstacle_state_machine_enabled = False
     navigator.spin = lambda **_kwargs: True
     navigator.backup = (
         lambda **kwargs: backup_calls.append(kwargs) or True)
@@ -1460,12 +1467,9 @@ def test_failed_stuck_backup_stops_queue_without_dispatching_next_waypoint(monke
 
     summary = manager._get_last_queue_summary()
     assert result == TaskResult.FAILED
-    assert len(navigator.goals) == 1
-    assert backup_calls == [{
-        "backup_dist": 0.20,
-        "backup_speed": 0.035,
-        "time_allowance": 10,
-    }]
+    # One no-motion redispatch is allowed; there must be no blind backup/spin.
+    assert len(navigator.goals) == 2
+    assert backup_calls == []
     assert summary["skipped"] == []
     assert summary["failed"][0]["reason"] == "blocked_obstacle"
 
@@ -1474,3 +1478,27 @@ def pytest_approx(value):
     import pytest
 
     return pytest.approx(value, abs=1e-3)
+
+
+def test_dynamic_obstacle_state_machine_probes_left_then_right(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.25))
+    manager.server.queue_obstacle_state_machine_enabled = True
+    manager.server.queue_obstacle_dynamic_wait_sec = 2.5
+    manager.server.queue_obstacle_probe_yaw = math.pi / 2.0
+    manager.server.queue_obstacle_probe_settle_sec = 0.0
+    calls = []
+
+    monkeypatch.setattr(manager, '_cancel_queue_nav_and_wait', lambda *_a, **_k: True)
+    monkeypatch.setattr(manager, '_stop_direct_cmd', lambda: None)
+    monkeypatch.setattr(manager, '_wait_dynamic_obstacle_clear', lambda *_a, **_k: False)
+
+    def probe(_idx, _total, label, probe_yaw, *_goal):
+        calls.append((label, probe_yaw))
+        return label == 'right'
+
+    monkeypatch.setattr(manager, '_probe_queue_bypass_side', probe)
+
+    assert manager._run_queue_obstacle_state_machine(1, 3, 2.0, 1.0, 0.0) is True
+    assert [item[0] for item in calls] == ['left', 'right']
+    assert calls[0][1] == pytest_approx(0.25 + math.pi / 2.0)
+    assert calls[1][1] == pytest_approx(0.25 - math.pi / 2.0)

@@ -425,8 +425,15 @@ NodeId PoseGraph2D::AddNode(
         trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id) == 0;
     global_search =
         initial_global_search_trajectories_.erase(trajectory_id) > 0;
-    requested_initial_pose =
-        initial_trajectory_poses_[trajectory_id].relative_pose;
+    // Fresh mapping trajectory 0 has no parent trajectory. Using operator[]
+    // here used to create a synthetic InitialTrajectoryPose{to=0}, and the
+    // first node then tried to interpolate trajectory 0 before trajectory 0
+    // contained any nodes. That is the 0-node fresh-mapping FATAL seen in the
+    // field log. Only read an initial pose when one was explicitly configured.
+    const auto initial_it = initial_trajectory_poses_.find(trajectory_id);
+    if (initial_it != initial_trajectory_poses_.end()) {
+      requested_initial_pose = initial_it->second.relative_pose;
+    }
   }
   if (trajectory_id >= 1 && first_trajectory_node) {
     const transform::Rigid3d validated_initial_pose =
@@ -1084,7 +1091,18 @@ void PoseGraph2D::SetInitialTrajectoryPose(const int from_trajectory_id,
 
 transform::Rigid3d PoseGraph2D::GetInterpolatedGlobalTrajectoryPose(
     const int trajectory_id, const common::Time time) const {
-  CHECK_GT(trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id), 0);
+  const int node_count = trajectory_nodes_.SizeOfTrajectoryOrZero(trajectory_id);
+  if (node_count == 0) {
+    // A trajectory exists before its first range-data insertion. This is a
+    // normal asynchronous startup state, especially during fresh mapping. A
+    // production robot must not abort the Cartographer process here. Callers
+    // that need a parent transform will temporarily use identity until the
+    // first node arrives.
+    LOG_EVERY_N(WARNING, 20)
+        << "Trajectory " << trajectory_id
+        << " has no nodes yet; global trajectory pose is temporarily unavailable.";
+    return transform::Rigid3d::Identity();
+  }
   const auto it = trajectory_nodes_.lower_bound(trajectory_id, time);
   if (it == trajectory_nodes_.BeginOfTrajectory(trajectory_id)) {
     return trajectory_nodes_.BeginOfTrajectory(trajectory_id)->data.global_pose;
@@ -1118,8 +1136,10 @@ proto::PoseGraph PoseGraph2D::ToProto() const {
   
 // === 增加防禦邏輯：如果一個全局位姿都還沒算出來，拒絕序列化 ===
   if (submap_data_.size() > 0 && global_submap_poses_.size() == 0) {
-      LOG(FATAL) << "[ToProto] Optimization has not run yet. global_submap_poses_ is empty.";
-      return proto::PoseGraph(); // 程序主动退出
+      LOG(WARNING) << "[ToProto] Optimization has not run yet. "
+                   << "global_submap_poses_ is empty; returning an empty pose graph "
+                   << "instead of aborting the Cartographer process.";
+      return proto::PoseGraph();
   }
 
   LOG(INFO) << "[ToProto] Starting serialization. Trajectories: " << num_trajectories_ 

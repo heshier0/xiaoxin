@@ -110,10 +110,10 @@ def test_all_navigation_handlers_use_depth_required_gate():
         assert '_depth_required_navigation_error()' in body
 
 
-def test_robot_server_defaults_to_required_depth_without_external_startup_env():
+def test_robot_server_defaults_to_depth_shadow_mode_without_external_startup_env():
     text = HTTP_SERVER.read_text(encoding='utf-8')
 
-    assert 'REQUIRE_DEPTH_OBSTACLES", "true"' in text
+    assert 'REQUIRE_DEPTH_OBSTACLES", "false"' in text
     assert 'RECORD_RAW_DEPTH_POINTS", "false"' in text
     assert 'ROBOT_DEPTH_SANITY_REQUIRE_CLEAR_ON_START", "false"' in text
 

@@ -91,7 +91,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-stabilization-20260924-noqr-r3.6"
+NAVIGATION_BUILD_ID = "xiaoxin-state-machine-20260924-noqr-r3.7"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -138,7 +138,7 @@ def _env_flag(name, default='false'):
     return os.environ.get(name, default).strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
-REQUIRE_DEPTH_OBSTACLES = _env_flag("ROBOT_REQUIRE_DEPTH_OBSTACLES", "true")
+REQUIRE_DEPTH_OBSTACLES = _env_flag("ROBOT_REQUIRE_DEPTH_OBSTACLES", "false")
 RECORD_RAW_DEPTH_POINTS = _env_flag("ROBOT_RECORD_RAW_DEPTH_POINTS", "false")
 DEPTH_SANITY_FRONT_CORRIDOR_MAX_POINTS = int(os.environ.get(
     "ROBOT_DEPTH_SANITY_FRONT_CORRIDOR_MAX_POINTS", "3"))
@@ -216,11 +216,11 @@ QUEUE_STUCK_GOAL_DISTANCE_SKIP = float(os.environ.get("ROBOT_QUEUE_STUCK_GOAL_DI
 QUEUE_STUCK_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_STUCK_MAX_RECOVERIES", "4"))
 QUEUE_STUCK_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_DIST", "0.18"))
 QUEUE_STUCK_SPIN_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_TIMEOUT", "12.0"))
-QUEUE_STUCK_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_BACKUP_ENABLED", "true")
+QUEUE_STUCK_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_BACKUP_ENABLED", "false")
 QUEUE_STUCK_BACKUP_DISTANCE = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DISTANCE", "0.20"))
 QUEUE_STUCK_BACKUP_SPEED = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.035"))
 QUEUE_STUCK_BACKUP_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "10.0"))
-QUEUE_STUCK_DIRECT_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_DIRECT_BACKUP_ENABLED", "true")
+QUEUE_STUCK_DIRECT_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_DIRECT_BACKUP_ENABLED", "false")
 QUEUE_STUCK_BACKUP_REAR_X = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_REAR_X", "-0.24223"))
 QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING = float(
     os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING", "0.055"))
@@ -236,6 +236,28 @@ QUEUE_STUCK_LASER_OFFSET_X = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSE
 QUEUE_STUCK_LASER_OFFSET_Y = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_Y", "-0.003"))
 QUEUE_STUCK_LASER_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_YAW", "0.0"))
 QUEUE_STUCK_LASER_FLIP_Y = _env_flag("ROBOT_QUEUE_STUCK_LASER_FLIP_Y", "true")
+QUEUE_OBSTACLE_STATE_MACHINE_ENABLED = _env_flag(
+    "ROBOT_QUEUE_OBSTACLE_STATE_MACHINE_ENABLED", "true")
+QUEUE_OBSTACLE_REPLAN_DISTANCE = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_REPLAN_DISTANCE", "1.80"))
+QUEUE_OBSTACLE_EMERGENCY_DISTANCE = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_EMERGENCY_DISTANCE", "0.65"))
+QUEUE_OBSTACLE_FRONT_HALF_WIDTH = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_FRONT_HALF_WIDTH", "0.22"))
+QUEUE_OBSTACLE_FAR_PERSIST_SEC = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_FAR_PERSIST_SEC", "0.8"))
+QUEUE_OBSTACLE_REPLAN_COOLDOWN_SEC = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_REPLAN_COOLDOWN_SEC", "5.0"))
+QUEUE_OBSTACLE_DYNAMIC_WAIT_SEC = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_DYNAMIC_WAIT_SEC", "2.5"))
+QUEUE_OBSTACLE_CLEAR_SAMPLES = int(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_CLEAR_SAMPLES", "3"))
+QUEUE_OBSTACLE_PROBE_YAW = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_PROBE_YAW", str(math.pi / 2.0)))
+QUEUE_OBSTACLE_PROBE_SETTLE_SEC = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_PROBE_SETTLE_SEC", "0.8"))
+QUEUE_OBSTACLE_BLOCKED_REPLAN_PERIOD_SEC = float(os.environ.get(
+    "ROBOT_QUEUE_OBSTACLE_BLOCKED_REPLAN_PERIOD_SEC", "1.5"))
 QUEUE_CONTINUE_ON_SEGMENT_FAILURE = _env_flag("ROBOT_QUEUE_CONTINUE_ON_SEGMENT_FAILURE", "true")
 QUEUE_MAX_CONSECUTIVE_FAILURES = int(os.environ.get("ROBOT_QUEUE_MAX_CONSECUTIVE_FAILURES", "2"))
 QUEUE_DOORWAY_DIAG_ENABLED = _env_flag("ROBOT_QUEUE_DOORWAY_DIAG_ENABLED", "true")
@@ -686,6 +708,18 @@ class NavigationServer:
         self.queue_stuck_laser_cos_yaw = math.cos(QUEUE_STUCK_LASER_YAW)
         self.queue_stuck_laser_sin_yaw = math.sin(QUEUE_STUCK_LASER_YAW)
         self.queue_stuck_laser_flip_y = QUEUE_STUCK_LASER_FLIP_Y
+        self.queue_obstacle_state_machine_enabled = QUEUE_OBSTACLE_STATE_MACHINE_ENABLED
+        self.queue_obstacle_replan_distance = max(0.8, QUEUE_OBSTACLE_REPLAN_DISTANCE)
+        self.queue_obstacle_emergency_distance = max(0.25, min(
+            self.queue_obstacle_replan_distance, QUEUE_OBSTACLE_EMERGENCY_DISTANCE))
+        self.queue_obstacle_front_half_width = max(0.10, QUEUE_OBSTACLE_FRONT_HALF_WIDTH)
+        self.queue_obstacle_far_persist_sec = max(0.2, QUEUE_OBSTACLE_FAR_PERSIST_SEC)
+        self.queue_obstacle_replan_cooldown_sec = max(1.0, QUEUE_OBSTACLE_REPLAN_COOLDOWN_SEC)
+        self.queue_obstacle_dynamic_wait_sec = max(0.5, QUEUE_OBSTACLE_DYNAMIC_WAIT_SEC)
+        self.queue_obstacle_clear_samples = max(1, QUEUE_OBSTACLE_CLEAR_SAMPLES)
+        self.queue_obstacle_probe_yaw = max(0.5, min(math.pi, QUEUE_OBSTACLE_PROBE_YAW))
+        self.queue_obstacle_probe_settle_sec = max(0.2, QUEUE_OBSTACLE_PROBE_SETTLE_SEC)
+        self.queue_obstacle_blocked_replan_period_sec = max(0.5, QUEUE_OBSTACLE_BLOCKED_REPLAN_PERIOD_SEC)
         self.queue_continue_on_segment_failure = QUEUE_CONTINUE_ON_SEGMENT_FAILURE
         self.queue_max_consecutive_failures = max(1, QUEUE_MAX_CONSECUTIVE_FAILURES)
         self.queue_doorway_diag_enabled = QUEUE_DOORWAY_DIAG_ENABLED
@@ -4658,6 +4692,7 @@ class NavigationServer:
         self.app.add_url_rule('/go_home', view_func=self._handle_go_home, methods=['POST'])
         # 状态查询
         self.app.add_url_rule('/nav_state', view_func=self._handle_get_nav_state, methods=['GET'])
+        self.app.add_url_rule('/slam_state', view_func=self._handle_get_slam_state, methods=['GET'])
         self.app.add_url_rule('/depth_obstacle_status', view_func=self._handle_get_depth_obstacle_status, methods=['GET'])
         self.app.add_url_rule('/current_pose', view_func=self._handle_get_current_pose, methods=['GET'])
         self.app.add_url_rule('/current_scan', view_func=self._handle_get_current_scan, methods=['GET'])
@@ -5117,20 +5152,55 @@ class NavigationServer:
     def run_go_home_task(self, pose: dict):
         self.task_manager.run_go_home_task(pose)
 
-    def _handle_start_mapping(self):
-        if not self.navigation_manager: return jsonify({'error': 'No manager'}), 500
+    def _handle_get_slam_state(self):
+        if not self.navigation_manager:
+            return jsonify({
+                'state': 'UNAVAILABLE',
+                'error': 'navigation_manager_unavailable',
+            }), 503
+        try:
+            status = self.navigation_manager.get_slam_state()
+        except Exception as error:
+            logger.exception('Unable to read SLAM state: %s', error)
+            return jsonify({
+                'state': 'ERROR',
+                'error': str(error),
+            }), 500
+        return jsonify(status)
 
+    def _handle_start_mapping(self):
+        if not self.navigation_manager:
+            return jsonify({'error': 'No manager'}), 500
+
+        # Fresh mapping is an asynchronous state transition. Holding the HTTP
+        # request while Cartographer stops/starts made the UI look frozen and
+        # encouraged repeated clicks, which in turn repeatedly killed a fresh
+        # trajectory before its first node existed.
         with self._relocalization_transaction_lock:
-            # 建图模式记录的数据话题为 /scan
+            current = self.navigation_manager.get_slam_state()
+            if current.get('state') in (
+                    'MAPPING_STARTING', 'MAPPING_WAIT_FIRST_NODE', 'MAPPING'):
+                return jsonify({
+                    'status': 'accepted',
+                    'accepted': True,
+                    'already_in_progress': True,
+                    **current,
+                }), 202
+
             generation = self._begin_localization_transition(
                 "mapping", "mapping")
             self._mark_pose_untrusted(
                 "mapping mode started", generation)
-            self._start_bag_record(
-                task_label="mapping",
-                topics=["/scan", "/tf_static", "/imu/data_raw"])
-            self.navigation_manager.start_mapping_launch()
-        return jsonify({'status': 'success'})
+            result = self.navigation_manager.request_start_mapping()
+            if not result.get('already_in_progress'):
+                self._start_bag_record(
+                    task_label="mapping",
+                    topics=["/scan", "/tf_static", "/imu/data_raw"])
+
+        return jsonify({
+            'status': 'accepted',
+            **result,
+        }), 202
     
     def _handle_update_mapping(self):
         if not self.navigation_manager: return jsonify({'error': 'No manager'}), 500

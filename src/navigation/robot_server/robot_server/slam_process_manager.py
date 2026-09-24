@@ -5,6 +5,7 @@ import signal
 import time
 import os
 import logging
+import threading
 
 # --- 配置与日志 ---
 logging.basicConfig(
@@ -74,6 +75,11 @@ class SlamProcessManager:
         self.node = Node('slam_process_manager')
         self.carto = SimpleCartographerStarter()
         self.current_map_file = None
+        self._mode_lock = threading.RLock()
+        self._mode_state = 'LOCALIZATION_STARTING'
+        self._mode_error = ''
+        self._mode_updated_at = time.time()
+        self._mapping_worker = None
         self.change_map(file_path)
     
     def __del__(self):
@@ -82,23 +88,102 @@ class SlamProcessManager:
     
     def change_map(self, file_name):
         '''无后缀'''
-        # 去掉文件扩展名
         file_name = os.path.splitext(file_name)[0]
         self.current_map_file = file_name
+        with self._mode_lock:
+            self._mode_state = 'LOCALIZATION_STARTING'
+            self._mode_error = ''
+            self._mode_updated_at = time.time()
         self.carto.start_loc(file_name)
+        with self._mode_lock:
+            self._mode_state = 'LOCALIZATION'
+            self._mode_updated_at = time.time()
         return 1
 
     def switch_localization_config(self, configuration_basename):
         if not self.current_map_file:
             logger.error("Cannot switch localization config: current_map_file is empty")
             return False
+        with self._mode_lock:
+            self._mode_state = 'LOCALIZATION_STARTING'
+            self._mode_error = ''
+            self._mode_updated_at = time.time()
         self.carto.start_loc(self.current_map_file, configuration_basename=configuration_basename)
+        with self._mode_lock:
+            self._mode_state = 'LOCALIZATION'
+            self._mode_updated_at = time.time()
         return True
 
 
 
     def start_mapping_launch(self):
-        self.carto.start_mapping()
+        """Backward-compatible synchronous entry point."""
+        return self.carto.start_mapping()
+
+    def request_start_mapping(self):
+        """Start fresh mapping asynchronously and idempotently.
+
+        HTTP callers must never block while Cartographer tears down the
+        localization process and waits for the first mapping node. Repeated
+        requests during the transition return the current state instead of
+        restarting Cartographer again.
+        """
+        with self._mode_lock:
+            if self._mode_state in (
+                    'MAPPING_STARTING', 'MAPPING_WAIT_FIRST_NODE', 'MAPPING'):
+                return {
+                    'accepted': True,
+                    'already_in_progress': True,
+                    'state': self._mode_state,
+                    'error': self._mode_error,
+                }
+            self._mode_state = 'MAPPING_STARTING'
+            self._mode_error = ''
+            self._mode_updated_at = time.time()
+            self._mapping_worker = threading.Thread(
+                target=self._mapping_start_worker,
+                name='MappingStartWorker',
+                daemon=True,
+            )
+            self._mapping_worker.start()
+            return {
+                'accepted': True,
+                'already_in_progress': False,
+                'state': self._mode_state,
+                'error': '',
+            }
+
+    def _mapping_start_worker(self):
+        try:
+            self.carto.start_mapping()
+            with self._mode_lock:
+                self._mode_state = 'MAPPING_WAIT_FIRST_NODE'
+                self._mode_updated_at = time.time()
+            ready, reason = self.carto.wait_for_first_mapping_node(timeout_sec=20.0)
+            with self._mode_lock:
+                if ready:
+                    self._mode_state = 'MAPPING'
+                    self._mode_error = ''
+                else:
+                    self._mode_state = 'MAPPING_ERROR'
+                    self._mode_error = reason
+                self._mode_updated_at = time.time()
+        except Exception as error:
+            logger.exception('Fresh mapping startup failed: %s', error)
+            with self._mode_lock:
+                self._mode_state = 'MAPPING_ERROR'
+                self._mode_error = str(error)
+                self._mode_updated_at = time.time()
+
+    def get_slam_state(self):
+        with self._mode_lock:
+            return {
+                'state': self._mode_state,
+                'error': self._mode_error,
+                'updated_at': self._mode_updated_at,
+                'process_alive': self.carto.is_alive(),
+                'mode': self.carto.mode,
+            }
 
     def start_update_mapping_launch(self, file_name):
         '''无后缀'''
@@ -229,6 +314,9 @@ class SlamProcessManager:
 class SimpleCartographerStarter:
     def __init__(self):
         self.process = None
+        self.mode = None
+        self.log_file = None
+        self.log_file_path = None
         self._stale_patterns = {
             'loc': [
                 '/opt/ros/humble/bin/ros2 launch slam_control localization.launch.py',
@@ -285,8 +373,10 @@ class SimpleCartographerStarter:
             os.makedirs(log_d, exist_ok=True)
         time_str = time.strftime("%Y%m%d_%H%M%S")
         log_file_path = os.path.join(log_d, f"log_cartographer_{time_str}.log")
+        self.log_file_path = log_file_path
         self.log_file = open(log_file_path, "a")
         
+        self.mode = mode
         self.process = subprocess.Popen(
             cmd, preexec_fn=os.setsid,
             stdout=self.log_file,
@@ -295,6 +385,37 @@ class SimpleCartographerStarter:
         )
         return self.process
     
+    def is_alive(self):
+        return self.process is not None and self.process.poll() is None
+
+    def wait_for_first_mapping_node(self, timeout_sec=20.0):
+        """Wait until PoseGraph receives the first mapping node.
+
+        `Adding submap to PoseGraph` is emitted from PoseGraph2D::AddNode(), so
+        it is a stronger readiness signal than merely seeing a trajectory ID.
+        """
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        offset = 0
+        while time.monotonic() < deadline:
+            if not self.is_alive():
+                return False, 'cartographer_process_exited_before_first_node'
+            path = self.log_file_path
+            if path and os.path.exists(path):
+                try:
+                    with open(path, 'r', errors='replace') as handle:
+                        handle.seek(offset)
+                        chunk = handle.read()
+                        offset = handle.tell()
+                    if 'Adding submap to PoseGraph' in chunk:
+                        logger.info('Fresh mapping first PoseGraph node is ready.')
+                        return True, 'first_pose_graph_node_ready'
+                    if 'Check failed:' in chunk or 'FATAL' in chunk:
+                        return False, 'cartographer_fatal_before_first_node'
+                except Exception as error:
+                    logger.warning('Unable to inspect mapping log readiness: %s', error)
+            time.sleep(0.2)
+        return False, 'mapping_first_node_timeout'
+
     def _build_command(self, mode, map_file, configuration_basename=None):
         # 使用副本以避免修改全局列表
         if mode == 'update' and map_file is not None:
@@ -319,14 +440,27 @@ class SimpleCartographerStarter:
     
     def stop(self):
         if self.process:
-            pid = self.process.pid
-            pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGINT)
-            self.process.wait()
-            self.process = None
-            if hasattr(self, 'log_file') and self.log_file:
-                self.log_file.close()
-                self.log_file = None
+            try:
+                if self.process.poll() is None:
+                    pid = self.process.pid
+                    pgid = os.getpgid(pid)
+                    os.killpg(pgid, signal.SIGINT)
+                    self.process.wait(timeout=10.0)
+            except ProcessLookupError:
+                pass
+            except subprocess.TimeoutExpired:
+                logger.warning('Cartographer did not stop on SIGINT; terminating process group.')
+                try:
+                    os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                self.process.wait(timeout=5.0)
+            finally:
+                self.process = None
+                self.mode = None
+                if self.log_file:
+                    self.log_file.close()
+                    self.log_file = None
             time.sleep(1)
 
 
