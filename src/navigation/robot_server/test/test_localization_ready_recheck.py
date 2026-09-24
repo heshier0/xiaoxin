@@ -54,9 +54,14 @@ def _load_method(name):
         'BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC': 1.0,
         'BOOT_INITIAL_POSE_SETTLE_SEC': 0.0,
         'LOCALIZATION_SWITCH_SETTLE_SEC': 0.0,
-        'STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS': 3,
-        'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC': 5.0,
-        'STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC': 12.0,
+        'STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS': 4,
+        'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC': 3.0,
+        'STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC': 8.0,
+        'STARTUP_DOCK_STRICT_ORIGIN_SCORE': 0.50,
+        'STARTUP_DOCK_RELAXED_ORIGIN_SCORE': 0.46,
+        'STARTUP_DOCK_MIN_MATCH_SCORE': 0.56,
+        'STARTUP_DOCK_CONSENSUS_SAMPLES': 3,
+        'STARTUP_DOCK_MAX_SCORE_SPREAD': 0.10,
         'STARTUP_DOCK_REVERSE_YAW': True,
         'STARTUP_DOCK_FORWARD_OFFSET': 0.050,
         'STARTUP_DOCK_LATERAL_OFFSET': 0.026,
@@ -139,6 +144,8 @@ def test_dock_startup_rejects_low_scan_score_and_waits_full_probe_timeout():
     server._publish_initial_pose_and_wait_status = publish
     server._scan_relocalization_status_ok = lambda _status: False
     server._scan_relocalization_seed_pose_ok = lambda _status: False
+    server._startup_dock_seed_consensus_ok = lambda _status: False
+    server._prepare_startup_relocalization_retry = lambda *_args: True
     server._matched_pose_from_status = lambda _status: None
     stable_calls = []
     server._wait_stable_relocalized_pose = lambda pose, *_args, **_kwargs: (
@@ -156,11 +163,11 @@ def test_dock_startup_rejects_low_scan_score_and_waits_full_probe_timeout():
     types.MethodType(
         _load_method('_restore_initial_pose_when_ready_locked'), server)(7)
 
-    assert validation_timeouts == [12.0]
+    assert validation_timeouts == [8.0]
     assert stable_calls == []
     assert switch_calls == []
     assert untrusted == [
-        'startup pose restore did not match the current scan']
+        'fixed dock startup awaiting temporal scan consensus']
 
 
 @pytest.mark.parametrize('blocked_by', ['subscriber', 'map'])
@@ -269,6 +276,8 @@ class FakeServer:
         self._startup_relocalization_retry_after_monotonic = 0.0
         self._startup_relocalization_probe_exhausted_logged = False
         self._startup_relocalization_rejection_logged_id = None
+        self._startup_dock_evidence = []
+        self._startup_dock_evidence_lock = threading.Lock()
         self._relocalization_condition = threading.Condition()
         self._latest_relocalization_trajectory_id = 3
         requested_pose = {'x': 1.0, 'y': 2.0, 'yaw': 0.3}
@@ -379,6 +388,17 @@ def _bind_recover(server):
     seed_pose_ok = _load_method('_scan_relocalization_seed_pose_ok')
     server._scan_relocalization_seed_pose_ok = types.MethodType(
         seed_pose_ok, server)
+    record_evidence = _load_method('_record_startup_dock_evidence')
+    server._record_startup_dock_evidence = types.MethodType(
+        record_evidence, server)
+    consensus_ok = _load_method('_startup_dock_seed_consensus_ok')
+    server._startup_dock_seed_consensus_ok = types.MethodType(
+        consensus_ok, server)
+    # These unit tests focus on relocalization evidence/commit semantics.
+    # Runtime pose stability has dedicated tests and is stubbed here.
+    server._wait_stable_startup_dock_pose = (
+        lambda expected_pose, *_args, **_kwargs:
+        tuple(expected_pose) if server._check_pose_health()[0] else None)
     method = _load_method('_try_recover_startup_localization_ready')
     server._try_recover_startup_localization_ready = types.MethodType(
         method, server)
@@ -443,6 +463,40 @@ def test_saved_or_manual_seed_uses_its_origin_scan_score():
     assert not seed_ok({'origin_score': 0.499})
     assert not seed_ok({'origin_score': float('nan')})
     assert not seed_ok({})
+
+
+def test_fixed_dock_temporal_consensus_accepts_repeatable_seed_evidence():
+    server = FakeServer()
+    _bind_recover(server)
+    # Three independent scan probes agree that the calibrated dock seed itself
+    # is plausible, even though a proposed correction is rejected.
+    samples = [
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.61, 'origin_score': 0.47},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.62, 'origin_score': 0.49},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.60, 'origin_score': 0.48},
+    ]
+    assert not server._startup_dock_seed_consensus_ok(samples[0])
+    assert not server._startup_dock_seed_consensus_ok(samples[1])
+    assert server._startup_dock_seed_consensus_ok(samples[2])
+
+
+def test_fixed_dock_consensus_rejects_unstable_or_weak_evidence():
+    server = FakeServer()
+    _bind_recover(server)
+    weak = [
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.58, 'origin_score': 0.47},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.58, 'origin_score': 0.49},
+        {'accepted': False, 'matched': False, 'reason': 'no_match',
+         'score': 0.20, 'origin_score': 0.43},
+    ]
+    assert not server._startup_dock_seed_consensus_ok(weak[0])
+    assert not server._startup_dock_seed_consensus_ok(weak[1])
+    assert not server._startup_dock_seed_consensus_ok(weak[2])
 
 
 def test_manual_map_click_uses_tightened_relocalization_tolerances():
@@ -899,7 +953,7 @@ def test_missing_probe_result_retries_with_a_limit():
     exhausted._last_relocalization_status = None
     exhausted._startup_relocalization_started_monotonic = (
         time.monotonic() - 13.0)
-    exhausted._startup_relocalization_probe_attempts = 3
+    exhausted._startup_relocalization_probe_attempts = 4
 
     assert not _recover(exhausted, 'retry exhausted')
     assert exhausted.navigator.requests == []
@@ -932,7 +986,7 @@ def test_rejected_probe_retries_once_cooldown_expires():
     assert server._startup_relocalization_probe_attempts == 2
 
     max_attempts = FakeServer()
-    max_attempts._startup_relocalization_probe_attempts = 3
+    max_attempts._startup_relocalization_probe_attempts = 4
     max_attempts._last_relocalization_status.update({
         'matched': False,
         'accepted': False,

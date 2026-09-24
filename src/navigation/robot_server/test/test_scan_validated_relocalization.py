@@ -74,7 +74,7 @@ def test_post_goal_anchor_is_safe_by_default_and_transactional():
             'def _post_goal_self_localize_after_single_goal', 1)[0]
 
     assert 'ROBOT_POST_GOAL_SELF_LOCALIZATION_ENABLED", "false"' in text
-    assert 'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC", "30.0"' in text
+    assert 'STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC", "3.0"' in text
     assert 'SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE = max(\n    0.50,' in text
     assert 'self.post_goal_self_localization_enabled = False' in text
     assert 'self.queue_odom_map_fusion_enabled = False' in text
@@ -141,8 +141,8 @@ def test_manual_candidate_floor_does_not_relax_automatic_acceptance():
     assert 'kMinInitialRelocalizationScoreFloor = 0.62' in text
     assert 'kMinNontrivialInitialRelocalizationScore = 0.65' in text
     assert 'kLocalLinearSearchWindow = 1.20' in text
-    assert 'kMaxAcceptedCorrectionDistance = 0.50' in text
-    assert 'kMaxAcceptedCorrectionYaw = 0.30' in text
+    assert 'kMaxAcceptedCorrectionDistance = 0.15' in text
+    assert 'kMaxAcceptedCorrectionYaw = 0.12' in text
     assert 'kMinScoreImprovement = 0.03' in text
     assert 'kMinInitialRelocalizationCandidateScore,\n          &score' in text
     assert 'report_result(matched, accepted' in text
@@ -213,7 +213,7 @@ def test_stale_relocalization_workers_cannot_commit_trusted_pose():
         '_publish_initial_pose_and_wait_status(') < restore_body.index(
             '_switch_to_navigation_localization_if_needed(')
     assert restore_body.index(
-        '_scan_relocalization_seed_pose_ok(') < restore_body.index(
+        '_startup_dock_seed_consensus_ok(') < restore_body.index(
             '_switch_to_navigation_localization_if_needed(')
     assert '_save_pose_to_file(' not in restore_body
     assert '_publish_initial_pose_and_wait_status(' in switch_body

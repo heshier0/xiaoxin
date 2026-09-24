@@ -152,10 +152,13 @@ class FakeServer:
         self._last_scan = None
         self._last_scan_monotonic = 0.0
         self._scan_generation = 0
+        self._nav_task_active = threading.Event()
+        self._nav_task_active.set()
         self.queue_home_landing_tolerance = 0.25
         self.queue_home_landing_skip_yaw = True
         self.queue_home_landing_skip_anchor = True
         self.queue_home_landing_skip_final_refine = True
+        self.queue_segment_finalize_enabled = True
         self.queue_segment_arrival_tolerance = 0.08
         self.queue_segment_final_yaw_tolerance = 0.08
         self.queue_segment_final_timeout = 1.0
@@ -193,6 +196,9 @@ class FakeServer:
         self.single_final_align_max_speed = 0.08
         self.single_final_direct_yaw_gain = 0.14
         self.charge_signal_active = False
+
+    def _check_navigation_pose_health(self, require_good=False):
+        return True, ''
 
     def _normalize_angle(self, angle):
         return math.atan2(math.sin(angle), math.cos(angle))
@@ -986,16 +992,21 @@ def test_complete_go_home_docking_rejects_transient_charging_status(monkeypatch)
     assert manager.server.state == RobotState.DOCKING
 
 
-def test_home_landing_finalize_accepts_xy_without_yaw_alignment():
-    manager = make_manager((0.39, 0.08, 0.0))
-    manager.server.navigator.pose = (0.39, 0.08, 0.0)
+def test_home_landing_skip_yaw_flag_is_ignored_and_full_pose_finalize_runs(monkeypatch):
+    manager = make_manager((0.25, 0.08, 0.0))
+    calls = []
 
+    def finalize(idx, total, x, y, yaw, tag=None):
+        calls.append((idx, total, x, y, yaw, tag))
+        return TaskResult.SUCCEEDED
+
+    monkeypatch.setattr(manager, '_finalize_queue_segment_pose_impl', finalize)
     result = manager._finalize_queue_segment_pose(
-        2, 2, 0.25, 0.08, math.pi, tag="__home_landing__",
-        waypoint={"home_landing": True, "skip_yaw_finalize": True})
+        2, 2, 0.25, 0.08, math.pi, tag='__home_landing__',
+        waypoint={'home_landing': True, 'skip_yaw_finalize': True})
 
     assert result == TaskResult.SUCCEEDED
-    assert manager.navigator.goals == []
+    assert calls == [(2, 2, 0.25, 0.08, math.pi, '__home_landing__')]
 
 
 def test_home_landing_skips_anchor_and_final_refine(monkeypatch):
@@ -1097,7 +1108,7 @@ def test_single_finalize_aligns_yaw_when_close_but_not_strict_xy(monkeypatch):
         lambda: now["value"])
     monkeypatch.setattr(
         "robot_server.navigation_task_manager.time.sleep",
-        lambda _duration: now.update(value=99.0))
+        lambda duration: now.update(value=now["value"] + max(0.12, float(duration))))
 
     result = manager._finalize_single_goal_pose(0.0, 0.0, 0.0)
 
