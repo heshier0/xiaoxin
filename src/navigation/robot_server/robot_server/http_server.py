@@ -91,7 +91,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260924-noqr-r3.4-dock-consensus"
+NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260924-noqr-r3.5-dock-startup-fix"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -336,9 +336,9 @@ STARTUP_DOCK_MAX_SCORE_SPREAD = max(
 STARTUP_DOCK_CANDIDATE_MIN_SCORE = max(
     STARTUP_DOCK_MIN_MATCH_SCORE, float(os.environ.get(
         "ROBOT_STARTUP_DOCK_CANDIDATE_MIN_SCORE", "0.65")))
-STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE = max(
-    0.35, float(os.environ.get(
-        "ROBOT_STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE", "0.45")))
+STARTUP_DOCK_CANDIDATE_MIN_SCORE_IMPROVEMENT = max(
+    0.0, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_CANDIDATE_MIN_SCORE_IMPROVEMENT", "0.15")))
 STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE = max(
     0.10, float(os.environ.get(
         "ROBOT_STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE", "0.50")))
@@ -784,6 +784,8 @@ class NavigationServer:
         self._startup_dock_evidence = []
         self._startup_dock_evidence_lock = threading.Lock()
         self._startup_dock_candidate_promotions = 0
+        self._startup_implicit_relocalization_status = None
+        self._startup_implicit_relocalization_generation = None
         self._localization_drift_lock = threading.Lock()
         self._latest_localization_drift = None
         self._latest_localization_drift_time = 0.0
@@ -878,6 +880,8 @@ class NavigationServer:
             self._startup_relocalization_retry_after_monotonic = 0.0
             self._startup_relocalization_probe_exhausted_logged = False
             self._startup_relocalization_rejection_logged_id = None
+            self._startup_implicit_relocalization_status = None
+            self._startup_implicit_relocalization_generation = None
             self._last_localization_failure_reason = None
             self._relocalization_request_context = {}
             with self._relocalization_condition:
@@ -1553,6 +1557,8 @@ class NavigationServer:
                 self._startup_relocalization_retry_after_monotonic = 0.0
                 self._startup_relocalization_probe_exhausted_logged = False
                 self._startup_relocalization_rejection_logged_id = None
+                self._startup_implicit_relocalization_status = None
+                self._startup_implicit_relocalization_generation = None
             dock_evidence_lock = getattr(self, '_startup_dock_evidence_lock', None)
             if dock_evidence_lock is not None:
                 with dock_evidence_lock:
@@ -1661,6 +1667,55 @@ class NavigationServer:
                 validation_timeout = max(
                     self.post_goal_self_localization_timeout,
                     STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC)
+
+                # Cartographer may finish its automatic startup trajectory
+                # before FixedDockPoseRestorer publishes an explicit initial
+                # pose.  A request_id=0 result is valid startup evidence when
+                # it is accepted, high quality, and remains inside the local
+                # dock search region.  Consume it before publishing the older
+                # configured dock seed; otherwise a correct localization can
+                # be overwritten by a stale tag_0/dock calibration.
+                implicit_status = None
+                with self._localization_generation_lock:
+                    if (
+                        getattr(
+                            self, '_startup_implicit_relocalization_generation',
+                            None) == generation
+                    ):
+                        stored_implicit = getattr(
+                            self, '_startup_implicit_relocalization_status', None)
+                        implicit_status = (
+                            dict(stored_implicit)
+                            if isinstance(stored_implicit, dict) else None)
+                if (
+                    implicit_status is not None
+                    and self._startup_implicit_relocalization_result_ok(
+                        implicit_status)
+                ):
+                    implicit_pose = self._matched_pose_from_status(
+                        implicit_status)
+                    if implicit_pose is not None:
+                        stable_pose = self._wait_stable_startup_dock_pose(
+                            implicit_pose,
+                            "implicit Cartographer dock startup localization",
+                            validation_timeout, generation)
+                        if stable_pose is not None:
+                            logger.info(
+                                "Using accepted implicit Cartographer startup "
+                                "localization; skipping configured dock seed "
+                                "publish: pose=(%.3f, %.3f, %.3f) score=%.3f",
+                                stable_pose[0], stable_pose[1], stable_pose[2],
+                                float(implicit_status.get('score', 0.0)))
+                            if self._switch_to_navigation_localization_if_needed(
+                                    "accepted implicit Cartographer startup "
+                                    "localization", generation, stable_pose):
+                                return
+                        else:
+                            logger.warning(
+                                "Implicit Cartographer startup localization "
+                                "was accepted but did not remain stable; "
+                                "falling back to explicit dock-seed validation")
+
                 scan_status, _ = self._publish_initial_pose_and_wait_status(
                     requested_pose, validation_timeout, generation)
                 if generation != self._current_localization_generation():
@@ -1987,14 +2042,27 @@ class NavigationServer:
             request_contexts = getattr(
                 self, '_relocalization_request_context', None)
             if request_contexts is None:
-                request_context = {
-                    'generation': self._localization_generation,
-                    'source': getattr(
-                        self, '_localization_source', 'unknown'),
-                }
+                request_context = (
+                    None if status['request_id'] == 0 else {
+                        'generation': self._localization_generation,
+                        'source': getattr(
+                            self, '_localization_source', 'unknown'),
+                    })
             else:
                 request_context = request_contexts.get(
                     status['request_id'])
+            implicit_startup = False
+            if (
+                request_context is None
+                and phase == 'result'
+                and status['request_id'] == 0
+                and self._startup_implicit_relocalization_result_ok(status)
+            ):
+                request_context = {
+                    'generation': self._localization_generation,
+                    'source': 'implicit_startup_localization',
+                }
+                implicit_startup = True
             request_is_current = (
                 request_context is not None
                 and request_context.get('generation') ==
@@ -2017,6 +2085,10 @@ class NavigationServer:
                     self._last_relocalization_diagnostic = dict(status)
                     self._last_relocalization_diagnostic['source'] = (
                         request_context.get('source', 'unknown'))
+                    if implicit_startup:
+                        self._startup_implicit_relocalization_status = dict(status)
+                        self._startup_implicit_relocalization_generation = (
+                            self._localization_generation)
                 self._relocalization_condition.notify_all()
         if phase == 'started':
             logger.info(
@@ -2032,6 +2104,16 @@ class NavigationServer:
             float(status.get('correction_distance', 0.0)),
             float(status.get('correction_yaw', 0.0)),
             status.get('reason', 'unknown'))
+        if implicit_startup:
+            matched_pose = self._matched_pose_from_status(status)
+            logger.info(
+                "Accepted implicit Cartographer startup localization evidence: "
+                "trajectory=%s matched_pose=%s score=%.3f",
+                status.get('trajectory_id'), matched_pose,
+                float(status.get('score', 0.0)))
+            # FixedDockPoseRestorer consumes this result after the static map
+            # is ready. Do not start another old-seed probe here.
+            return
         self._try_recover_startup_localization_ready(
             "Cartographer relocalization result")
 
@@ -3531,6 +3613,65 @@ class NavigationServer:
             and spread <= STARTUP_DOCK_MAX_SCORE_SPREAD
         )
 
+    def _startup_implicit_relocalization_result_ok(self, status):
+        """Accept only a safe automatic Cartographer startup result.
+
+        request_id=0 is emitted by Cartographer's own startup trajectory rather
+        than by an explicit /initialpose request.  It is valid only during the
+        fixed-dock startup phase, must already be accepted by Cartographer, and
+        must remain inside the small dock-local search region around the
+        configured seed.  This prevents delayed/stale request_id=0 results from
+        unlocking navigation later in a run.
+        """
+        if not isinstance(status, dict):
+            return False
+        if int(status.get('request_id', -1)) != 0:
+            return False
+        active_request = getattr(
+            self, '_startup_relocalization_request_id', None)
+        if active_request not in (None, -1):
+            # Once an explicit fixed-dock probe is in flight, request_id=0 is
+            # no longer startup evidence; it can only be a delayed result from
+            # an earlier Cartographer trajectory.
+            return False
+        if status.get('accepted') is not True or status.get('matched') is not True:
+            return False
+        try:
+            score = float(status.get('score', 0.0))
+            correction_distance = float(
+                status.get('correction_distance', float('inf')))
+            correction_yaw = float(
+                status.get('correction_yaw', float('inf')))
+        except (TypeError, ValueError):
+            return False
+        if (
+            score < STARTUP_DOCK_CANDIDATE_MIN_SCORE
+            or correction_distance > STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE
+            or correction_yaw > STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW
+        ):
+            return False
+        localization_status = self._get_localization_status()
+        if (
+            localization_status.get('navigation_ready')
+            or localization_status.get('mode') not in (
+                'navigation_local_initializing',
+                'dock_startup_navigation_local',
+                'startup_global')
+            or localization_status.get('config') != NAVIGATION_LOCALIZATION_CONFIG
+        ):
+            return False
+        seed = getattr(self, '_startup_relocalization_seed_pose', None)
+        matched_pose = self._matched_pose_from_status(status)
+        if seed is None or matched_pose is None:
+            return False
+        shift = self._distance_xy(
+            matched_pose[0], matched_pose[1], seed[0], seed[1])
+        yaw_shift = abs(self._normalize_angle(matched_pose[2] - seed[2]))
+        return (
+            shift <= STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE
+            and yaw_shift <= STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW
+        )
+
     def _startup_dock_consensus_candidate(self):
         """Return a repeatable nearby matched pose, or None.
 
@@ -3553,8 +3694,10 @@ class NavigationServer:
                 not item.get('matched')
                 or item.get('matched_pose') is None
                 or float(item.get('score', 0.0)) < STARTUP_DOCK_CANDIDATE_MIN_SCORE
-                or float(item.get('origin_score', 0.0)) <
-                STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE
+                or (
+                    float(item.get('score', 0.0))
+                    - float(item.get('origin_score', 0.0))
+                ) < STARTUP_DOCK_CANDIDATE_MIN_SCORE_IMPROVEMENT
                 or float(item.get('correction_distance', float('inf'))) >
                 STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE
                 or float(item.get('correction_yaw', float('inf'))) >

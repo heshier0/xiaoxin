@@ -209,12 +209,25 @@ def test_stale_relocalization_workers_cannot_commit_trusted_pose():
     assert '_save_pose_to_file(' not in manual_apply_body
     assert '"status": "pending"' not in manual_handler
     assert "'status': 'pending'" in manual_handler
-    assert restore_body.index(
-        '_publish_initial_pose_and_wait_status(') < restore_body.index(
-            '_switch_to_navigation_localization_if_needed(')
-    assert restore_body.index(
-        '_startup_dock_seed_consensus_ok(') < restore_body.index(
-            '_switch_to_navigation_localization_if_needed(')
+    # r3.5 has two safe startup paths: an accepted implicit Cartographer
+    # result can be committed only after dock-local validation + stable hold,
+    # while the explicit fixed-dock seed path must still publish and validate
+    # before committing navigation readiness.
+    implicit_guard = restore_body.index(
+        '_startup_implicit_relocalization_result_ok(')
+    implicit_stable = restore_body.index(
+        '_wait_stable_startup_dock_pose(', implicit_guard)
+    implicit_switch = restore_body.index(
+        '_switch_to_navigation_localization_if_needed(', implicit_stable)
+    assert implicit_guard < implicit_stable < implicit_switch
+    explicit_publish = restore_body.index(
+        '_publish_initial_pose_and_wait_status(')
+    explicit_switch = restore_body.index(
+        '_switch_to_navigation_localization_if_needed(', explicit_publish)
+    assert explicit_publish < explicit_switch
+    explicit_consensus = restore_body.index(
+        '_startup_dock_seed_consensus_ok(', explicit_publish)
+    assert explicit_consensus < explicit_switch
     assert '_save_pose_to_file(' not in restore_body
     assert '_publish_initial_pose_and_wait_status(' in switch_body
     assert '_scan_relocalization_seed_pose_ok(' in switch_body

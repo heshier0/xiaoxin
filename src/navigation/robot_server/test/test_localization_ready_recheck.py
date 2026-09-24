@@ -1,4 +1,5 @@
 import ast
+import json
 import math
 import os
 from pathlib import Path
@@ -63,7 +64,7 @@ def _load_method(name):
         'STARTUP_DOCK_CONSENSUS_SAMPLES': 3,
         'STARTUP_DOCK_MAX_SCORE_SPREAD': 0.10,
         'STARTUP_DOCK_CANDIDATE_MIN_SCORE': 0.65,
-        'STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE': 0.45,
+        'STARTUP_DOCK_CANDIDATE_MIN_SCORE_IMPROVEMENT': 0.15,
         'STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE': 0.50,
         'STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW': 0.20,
         'STARTUP_DOCK_CANDIDATE_MAX_POSITION_SPREAD': 0.06,
@@ -76,6 +77,7 @@ def _load_method(name):
         'STARTUP_DOCK_LATERAL_OFFSET': 0.026,
         'STARTUP_LOCALIZATION_CONFIG': NAVIGATION_CONFIG,
         'logger': FakeLogger(),
+        'json': json,
         'math': math,
         'os': os,
         'threading': threading,
@@ -410,6 +412,9 @@ def _bind_recover(server):
     consensus_ok = _load_method('_startup_dock_seed_consensus_ok')
     server._startup_dock_seed_consensus_ok = types.MethodType(
         consensus_ok, server)
+    implicit_ok = _load_method('_startup_implicit_relocalization_result_ok')
+    server._startup_implicit_relocalization_result_ok = types.MethodType(
+        implicit_ok, server)
     candidate_consensus = _load_method('_startup_dock_consensus_candidate')
     server._startup_dock_consensus_candidate = types.MethodType(
         candidate_consensus, server)
@@ -528,21 +533,113 @@ def test_fixed_dock_consensus_rejects_unstable_or_weak_evidence():
     assert not server._startup_dock_seed_consensus_ok(weak[2])
 
 
+def test_callback_keeps_valid_request_zero_startup_result_for_restorer():
+    server = FakeServer()
+    _bind_recover(server)
+    server._startup_implicit_relocalization_status = None
+    server._startup_implicit_relocalization_generation = None
+    server._startup_relocalization_request_id = None
+    callback = types.MethodType(
+        _load_method('_relocalization_status_callback'), server)
+    msg = types.SimpleNamespace(data=json.dumps({
+        'phase': 'result',
+        'trajectory_id': 1,
+        'request_id': 0,
+        'matched': True,
+        'accepted': True,
+        'reason': 'accepted',
+        'score': 0.695,
+        'origin_score': 0.551,
+        'correction_distance': 0.112,
+        'correction_yaw': 0.024,
+        'requested_pose': {'x': 1.1, 'y': 2.0, 'yaw': 0.3},
+        'matched_pose': {'x': 1.25, 'y': 2.01, 'yaw': 0.32},
+    }))
+    callback(msg)
+    assert server._startup_implicit_relocalization_generation == 7
+    assert server._startup_implicit_relocalization_status is not None
+    assert server._startup_implicit_relocalization_status['request_id'] == 0
+    assert server._last_relocalization_diagnostic['source'] == (
+        'implicit_startup_localization')
+
+
+def test_implicit_startup_result_accepts_request_zero_near_fixed_dock():
+    server = FakeServer()
+    _bind_recover(server)
+    server._startup_relocalization_request_id = None
+    status = {
+        'request_id': 0,
+        'accepted': True,
+        'matched': True,
+        'score': 0.695,
+        'origin_score': 0.551,
+        'correction_distance': 0.112,
+        'correction_yaw': 0.024,
+        'matched_pose': {'x': 1.25, 'y': 2.01, 'yaw': 0.32},
+    }
+    assert server._startup_implicit_relocalization_result_ok(status)
+
+
+def test_implicit_startup_result_rejects_stale_or_far_evidence():
+    server = FakeServer()
+    _bind_recover(server)
+    base = {
+        'request_id': 0,
+        'accepted': True,
+        'matched': True,
+        'score': 0.70,
+        'origin_score': 0.50,
+        'correction_distance': 0.11,
+        'correction_yaw': 0.02,
+        'matched_pose': {'x': 1.25, 'y': 2.0, 'yaw': 0.32},
+    }
+    assert not server._startup_implicit_relocalization_result_ok(
+        {**base, 'matched_pose': {'x': 1.8, 'y': 2.0, 'yaw': 0.32}})
+    server._navigation_localization_ready.set()
+    assert not server._startup_implicit_relocalization_result_ok(base)
+
+
+def test_shifted_dock_candidate_uses_score_improvement_not_old_origin_score():
+    server = FakeServer()
+    _bind_recover(server)
+    server._startup_dock_evidence = []
+    statuses = [
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.711, 'origin_score': 0.359, 'correction_distance': 0.250,
+         'correction_yaw': 0.030,
+         'matched_pose': {'x': 1.250, 'y': 2.000, 'yaw': 0.32}},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.683, 'origin_score': 0.340, 'correction_distance': 0.255,
+         'correction_yaw': 0.018,
+         'matched_pose': {'x': 1.250, 'y': 1.950, 'yaw': 0.31}},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.713, 'origin_score': 0.325, 'correction_distance': 0.255,
+         'correction_yaw': 0.036,
+         'matched_pose': {'x': 1.250, 'y': 2.050, 'yaw': 0.33}},
+    ]
+    for status in statuses:
+        server._record_startup_dock_evidence(status)
+    candidate = server._startup_dock_consensus_candidate()
+    assert candidate is not None
+    assert candidate[0] == pytest.approx(1.25)
+    assert candidate[1] == pytest.approx(2.0)
+
+
 def test_shifted_fixed_dock_requires_repeatable_candidate_consensus():
     server = FakeServer()
     _bind_recover(server)
     server._startup_dock_evidence = []
     statuses = [
         {'accepted': False, 'matched': True, 'reason': 'safety_gate',
-         'score': 0.70, 'origin_score': 0.56, 'correction_distance': 0.252,
+         'score': 0.70, 'origin_score': 0.34, 'correction_distance': 0.252,
          'correction_yaw': 0.025,
          'matched_pose': {'x': 1.251, 'y': 1.998, 'yaw': 0.324}},
         {'accepted': False, 'matched': True, 'reason': 'safety_gate',
-         'score': 0.72, 'origin_score': 0.57, 'correction_distance': 0.249,
+         'score': 0.72, 'origin_score': 0.33, 'correction_distance': 0.249,
          'correction_yaw': 0.022,
          'matched_pose': {'x': 1.248, 'y': 2.002, 'yaw': 0.322}},
         {'accepted': False, 'matched': True, 'reason': 'safety_gate',
-         'score': 0.69, 'origin_score': 0.55, 'correction_distance': 0.251,
+         'score': 0.69, 'origin_score': 0.32, 'correction_distance': 0.251,
          'correction_yaw': 0.024,
          'matched_pose': {'x': 1.250, 'y': 2.001, 'yaw': 0.323}},
     ]
