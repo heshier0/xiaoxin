@@ -62,6 +62,15 @@ def _load_method(name):
         'STARTUP_DOCK_MIN_MATCH_SCORE': 0.56,
         'STARTUP_DOCK_CONSENSUS_SAMPLES': 3,
         'STARTUP_DOCK_MAX_SCORE_SPREAD': 0.10,
+        'STARTUP_DOCK_CANDIDATE_MIN_SCORE': 0.65,
+        'STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE': 0.45,
+        'STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE': 0.50,
+        'STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW': 0.20,
+        'STARTUP_DOCK_CANDIDATE_MAX_POSITION_SPREAD': 0.06,
+        'STARTUP_DOCK_CANDIDATE_MAX_YAW_SPREAD': 0.06,
+        'STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS': 1,
+        'STARTUP_DOCK_POSE_TOLERANCE_M': 0.15,
+        'STARTUP_DOCK_YAW_TOLERANCE_RAD': 0.12,
         'STARTUP_DOCK_REVERSE_YAW': True,
         'STARTUP_DOCK_FORWARD_OFFSET': 0.050,
         'STARTUP_DOCK_LATERAL_OFFSET': 0.026,
@@ -145,6 +154,7 @@ def test_dock_startup_rejects_low_scan_score_and_waits_full_probe_timeout():
     server._scan_relocalization_status_ok = lambda _status: False
     server._scan_relocalization_seed_pose_ok = lambda _status: False
     server._startup_dock_seed_consensus_ok = lambda _status: False
+    server._startup_dock_consensus_candidate = lambda: None
     server._prepare_startup_relocalization_retry = lambda *_args: True
     server._matched_pose_from_status = lambda _status: None
     stable_calls = []
@@ -278,6 +288,7 @@ class FakeServer:
         self._startup_relocalization_rejection_logged_id = None
         self._startup_dock_evidence = []
         self._startup_dock_evidence_lock = threading.Lock()
+        self._startup_dock_candidate_promotions = 0
         self._relocalization_condition = threading.Condition()
         self._latest_relocalization_trajectory_id = 3
         requested_pose = {'x': 1.0, 'y': 2.0, 'yaw': 0.3}
@@ -388,12 +399,23 @@ def _bind_recover(server):
     seed_pose_ok = _load_method('_scan_relocalization_seed_pose_ok')
     server._scan_relocalization_seed_pose_ok = types.MethodType(
         seed_pose_ok, server)
+    server._matched_pose_from_status = lambda status: (
+        (float(status['matched_pose']['x']),
+         float(status['matched_pose']['y']),
+         server._normalize_angle(float(status['matched_pose']['yaw'])))
+        if isinstance(status.get('matched_pose'), dict) else None)
     record_evidence = _load_method('_record_startup_dock_evidence')
     server._record_startup_dock_evidence = types.MethodType(
         record_evidence, server)
     consensus_ok = _load_method('_startup_dock_seed_consensus_ok')
     server._startup_dock_seed_consensus_ok = types.MethodType(
         consensus_ok, server)
+    candidate_consensus = _load_method('_startup_dock_consensus_candidate')
+    server._startup_dock_consensus_candidate = types.MethodType(
+        candidate_consensus, server)
+    promote_candidate = _load_method('_promote_startup_dock_candidate')
+    server._promote_startup_dock_candidate = types.MethodType(
+        promote_candidate, server)
     # These unit tests focus on relocalization evidence/commit semantics.
     # Runtime pose stability has dedicated tests and is stubbed here.
     server._wait_stable_startup_dock_pose = (
@@ -433,17 +455,21 @@ def test_startup_retry_accepts_only_the_scan_validated_fixed_seed():
     server._last_relocalization_status['reason'] = 'safety_gate'
     server._last_relocalization_status['score'] = 0.673
     server._last_relocalization_status['origin_score'] = 0.655
+    server._last_relocalization_status['correction_distance'] = 0.05
+    server._last_relocalization_status['correction_yaw'] = 0.02
 
     assert _recover(server, 'aligned startup scan')
     assert server._navigation_localization_ready.is_set()
 
-    ambiguous = FakeServer()
-    ambiguous._last_relocalization_status['accepted'] = False
-    ambiguous._last_relocalization_status['reason'] = 'safety_gate'
-    ambiguous._last_relocalization_status['score'] = 0.673
-    ambiguous._last_relocalization_status['origin_score'] = 0.655
-    ambiguous._last_relocalization_status['correction_distance'] = 0.8
-    assert _recover(ambiguous, 'fixed seed remains valid')
+    shifted = FakeServer()
+    shifted._last_relocalization_status['accepted'] = False
+    shifted._last_relocalization_status['reason'] = 'safety_gate'
+    shifted._last_relocalization_status['score'] = 0.673
+    shifted._last_relocalization_status['origin_score'] = 0.655
+    shifted._last_relocalization_status['correction_distance'] = 0.25
+    shifted._last_relocalization_status['matched_pose'] = {
+        'x': 1.25, 'y': 2.0, 'yaw': 0.3}
+    assert not _recover(shifted, 'shifted dock requires consensus')
 
     low_origin_score = FakeServer()
     low_origin_score._last_relocalization_status['accepted'] = False
@@ -472,11 +498,14 @@ def test_fixed_dock_temporal_consensus_accepts_repeatable_seed_evidence():
     # is plausible, even though a proposed correction is rejected.
     samples = [
         {'accepted': False, 'matched': True, 'reason': 'safety_gate',
-         'score': 0.61, 'origin_score': 0.47},
+         'score': 0.61, 'origin_score': 0.47, 'correction_distance': 0.05,
+         'correction_yaw': 0.02, 'matched_pose': {'x': 1.03, 'y': 2.0, 'yaw': 0.31}},
         {'accepted': False, 'matched': True, 'reason': 'safety_gate',
-         'score': 0.62, 'origin_score': 0.49},
+         'score': 0.62, 'origin_score': 0.49, 'correction_distance': 0.04,
+         'correction_yaw': 0.02, 'matched_pose': {'x': 1.04, 'y': 2.0, 'yaw': 0.31}},
         {'accepted': False, 'matched': True, 'reason': 'safety_gate',
-         'score': 0.60, 'origin_score': 0.48},
+         'score': 0.60, 'origin_score': 0.48, 'correction_distance': 0.05,
+         'correction_yaw': 0.02, 'matched_pose': {'x': 1.03, 'y': 2.0, 'yaw': 0.31}},
     ]
     assert not server._startup_dock_seed_consensus_ok(samples[0])
     assert not server._startup_dock_seed_consensus_ok(samples[1])
@@ -497,6 +526,76 @@ def test_fixed_dock_consensus_rejects_unstable_or_weak_evidence():
     assert not server._startup_dock_seed_consensus_ok(weak[0])
     assert not server._startup_dock_seed_consensus_ok(weak[1])
     assert not server._startup_dock_seed_consensus_ok(weak[2])
+
+
+def test_shifted_fixed_dock_requires_repeatable_candidate_consensus():
+    server = FakeServer()
+    _bind_recover(server)
+    server._startup_dock_evidence = []
+    statuses = [
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.70, 'origin_score': 0.56, 'correction_distance': 0.252,
+         'correction_yaw': 0.025,
+         'matched_pose': {'x': 1.251, 'y': 1.998, 'yaw': 0.324}},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.72, 'origin_score': 0.57, 'correction_distance': 0.249,
+         'correction_yaw': 0.022,
+         'matched_pose': {'x': 1.248, 'y': 2.002, 'yaw': 0.322}},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.69, 'origin_score': 0.55, 'correction_distance': 0.251,
+         'correction_yaw': 0.024,
+         'matched_pose': {'x': 1.250, 'y': 2.001, 'yaw': 0.323}},
+    ]
+    for status in statuses:
+        assert not server._startup_dock_seed_consensus_ok(status)
+    candidate = server._startup_dock_consensus_candidate()
+    assert candidate is not None
+    assert candidate[0] == pytest.approx(1.250, abs=0.005)
+    assert candidate[1] == pytest.approx(2.001, abs=0.005)
+    assert candidate[2] == pytest.approx(0.323, abs=0.01)
+
+
+def test_shifted_fixed_dock_candidate_rejects_unstable_matches():
+    server = FakeServer()
+    _bind_recover(server)
+    server._startup_dock_evidence = []
+    statuses = [
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.70, 'origin_score': 0.55, 'correction_distance': 0.25,
+         'correction_yaw': 0.02,
+         'matched_pose': {'x': 1.25, 'y': 2.00, 'yaw': 0.32}},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.71, 'origin_score': 0.56, 'correction_distance': 0.34,
+         'correction_yaw': 0.03,
+         'matched_pose': {'x': 1.34, 'y': 2.00, 'yaw': 0.33}},
+        {'accepted': False, 'matched': True, 'reason': 'safety_gate',
+         'score': 0.69, 'origin_score': 0.55, 'correction_distance': 0.26,
+         'correction_yaw': 0.02,
+         'matched_pose': {'x': 1.26, 'y': 2.00, 'yaw': 0.32}},
+    ]
+    for status in statuses:
+        server._record_startup_dock_evidence(status)
+    assert server._startup_dock_consensus_candidate() is None
+
+
+def test_promoted_dock_candidate_is_reprobed_before_navigation_ready():
+    server = FakeServer()
+    _bind_recover(server)
+    server._startup_dock_candidate_promotions = 0
+    server._startup_relocalization_request_id = None
+    server._startup_relocalization_expected_pose = None
+    server._startup_relocalization_seed_pose = (1.0, 2.0, 0.3)
+    requested = []
+    server._start_startup_relocalization_probe = (
+        lambda generation, context: requested.append(
+            (generation, context, server._startup_relocalization_seed_pose)) or True)
+    candidate = (1.25, 2.0, 0.32)
+    assert server._promote_startup_dock_candidate(
+        candidate, 7, 'unit test')
+    assert server._startup_relocalization_seed_pose == pytest.approx(candidate)
+    assert server._startup_dock_candidate_promotions == 1
+    assert requested and requested[0][2] == pytest.approx(candidate)
+    assert not server._navigation_localization_ready.is_set()
 
 
 def test_manual_map_click_uses_tightened_relocalization_tolerances():

@@ -91,7 +91,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260924-noqr-r3.3-dock-deterministic"
+NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260924-noqr-r3.4-dock-consensus"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -333,6 +333,27 @@ STARTUP_DOCK_CONSENSUS_SAMPLES = max(
     2, int(os.environ.get("ROBOT_STARTUP_DOCK_CONSENSUS_SAMPLES", "3")))
 STARTUP_DOCK_MAX_SCORE_SPREAD = max(
     0.01, float(os.environ.get("ROBOT_STARTUP_DOCK_MAX_SCORE_SPREAD", "0.10")))
+STARTUP_DOCK_CANDIDATE_MIN_SCORE = max(
+    STARTUP_DOCK_MIN_MATCH_SCORE, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_CANDIDATE_MIN_SCORE", "0.65")))
+STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE = max(
+    0.35, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE", "0.45")))
+STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE = max(
+    0.10, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE", "0.50")))
+STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW = max(
+    0.05, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW", "0.20")))
+STARTUP_DOCK_CANDIDATE_MAX_POSITION_SPREAD = max(
+    0.01, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_CANDIDATE_MAX_POSITION_SPREAD", "0.06")))
+STARTUP_DOCK_CANDIDATE_MAX_YAW_SPREAD = max(
+    0.01, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_CANDIDATE_MAX_YAW_SPREAD", "0.06")))
+STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS = max(
+    1, int(os.environ.get(
+        "ROBOT_STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS", "1")))
 STARTUP_DOCK_POSE_TOLERANCE_M = max(
     0.03, float(os.environ.get("ROBOT_STARTUP_DOCK_POSE_TOLERANCE_M", "0.15")))
 STARTUP_DOCK_YAW_TOLERANCE_RAD = max(
@@ -762,6 +783,7 @@ class NavigationServer:
         self._startup_relocalization_rejection_logged_id = None
         self._startup_dock_evidence = []
         self._startup_dock_evidence_lock = threading.Lock()
+        self._startup_dock_candidate_promotions = 0
         self._localization_drift_lock = threading.Lock()
         self._latest_localization_drift = None
         self._latest_localization_drift_time = 0.0
@@ -1537,6 +1559,7 @@ class NavigationServer:
                     self._startup_dock_evidence = []
             else:
                 self._startup_dock_evidence = []
+            self._startup_dock_candidate_promotions = 0
             pose = self._resolve_startup_pose()
             if pose:
                 requested_pose = (
@@ -1648,23 +1671,34 @@ class NavigationServer:
                     scan_status is not None
                     and self._scan_relocalization_status_ok(scan_status)
                 )
-                # Startup is physically constrained to the calibrated dock.
-                # Do not use the generic saved-pose origin-score gate here:
-                # require either a tightly bounded Cartographer correction or
-                # dock-specific scan evidence (one strict probe or temporal
-                # consensus across several relaxed probes).
+                # The configured dock pose is the local search prior, but a
+                # small physical dock/tag_0 shift is allowed.  A large rejected
+                # correction becomes a candidate only after repeated matches
+                # agree spatially; it is never applied from a single scan.
                 dock_evidence_ok = (
                     scan_status is not None
                     and self._startup_dock_seed_consensus_ok(scan_status)
                 )
+                dock_candidate = (
+                    None if corrected_pose_ok or dock_evidence_ok else
+                    self._startup_dock_consensus_candidate())
+                if dock_candidate is not None:
+                    self._set_localization_mode(
+                        "navigation_local_initializing",
+                        NAVIGATION_LOCALIZATION_CONFIG,
+                        generation)
+                    if self._promote_startup_dock_candidate(
+                            dock_candidate, generation,
+                            "initial fixed-dock validation"):
+                        return
                 if not corrected_pose_ok and not dock_evidence_ok:
                     origin_score = (
                         scan_status.get('origin_score')
                         if scan_status else None)
                     logger.warning(
                         "Fixed-dock startup scan is not yet convincing: "
-                        "source=%s origin_score=%s; keeping calibrated dock seed "
-                        "and continuing background verification",
+                        "source=%s origin_score=%s; collecting local dock "
+                        "candidate consensus",
                         pose.get('source', 'auto_restore'), origin_score)
                     self._set_localization_mode(
                         "navigation_local_initializing",
@@ -1676,10 +1710,11 @@ class NavigationServer:
                         "fixed dock startup awaiting temporal scan consensus",
                         generation)
                     return
-                # Physical dock occupancy is the startup prior.  The matcher
-                # validates the seed; a large proposed correction is diagnostic
-                # evidence, not permission to move the startup pose elsewhere.
-                expected_pose = requested_pose
+                expected_pose = (
+                    self._matched_pose_from_status(scan_status)
+                    if corrected_pose_ok else requested_pose)
+                if expected_pose is None:
+                    expected_pose = requested_pose
                 stable_pose = self._wait_stable_startup_dock_pose(
                     expected_pose,
                     "fixed dock startup pose restore",
@@ -2868,6 +2903,13 @@ class NavigationServer:
         corrected_pose_ok = self._scan_relocalization_status_ok(relocalization)
         dock_evidence_ok = self._startup_dock_seed_consensus_ok(
             relocalization)
+        dock_candidate = (
+            None if corrected_pose_ok or dock_evidence_ok else
+            self._startup_dock_consensus_candidate())
+        if dock_candidate is not None:
+            if self._promote_startup_dock_candidate(
+                    dock_candidate, current_generation, context):
+                return False
         if not corrected_pose_ok and not dock_evidence_ok:
             if self._startup_relocalization_rejection_logged_id != expected_request_id:
                 logger.warning(
@@ -2900,8 +2942,13 @@ class NavigationServer:
                 "a rejected correction: origin_score=%.3f dock_evidence=true",
                 float(relocalization['origin_score']))
 
+        stable_expected_pose = (
+            self._matched_pose_from_status(relocalization)
+            if corrected_pose_ok else expected_pose)
+        if stable_expected_pose is None:
+            stable_expected_pose = expected_pose
         stable_pose = self._wait_stable_startup_dock_pose(
-            expected_pose,
+            stable_expected_pose,
             f"startup recovery after {context}",
             STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC,
             current_generation)
@@ -3065,10 +3112,9 @@ class NavigationServer:
                 f'({self.manual_relocalization_max_correction_distance:.2f} m / '
                 f'{self.manual_relocalization_max_correction_yaw:.2f} rad).'
                 if is_manual_relocalization else
-                'Cartographer found a match, but the correction exceeded '
-                'the automatic safety limits '
-                f'({self.post_goal_self_localization_max_correction_distance:.2f} m / '
-                f'{self.post_goal_self_localization_max_correction_yaw:.2f} rad).')
+                'Cartographer found a nearby dock candidate; startup is '
+                'collecting repeated scan matches before accepting the shifted '
+                'dock pose.')
             reason = relocalization.get('reason') or 'safety_gate'
         elif not restore_done:
             error_code = 'startup_localization_pending'
@@ -3387,20 +3433,35 @@ class NavigationServer:
         )
 
     def _record_startup_dock_evidence(self, status):
+        """Record one fixed-dock scan result for temporal consensus.
+
+        The configured dock pose is a strong search prior, not an immutable
+        map truth.  The physical dock may have moved slightly or tag_0 may be
+        imprecise, so rejected safety-gate matches are retained as evidence.
+        """
         if not status:
             return None
         try:
             origin_score = float(status.get('origin_score'))
             match_score = float(status.get('score'))
+            correction_distance = float(status.get('correction_distance', 0.0))
+            correction_yaw = float(status.get('correction_yaw', 0.0))
         except (TypeError, ValueError):
             return None
-        if not math.isfinite(origin_score) or not math.isfinite(match_score):
+        if not all(math.isfinite(value) for value in (
+                origin_score, match_score, correction_distance,
+                correction_yaw)):
             return None
+        matched_pose = self._matched_pose_from_status(status)
         sample = {
             'origin_score': origin_score,
             'score': match_score,
             'matched': status.get('matched') is True,
+            'accepted': status.get('accepted') is True,
             'reason': str(status.get('reason', '')),
+            'correction_distance': correction_distance,
+            'correction_yaw': correction_yaw,
+            'matched_pose': matched_pose,
             'received': time.monotonic(),
         }
         lock = getattr(self, '_startup_dock_evidence_lock', None)
@@ -3408,20 +3469,33 @@ class NavigationServer:
             self._startup_dock_evidence = list(
                 getattr(self, '_startup_dock_evidence', []))
             self._startup_dock_evidence.append(sample)
+            keep = max(STARTUP_DOCK_CONSENSUS_SAMPLES * 3, 9)
+            self._startup_dock_evidence = self._startup_dock_evidence[-keep:]
         else:
             with lock:
                 self._startup_dock_evidence.append(sample)
-                keep = max(STARTUP_DOCK_CONSENSUS_SAMPLES * 2, 6)
+                keep = max(STARTUP_DOCK_CONSENSUS_SAMPLES * 3, 9)
                 self._startup_dock_evidence = self._startup_dock_evidence[-keep:]
         return sample
 
     def _startup_dock_seed_consensus_ok(self, status):
-        """Verify the known dock seed without trusting a large correction."""
+        """Return True only when the configured dock seed itself is plausible.
+
+        A high score alone is not enough: if the matcher repeatedly proposes a
+        20-30 cm shift, that is evidence that the physical dock/tag_0 location
+        moved slightly.  Such evidence is handled by candidate consensus below
+        instead of locking navigation to the stale configured seed.
+        """
         sample = self._record_startup_dock_evidence(status)
         if sample is None:
             return False
+        correction_is_small = (
+            0.0 <= sample['correction_distance'] <= STARTUP_DOCK_POSE_TOLERANCE_M
+            and 0.0 <= sample['correction_yaw'] <= STARTUP_DOCK_YAW_TOLERANCE_RAD
+        )
         if (
-            sample['origin_score'] >= STARTUP_DOCK_STRICT_ORIGIN_SCORE
+            correction_is_small
+            and sample['origin_score'] >= STARTUP_DOCK_STRICT_ORIGIN_SCORE
             and sample['matched']
             and sample['score'] >= STARTUP_DOCK_MIN_MATCH_SCORE
         ):
@@ -3436,10 +3510,17 @@ class NavigationServer:
         samples = samples[-STARTUP_DOCK_CONSENSUS_SAMPLES:]
         if len(samples) < STARTUP_DOCK_CONSENSUS_SAMPLES:
             return False
-        origins = [item['origin_score'] for item in samples]
-        matches = [item['score'] for item in samples if item['matched']]
-        if len(matches) < max(2, STARTUP_DOCK_CONSENSUS_SAMPLES - 1):
+        # Temporal agreement may validate the configured seed only when every
+        # recent matcher correction remains inside the seed tolerance.
+        if not all(
+            item['matched']
+            and item['correction_distance'] <= STARTUP_DOCK_POSE_TOLERANCE_M
+            and item['correction_yaw'] <= STARTUP_DOCK_YAW_TOLERANCE_RAD
+            for item in samples
+        ):
             return False
+        origins = [item['origin_score'] for item in samples]
+        matches = [item['score'] for item in samples]
         origin_median = sorted(origins)[len(origins) // 2]
         score_median = sorted(matches)[len(matches) // 2]
         spread = max(origins) - min(origins)
@@ -3449,6 +3530,126 @@ class NavigationServer:
             and score_median >= STARTUP_DOCK_MIN_MATCH_SCORE
             and spread <= STARTUP_DOCK_MAX_SCORE_SPREAD
         )
+
+    def _startup_dock_consensus_candidate(self):
+        """Return a repeatable nearby matched pose, or None.
+
+        This is intentionally local: startup is guaranteed to occur on the
+        charging dock, and the dock is expected to be fixed.  We therefore
+        accept only a small, repeatable correction around the configured seed
+        instead of doing whole-map global localization.
+        """
+        lock = getattr(self, '_startup_dock_evidence_lock', None)
+        if lock is None:
+            samples = list(getattr(self, '_startup_dock_evidence', []))
+        else:
+            with lock:
+                samples = list(self._startup_dock_evidence)
+        samples = samples[-STARTUP_DOCK_CONSENSUS_SAMPLES:]
+        if len(samples) < STARTUP_DOCK_CONSENSUS_SAMPLES:
+            return None
+        for item in samples:
+            if (
+                not item.get('matched')
+                or item.get('matched_pose') is None
+                or float(item.get('score', 0.0)) < STARTUP_DOCK_CANDIDATE_MIN_SCORE
+                or float(item.get('origin_score', 0.0)) <
+                STARTUP_DOCK_CANDIDATE_MIN_ORIGIN_SCORE
+                or float(item.get('correction_distance', float('inf'))) >
+                STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE
+                or float(item.get('correction_yaw', float('inf'))) >
+                STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW
+            ):
+                return None
+
+        poses = [tuple(item['matched_pose']) for item in samples]
+        xs = sorted(pose[0] for pose in poses)
+        ys = sorted(pose[1] for pose in poses)
+        x = xs[len(xs) // 2]
+        y = ys[len(ys) // 2]
+        sin_sum = sum(math.sin(pose[2]) for pose in poses)
+        cos_sum = sum(math.cos(pose[2]) for pose in poses)
+        yaw = math.atan2(sin_sum, cos_sum)
+        position_spread = max(
+            self._distance_xy(pose[0], pose[1], x, y) for pose in poses)
+        yaw_spread = max(
+            abs(self._normalize_angle(pose[2] - yaw)) for pose in poses)
+        if (
+            position_spread > STARTUP_DOCK_CANDIDATE_MAX_POSITION_SPREAD
+            or yaw_spread > STARTUP_DOCK_CANDIDATE_MAX_YAW_SPREAD
+        ):
+            return None
+        logger.info(
+            'Fixed-dock candidate consensus: pose=(%.3f, %.3f, %.3f) '
+            'spread=(%.3fm, %.3frad) samples=%d',
+            x, y, yaw, position_spread, yaw_spread, len(samples))
+        return (float(x), float(y), float(yaw))
+
+    def _promote_startup_dock_candidate(self, candidate_pose, generation, context):
+        """Re-seed Cartographer once from a repeatable nearby dock candidate."""
+        if candidate_pose is None:
+            return False
+        candidate_pose = (
+            float(candidate_pose[0]), float(candidate_pose[1]),
+            self._normalize_angle(float(candidate_pose[2])))
+        with self._localization_generation_lock:
+            if generation != self._localization_generation:
+                return False
+            current_seed = self._startup_relocalization_seed_pose
+            if current_seed is None:
+                return False
+            shift = self._distance_xy(
+                candidate_pose[0], candidate_pose[1],
+                current_seed[0], current_seed[1])
+            yaw_shift = abs(self._normalize_angle(
+                candidate_pose[2] - current_seed[2]))
+            if (
+                shift > STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE
+                or yaw_shift > STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW
+                or self._startup_dock_candidate_promotions >=
+                STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS
+            ):
+                logger.warning(
+                    'Fixed-dock candidate promotion rejected: shift=%.3fm '
+                    'yaw=%.3frad promotions=%d/%d',
+                    shift, yaw_shift, self._startup_dock_candidate_promotions,
+                    STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS)
+                return False
+            old_seed = current_seed
+            self._startup_dock_candidate_promotions += 1
+            self._startup_relocalization_seed_pose = candidate_pose
+            self._startup_relocalization_started_monotonic = None
+            self._startup_relocalization_request_id = None
+            self._startup_relocalization_expected_pose = None
+            self._startup_relocalization_retry_after_monotonic = 0.0
+            # Confirmation from the promoted pose is a new validation phase;
+            # do not inherit the old seed's probe budget/cooldown.
+            self._startup_relocalization_probe_attempts = 0
+            self._startup_relocalization_probe_exhausted_logged = False
+            self._startup_relocalization_rejection_logged_id = None
+            self._set_localization_mode(
+                'navigation_local_initializing',
+                NAVIGATION_LOCALIZATION_CONFIG,
+                generation)
+            with self._relocalization_condition:
+                self._last_relocalization_started = None
+                self._last_relocalization_status = None
+                self._latest_relocalization_trajectory_id = -1
+            lock = getattr(self, '_startup_dock_evidence_lock', None)
+            if lock is None:
+                self._startup_dock_evidence = []
+            else:
+                with lock:
+                    self._startup_dock_evidence = []
+        logger.warning(
+            'Fixed-dock seed promoted after temporal consensus: '
+            'old=(%.3f, %.3f, %.3f) new=(%.3f, %.3f, %.3f) '
+            'shift=%.3fm yaw=%.3frad context=%s',
+            old_seed[0], old_seed[1], old_seed[2],
+            candidate_pose[0], candidate_pose[1], candidate_pose[2],
+            shift, yaw_shift, context)
+        return self._start_startup_relocalization_probe(
+            generation, f'{context}: promoted dock candidate')
 
     def _startup_dock_stationary(self):
         lock = getattr(self, '_odom_lock', None)
