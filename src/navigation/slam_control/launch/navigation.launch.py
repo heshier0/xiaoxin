@@ -38,7 +38,7 @@ def generate_launch_description():
     bringup_dir = get_package_share_directory('slam_control')
     use_depth_obstacles = _env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'true')
     require_depth_obstacles = _env_flag(
-        'ROBOT_REQUIRE_DEPTH_OBSTACLES', 'true')
+        'ROBOT_REQUIRE_DEPTH_OBSTACLES', 'false')
     if require_depth_obstacles and not use_depth_obstacles:
         raise RuntimeError(
             'ROBOT_REQUIRE_DEPTH_OBSTACLES=true requires ROBOT_USE_DEPTH_OBSTACLES=true')
