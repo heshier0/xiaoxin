@@ -95,6 +95,9 @@ class FakeNavigator:
     def getResult(self):
         return self.result
 
+    def clearLocalCostmap(self):
+        return None
+
 
 class FakePublisher:
     def __init__(self):
@@ -1371,7 +1374,8 @@ def test_queue_stuck_recovery_uses_guarded_direct_backup_after_nav2_failure(monk
     manager.server.queue_segment_retry_delay = 0.0
     calls = []
 
-    manager.server.navigator.clearAllCostmaps = lambda: calls.append("clear")
+    manager.server.navigator.clearAllCostmaps = lambda: calls.append("clear_global")
+    manager.server.navigator.clearLocalCostmap = lambda: calls.append("clear_local")
     manager.server.navigator.spin = (
         lambda **kwargs: calls.append(("spin", kwargs)) or True)
     manager.server.navigator.backup = (
@@ -1397,6 +1401,8 @@ def test_queue_stuck_recovery_uses_guarded_direct_backup_after_nav2_failure(monk
     assert next(call for call in calls if call[0] == "direct_backup")[1:3] == (
         0.20, 0.035)
     assert not any(call[0] == "spin" for call in calls if isinstance(call, tuple))
+    assert "clear_local" in calls
+    assert "clear_global" not in calls
 
 
 def test_failed_stuck_backup_stops_queue_without_dispatching_next_waypoint(monkeypatch):

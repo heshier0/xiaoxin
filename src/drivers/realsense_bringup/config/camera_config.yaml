@@ -78,6 +78,11 @@ cameras:
       input_stride: 4
       max_input_points_per_frame: 25000
       debug_log_period_sec: 5.0
+      # Driver versions differ on whether rotation_filter has already been
+      # reflected in the generated point cloud.  Evaluate both conventions
+      # and automatically select the geometrically plausible forward cloud.
+      source_rotation_auto_select: true
+      source_rotation_auto_min_roi_points: 20
       self_mask_max_x: 0.50
       self_mask_half_width: 0.38
       self_mask_max_z: 0.40

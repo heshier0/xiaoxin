@@ -90,3 +90,15 @@ def test_depth_filter_reports_false_obstacle_geometry_and_clusters_points():
     assert 'source_rotation_correction_degrees' in text
     assert 'corrected_x' in text
     assert 'corrected_y' in text
+
+
+def test_depth_filter_auto_selects_pointcloud_rotation_and_requires_geometry_ready():
+    text = (PACKAGE_ROOT / 'src/depth_obstacle_filter.cpp').read_text(
+        encoding='utf-8')
+
+    assert 'source_rotation_auto_select' in text
+    assert 'DEPTH_FILTER_ROTATION_MODE' in text
+    assert 'configured_roi_candidates' in text
+    assert 'identity_roi_candidates' in text
+    assert 'geometry_ready' in text
+    assert 'input_ready && output_ready && tf_ready && last_geometry_ready_' in text

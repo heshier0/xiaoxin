@@ -144,6 +144,10 @@ public:
       "auto_recovery.max_attempts", 2);
     auto_recovery_attempt_window_sec_ = declare_parameter<double>(
       "auto_recovery.attempt_window_sec", 300.0);
+    source_rotation_auto_select_ = declare_parameter<bool>(
+      "source_rotation_auto_select", true);
+    source_rotation_auto_min_roi_points_ = declare_parameter<int>(
+      "source_rotation_auto_min_roi_points", 20);
     const double source_rotation_correction_degrees = declare_parameter<double>(
       "source_rotation_correction_degrees", 0.0);
     const double source_rotation_correction_radians =
@@ -154,7 +158,8 @@ public:
     if (voxel_size_ <= 0.0 || cluster_leaf_ <= 0.0 || input_stride_ <= 0 ||
       max_input_points_per_frame_ <= 0 || debug_log_period_sec_ <= 0.0 ||
       status_publish_hz_ <= 0.0 ||
-      min_cluster_raw_points_ <= 0 || min_cluster_voxels_ <= 0)
+      min_cluster_raw_points_ <= 0 || min_cluster_voxels_ <= 0 ||
+      source_rotation_auto_min_roi_points_ < 0)
     {
       throw std::invalid_argument("depth filter sampling and cluster parameters must be positive");
     }
@@ -202,8 +207,10 @@ public:
         std::chrono::duration<double>(1.0 / status_publish_hz_)),
       std::bind(&DepthObstacleFilter::publish_status, this));
     RCLCPP_INFO(
-      get_logger(), "Filtering depth points into %s in %s (source XY correction %.1f deg)",
-      output_topic_.c_str(), target_frame_.c_str(), source_rotation_correction_degrees);
+      get_logger(),
+      "Filtering depth points into %s in %s (source XY correction %.1f deg, auto_select=%s)",
+      output_topic_.c_str(), target_frame_.c_str(), source_rotation_correction_degrees,
+      source_rotation_auto_select_ ? "true" : "false");
     if (auto_recovery_enabled_) {
       RCLCPP_INFO(
         get_logger(),
@@ -395,11 +402,15 @@ private:
         "output_msg_count=%lu last_input_age=%.2fs last_output_age=%.2fs "
         "tf_fail=%lu invalid=%lu input_points=%zu filtered_points=%zu "
         "output_points=%zu front_corridor_points=%zu near_self_points=%zu "
-        "ground_band_points=%zu closest=(%.2f,%.2f,%.2f) topic=%s",
+        "ground_band_points=%zu rotation_mode=%s configured_roi=%zu identity_roi=%zu "
+        "geometry_ready=%s closest=(%.2f,%.2f,%.2f) topic=%s",
         input_hz, output_hz, input_msg_count_, output_msg_count_, input_age, output_age,
         tf_fail_count_, invalid_cloud_count_, last_input_points_, last_filtered_points_,
         last_output_points_, last_front_corridor_points_, last_near_self_points_,
-        last_ground_band_points_, last_closest_x_, last_closest_y_, last_closest_z_, topic);
+        last_ground_band_points_, selected_rotation_mode_.c_str(),
+        last_configured_roi_candidates_, last_identity_roi_candidates_,
+        last_geometry_ready_ ? "true" : "false",
+        last_closest_x_, last_closest_y_, last_closest_z_, topic);
     }
 
     previous_input_msg_count_ = input_msg_count_;
@@ -427,7 +438,7 @@ private:
     const bool input_ready = input_age < 1.0 && input_hz >= 5.0;
     const bool output_ready = output_age < 1.0 && output_hz >= 3.0;
     const bool pipeline_ready = !current_input_topic_.empty() &&
-      input_ready && output_ready && tf_ready;
+      input_ready && output_ready && tf_ready && last_geometry_ready_;
     const bool obstacle_detected = last_output_points_ > 0;
     const bool front_obstacle_detected = last_front_corridor_points_ > 0;
     const bool clear_scene_ok = !front_obstacle_detected &&
@@ -522,8 +533,26 @@ private:
     std::size_t filtered_points = 0;
     std::size_t ground_band_points = 0;
     std::size_t near_self_points = 0;
+    std::size_t configured_roi_candidates = 0;
+    std::size_t identity_roi_candidates = 0;
+    std::size_t configured_geometry_candidates = 0;
+    std::size_t identity_geometry_candidates = 0;
     std::size_t input_index = 0;
     int processed_points = 0;
+    std::vector<Point> source_points;
+    source_points.reserve(static_cast<std::size_t>(max_input_points_per_frame_));
+
+    auto in_roi = [this](const tf2::Vector3 & point) {
+        return point.x() >= min_x_ && point.x() <= max_x_ &&
+          point.y() >= min_y_ && point.y() <= max_y_ &&
+          point.z() >= min_z_ && point.z() <= max_z_;
+      };
+    // Broad geometry test: unlike the obstacle ROI, this remains true in a
+    // clear scene and lets us diagnose a bad optical-frame orientation.
+    auto geometrically_plausible = [](const tf2::Vector3 & point) {
+        return point.x() >= 0.05 && point.x() <= 4.0 &&
+          std::abs(point.y()) <= 3.0 && point.z() >= -0.6 && point.z() <= 2.5;
+      };
 
     try {
       sensor_msgs::PointCloud2ConstIterator<float> x(*msg, "x");
@@ -539,50 +568,27 @@ private:
         if (!std::isfinite(*x) || !std::isfinite(*y) || !std::isfinite(*z)) {
           continue;
         }
+        source_points.push_back(Point{*x, *y, *z});
 
-        // RealSense rotation_filter rotates image coordinates used to create the
-        // point cloud but does not rotate the optical TF. Undo it before TF.
         const double corrected_x =
           source_rotation_correction_cos_ * *x - source_rotation_correction_sin_ * *y;
         const double corrected_y =
           source_rotation_correction_sin_ * *x + source_rotation_correction_cos_ * *y;
-        const tf2::Vector3 point =
+        const tf2::Vector3 configured_point =
           rotation * tf2::Vector3(corrected_x, corrected_y, *z) + translation;
-        if (point.z() < min_z_) {
-          ++ground_band_points;
-          continue;
+        const tf2::Vector3 identity_point =
+          rotation * tf2::Vector3(*x, *y, *z) + translation;
+        if (in_roi(configured_point)) {
+          ++configured_roi_candidates;
         }
-        if (point.x() >= -0.1 && point.x() <= self_mask_max_x_ &&
-          std::abs(point.y()) <= self_mask_half_width_ &&
-          point.z() <= self_mask_max_z_)
-        {
-          ++near_self_points;
-          continue;
+        if (in_roi(identity_point)) {
+          ++identity_roi_candidates;
         }
-        if (point.x() < min_x_ || point.x() > max_x_ ||
-          point.y() < min_y_ || point.y() > max_y_ ||
-          point.z() > max_z_)
-        {
-          continue;
+        if (geometrically_plausible(configured_point)) {
+          ++configured_geometry_candidates;
         }
-        ++filtered_points;
-
-        const VoxelKey cluster_key{
-          static_cast<int32_t>(std::floor(point.x() / cluster_leaf_)),
-          static_cast<int32_t>(std::floor(point.y() / cluster_leaf_)),
-          static_cast<int32_t>(std::floor(point.z() / cluster_leaf_))};
-        auto & cluster = clusters[cluster_key];
-        ++cluster.raw_points;
-        const VoxelKey voxel_key{
-          static_cast<int32_t>(std::floor(point.x() / voxel_size_)),
-          static_cast<int32_t>(std::floor(point.y() / voxel_size_)),
-          static_cast<int32_t>(std::floor(point.z() / voxel_size_))};
-        if (cluster.voxels.insert(voxel_key).second) {
-          cluster.points.push_back(
-            Point{
-              static_cast<float>(point.x()),
-              static_cast<float>(point.y()),
-              static_cast<float>(point.z())});
+        if (geometrically_plausible(identity_point)) {
+          ++identity_geometry_candidates;
         }
       }
     } catch (const std::runtime_error & error) {
@@ -591,6 +597,82 @@ private:
         get_logger(), *get_clock(), 2000, "DEPTH_FILTER_INVALID_CLOUD error=%s", error.what());
       return;
     }
+
+
+    const bool identity_has_clear_advantage =
+      source_rotation_auto_select_ &&
+      identity_roi_candidates >= static_cast<std::size_t>(source_rotation_auto_min_roi_points_) &&
+      identity_roi_candidates > configured_roi_candidates +
+        static_cast<std::size_t>(source_rotation_auto_min_roi_points_);
+    const bool configured_geometry_bad = configured_geometry_candidates < 20U;
+    const bool identity_geometry_good = identity_geometry_candidates >= 20U;
+    const bool use_identity_rotation =
+      identity_has_clear_advantage ||
+      (source_rotation_auto_select_ && configured_geometry_bad && identity_geometry_good);
+    const char * selected_rotation_mode = use_identity_rotation ? "identity" : "configured";
+    if (selected_rotation_mode_ != selected_rotation_mode) {
+      RCLCPP_WARN(
+        get_logger(),
+        "DEPTH_FILTER_ROTATION_MODE selected=%s configured_roi=%zu identity_roi=%zu "
+        "configured_geometry=%zu identity_geometry=%zu",
+        selected_rotation_mode, configured_roi_candidates, identity_roi_candidates,
+        configured_geometry_candidates, identity_geometry_candidates);
+      selected_rotation_mode_ = selected_rotation_mode;
+    }
+
+    for (const auto & source : source_points) {
+      double source_x = source.x;
+      double source_y = source.y;
+      if (!use_identity_rotation) {
+        const double corrected_x =
+          source_rotation_correction_cos_ * source.x - source_rotation_correction_sin_ * source.y;
+        const double corrected_y =
+          source_rotation_correction_sin_ * source.x + source_rotation_correction_cos_ * source.y;
+        source_x = corrected_x;
+        source_y = corrected_y;
+      }
+      const tf2::Vector3 point =
+        rotation * tf2::Vector3(source_x, source_y, source.z) + translation;
+      if (point.z() < min_z_) {
+        ++ground_band_points;
+        continue;
+      }
+      if (point.x() >= -0.1 && point.x() <= self_mask_max_x_ &&
+        std::abs(point.y()) <= self_mask_half_width_ &&
+        point.z() <= self_mask_max_z_)
+      {
+        ++near_self_points;
+        continue;
+      }
+      if (!in_roi(point)) {
+        continue;
+      }
+      ++filtered_points;
+
+      const VoxelKey cluster_key{
+        static_cast<int32_t>(std::floor(point.x() / cluster_leaf_)),
+        static_cast<int32_t>(std::floor(point.y() / cluster_leaf_)),
+        static_cast<int32_t>(std::floor(point.z() / cluster_leaf_))};
+      auto & cluster = clusters[cluster_key];
+      ++cluster.raw_points;
+      const VoxelKey voxel_key{
+        static_cast<int32_t>(std::floor(point.x() / voxel_size_)),
+        static_cast<int32_t>(std::floor(point.y() / voxel_size_)),
+        static_cast<int32_t>(std::floor(point.z() / voxel_size_))};
+      if (cluster.voxels.insert(voxel_key).second) {
+        cluster.points.push_back(
+          Point{
+            static_cast<float>(point.x()),
+            static_cast<float>(point.y()),
+            static_cast<float>(point.z())});
+      }
+    }
+
+    last_configured_roi_candidates_ = configured_roi_candidates;
+    last_identity_roi_candidates_ = identity_roi_candidates;
+    last_configured_geometry_candidates_ = configured_geometry_candidates;
+    last_identity_geometry_candidates_ = identity_geometry_candidates;
+    last_geometry_ready_ = use_identity_rotation ? identity_geometry_good : !configured_geometry_bad;
 
     std::vector<Point> points;
     points.reserve(filtered_points / 8U);
@@ -708,8 +790,11 @@ private:
   double auto_recovery_response_timeout_sec_;
   int auto_recovery_max_attempts_;
   double auto_recovery_attempt_window_sec_;
+  bool source_rotation_auto_select_;
+  int source_rotation_auto_min_roi_points_;
   double source_rotation_correction_cos_;
   double source_rotation_correction_sin_;
+  std::string selected_rotation_mode_{"configured"};
   double rate_credit_{1.0};
   uint64_t input_msg_count_{0};
   uint64_t output_msg_count_{0};
@@ -727,6 +812,11 @@ private:
   std::size_t last_front_corridor_points_{0};
   std::size_t last_near_self_points_{0};
   std::size_t last_ground_band_points_{0};
+  std::size_t last_configured_roi_candidates_{0};
+  std::size_t last_identity_roi_candidates_{0};
+  std::size_t last_configured_geometry_candidates_{0};
+  std::size_t last_identity_geometry_candidates_{0};
+  bool last_geometry_ready_{false};
   double last_closest_x_{std::numeric_limits<double>::quiet_NaN()};
   double last_closest_y_{std::numeric_limits<double>::quiet_NaN()};
   double last_closest_z_{std::numeric_limits<double>::quiet_NaN()};

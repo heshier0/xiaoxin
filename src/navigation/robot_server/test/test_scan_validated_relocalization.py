@@ -129,8 +129,8 @@ def test_map_editor_polls_latest_scan_instead_of_streaming_backlog():
     assert 'def _poll_laser_scan' in editor
     assert "'/scan', 'sensor_msgs/LaserScan'" not in editor
     assert "result.get('status') == 'pending'" in editor
-    assert '位置误差不超过0.65米' in editor
-    assert '方向误差不超过约20度' in editor
+    assert '你给出的是局部搜索中心' in editor
+    assert '第二次严格扫描校验后才应用实际位姿' in editor
 
 
 def test_manual_candidate_floor_does_not_relax_automatic_acceptance():
@@ -146,13 +146,14 @@ def test_manual_candidate_floor_does_not_relax_automatic_acceptance():
     assert 'kMinScoreImprovement = 0.03' in text
     assert 'kMinInitialRelocalizationCandidateScore,\n          &score' in text
     assert 'report_result(matched, accepted' in text
-    assert 'ROBOT_MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE", "0.58"' in server
-    assert 'ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE", "0.65"' in server
-    assert 'ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW", "0.35"' in server
+    assert 'ROBOT_MANUAL_RELOCALIZATION_MIN_CANDIDATE_SCORE", "0.52"' in server
+    assert 'ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_DISTANCE", "1.00"' in server
+    assert 'ROBOT_MANUAL_RELOCALIZATION_MAX_CORRECTION_YAW", "0.70"' in server
     assert (
         'self.manual_relocalization_max_correction_distance = min(\n'
-        '            0.65,' in server)
+        '            1.50,' in server)
     assert 'self.manual_relocalization_max_correction_yaw = min(' in server
+    assert 'ROBOT_MANUAL_RELOCALIZATION_STRICT_SCORE' in server
 
 
 def test_stale_relocalization_workers_cannot_commit_trusted_pose():
