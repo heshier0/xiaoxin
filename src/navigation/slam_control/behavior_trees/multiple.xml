@@ -1,6 +1,6 @@
 
 <!--
-  This Behavior Tree replans the global path periodically at 1 Hz through an array of poses continuously
+  This Behavior Tree replans the global path periodically at 1.5 Hz through an array of poses continuously
    and it also has recovery actions specific to planning / control as well as general system issues.
 -->
 <root main_tree_to_execute="MainTree">
@@ -9,7 +9,7 @@
 
       <PipelineSequence name="NavigateWithReplanning">
 	      
-        <RateController hz="1.0">
+        <RateController hz="1.5">
           <Sequence name="ComputeAndSmoothPathThroughPoses">
             <RecoveryNode number_of_retries="2" name="ComputePathThroughPoses">
                 <ReactiveSequence>
@@ -29,13 +29,7 @@
           <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
 	  <Sequence name="ControllerRecovery">
 	     <ClearEntireCostmap name="ClearLocalCostmap-Controller" service_name="local_costmap/clear_entirely_local_costmap" />
-	     <ClearEntireCostmap name="ClearGlobalCostmap-Controller" service_name="global_costmap/clear_entirely_global_costmap" />
-	     <Fallback name="EarlySmallSpin">
-	       <Spin spin_dist="0.20"/>
-	       <Spin spin_dist="-0.20"/>
-	     </Fallback>
-	     <ClearEntireCostmap name="ClearLocalCostmap-AfterEarlySpin" service_name="local_costmap/clear_entirely_local_costmap"/>
-             <Wait wait_duration="0.2"/>
+             <Wait wait_duration="0.15"/>
 	  </Sequence>
         </RecoveryNode>
       </PipelineSequence>

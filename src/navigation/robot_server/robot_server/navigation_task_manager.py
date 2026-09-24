@@ -787,13 +787,19 @@ class NavigationTaskManager:
                 dist_check = self._distance_xy(
                     float(x_check), float(y_check), float(target_x), float(target_y))
                 yaw_check = abs(self._normalize_angle(float(target_theta) - float(theta_check)))
-                if dist_check <= accept_distance and yaw_check <= self.single_final_yaw_tolerance:
+                if (
+                    dist_check <= accept_distance
+                    and yaw_check <= self.single_final_yaw_tolerance
+                    and aligned
+                ):
                     logger.info(
-                        "Single goal accepted after yaw alignment: "
-                        "dist=%.3f m yaw=%.3f rad aligned=%s",
-                        dist_check, yaw_check, aligned)
+                        "Single goal yaw aligned; verifying stable (x,y,yaw) hold: "
+                        "dist=%.3f m yaw=%.3f rad",
+                        dist_check, yaw_check)
                     self._stop_direct_cmd()
-                    return self.TaskResult.SUCCEEDED
+                    stable_since = time.time()
+                    time.sleep(0.12)
+                    continue
                 logger.warning(
                     "Single goal yaw alignment still outside tolerance: "
                     "dist=%.3f m yaw=%.3f rad aligned=%s (tol %.3f m / %.3f rad)",
@@ -841,7 +847,13 @@ class NavigationTaskManager:
                         dist_check <= accept_distance and
                         yaw_check <= self.single_final_yaw_tolerance
                     ):
-                        return self.TaskResult.SUCCEEDED
+                        logger.info(
+                            "Single goal Nav2 reached (x,y,yaw); verifying stable hold: "
+                            "dist=%.3f m yaw=%.3f rad",
+                            dist_check, yaw_check)
+                        stable_since = time.time()
+                        time.sleep(0.12)
+                        continue
                     logger.warning(
                         "Single goal Nav2 final-goal success is outside tolerance; "
                         "continuing finalize instead of accepting target pose.")
@@ -919,6 +931,39 @@ class NavigationTaskManager:
             self._publish_direct_cmd()
             time.sleep(0.05)
 
+    def _wait_direct_alignment_pose_health(self, label, timeout_sec=None):
+        """Wait for stable localization before/while commanding final yaw."""
+        timeout = (
+            float(timeout_sec) if timeout_sec is not None
+            else float(getattr(self.server, 'final_alignment_health_timeout_sec', 4.0))
+        )
+        required = int(getattr(
+            self.server, 'final_alignment_health_stable_samples', 3))
+        deadline = time.monotonic() + max(1.0, timeout)
+        healthy = 0
+        last_reason = 'localization health unavailable'
+        while time.monotonic() < deadline:
+            if self._get_state() == self.RobotState.CANCELLING:
+                return False
+            try:
+                ok, last_reason = self.server._check_navigation_pose_health(
+                    require_good=False)
+            except Exception as error:
+                ok = False
+                last_reason = f'pose health exception: {error}'
+            if ok:
+                healthy += 1
+                if healthy >= max(2, required):
+                    return True
+            else:
+                healthy = 0
+                self._stop_direct_cmd()
+            time.sleep(0.15)
+        logger.warning(
+            '%s yaw alignment deferred because localization did not stabilize: %s',
+            label, last_reason)
+        return False
+
     def _direct_align_yaw(
         self,
         target_theta,
@@ -940,10 +985,31 @@ class NavigationTaskManager:
             yaw_tolerance,
             float(gain))
 
+        if not self._wait_direct_alignment_pose_health(label):
+            self._stop_direct_cmd()
+            return False
+        next_health_check = time.monotonic()
+
         while time.time() < deadline:
             if self._get_state() == self.RobotState.CANCELLING:
                 self._stop_direct_cmd()
                 return False
+
+            if time.monotonic() >= next_health_check:
+                try:
+                    pose_ok, pose_reason = self.server._check_navigation_pose_health(
+                        require_good=False)
+                except Exception as error:
+                    pose_ok = False
+                    pose_reason = f'pose health exception: {error}'
+                if not pose_ok:
+                    self._stop_direct_cmd()
+                    logger.warning(
+                        "%s yaw alignment paused for localization health: %s",
+                        label, pose_reason)
+                    if not self._wait_direct_alignment_pose_health(label):
+                        return False
+                next_health_check = time.monotonic() + 0.30
 
             _, _, current_theta = self.navigator.getCurrentPose()
             yaw_delta = self._normalize_angle(target_theta - current_theta)
@@ -1922,24 +1988,14 @@ class NavigationTaskManager:
         until commanded XY and yaw are both within tolerance before advancing.
         """
         if (
-            self._is_home_landing_waypoint(idx, total, waypoint=waypoint, tag=tag) and
-            (waypoint or {}).get('skip_yaw_finalize', self.queue_home_landing_skip_yaw)
+            self._is_home_landing_waypoint(idx, total, waypoint=waypoint, tag=tag)
+            and ((waypoint or {}).get('skip_yaw_finalize')
+                 or self.queue_home_landing_skip_yaw)
         ):
-            x_now, y_now, _ = self.navigator.getCurrentPose()
-            dist = self._distance_xy(x_now, y_now, float(target_x), float(target_y))
-            if dist <= self.queue_home_landing_tolerance:
-                logger.info(
-                    "Queue final tag_0 accepted as home landing: "
-                    "dist=%.3fm <= %.3fm; skip yaw finalize",
-                    dist,
-                    self.queue_home_landing_tolerance)
-                self._stop_direct_cmd()
-                return self.TaskResult.SUCCEEDED
             logger.warning(
-                "Queue final tag_0 home landing still far: "
-                "dist=%.3fm > %.3fm; fallback to normal finalize",
-                dist,
-                self.queue_home_landing_tolerance)
+                "Ignoring skip_yaw_finalize for %s: every production navigation "
+                "point must converge x, y and yaw before its task can run.",
+                tag or f"segment_{idx}")
 
         if not self.queue_segment_finalize_enabled:
             return self._verify_queue_segment_arrival(
@@ -2030,11 +2086,13 @@ class NavigationTaskManager:
                     aligned
                 ):
                     logger.info(
-                        "Queue segment %d/%d %s accepted after yaw alignment: "
-                        "dist=%.3f m yaw=%.3f rad",
+                        "Queue segment %d/%d %s yaw aligned; verifying stable "
+                        "(x,y,yaw) hold: dist=%.3f m yaw=%.3f rad",
                         idx, total, tag_label, dist_check, yaw_check)
                     self._stop_direct_cmd()
-                    return self.TaskResult.SUCCEEDED
+                    stable_since = time.time()
+                    time.sleep(0.12)
+                    continue
                 logger.warning(
                     "Queue segment %d/%d %s yaw alignment still outside tolerance: "
                     "dist=%.3f m yaw=%.3f rad aligned=%s (tol %.3f m / %.3f rad)",

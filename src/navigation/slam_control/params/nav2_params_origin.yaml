@@ -81,7 +81,7 @@ controller_server:
     min_x_velocity_threshold: 0.001      # 判定 x 向速度非零的最小阈值（m/s）
     min_y_velocity_threshold: 0.5          # 判定 y 向速度非零的最小阈值（全向底盘用，差速设为较大值）
     min_theta_velocity_threshold: 0.001    # 判定角速度非零的最小阈值（rad/s）
-    failure_tolerance: 2.0               # 控制器连续失败 2 秒后尽早触发旋转恢复
+    failure_tolerance: 1.5               # 控制器连续失败 2 秒后尽早触发旋转恢复
     odom_topic: /odom                      # 里程计话题
 
     # 过门场景由 doorway transit 接管接近/离开连续性；关闭分段目标，避免在门框内插入停转对准点

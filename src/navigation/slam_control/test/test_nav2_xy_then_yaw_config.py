@@ -65,7 +65,7 @@ def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
         smooth_nodes = tree.findall(".//SmoothPath")
 
         assert rate_controllers, f"{bt_name} has no RateController"
-        assert all(node.attrib.get("hz") == "1.0" for node in rate_controllers)
+        assert all(node.attrib.get("hz") == "1.5" for node in rate_controllers)
         assert smooth_nodes, f"{bt_name} has no SmoothPath node"
         assert all(
             node.attrib.get("unsmoothed_path") == "{path}" and
@@ -75,25 +75,27 @@ def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
         )
 
 
-def test_regular_navigation_uses_early_bidirectional_spin():
+def test_regular_navigation_controller_recovery_replans_before_spin():
     for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
         with params_file.open("r", encoding="utf-8") as stream:
             params = yaml.safe_load(stream)
-        assert params["controller_server"]["ros__parameters"]["failure_tolerance"] == 2.0
+        assert params["controller_server"]["ros__parameters"]["failure_tolerance"] == 1.5
 
     for bt_name in ("single.xml", "multiple.xml"):
         tree = ET.parse(BT_DIR / bt_name)
         recovery = tree.find(".//Sequence[@name='ControllerRecovery']")
         assert recovery is not None
         assert recovery.find("./BackUp") is None
-        spins = recovery.findall("./Fallback[@name='EarlySmallSpin']/Spin")
-        assert [spin.attrib["spin_dist"] for spin in spins] == ["0.20", "-0.20"]
-        assert recovery.find(
-            "./ClearEntireCostmap[@name='ClearLocalCostmap-AfterEarlySpin']"
-        ) is not None
+        assert recovery.find("./Fallback[@name='EarlySmallSpin']") is None
+        clears = recovery.findall("./ClearEntireCostmap")
+        services = {node.attrib.get("service_name") for node in clears}
+        assert "local_costmap/clear_entirely_local_costmap" in services
+        assert "global_costmap/clear_entirely_global_costmap" not in services
         wait = recovery.find("./Wait")
         assert wait is not None
-        assert wait.attrib["wait_duration"] == "0.2"
+        assert wait.attrib["wait_duration"] == "0.15"
+        # A spin remains available only in the later general recovery fallback.
+        assert tree.find(".//RecoveryNode/Fallback/Spin") is not None or tree.find(".//Spin") is not None
         assert tree.find(".//BackUp") is None
 
 
@@ -151,15 +153,19 @@ def test_velocity_smoother_preserves_the_guarded_reverse_command():
         ] == 0.30
 
 
-def test_single_navigation_preserves_global_obstacles_during_controller_recovery():
+def test_single_navigation_preserves_global_dynamic_obstacles_during_controller_recovery():
     tree = ET.parse(BT_DIR / "single.xml")
     controller_recovery = tree.find(".//Sequence[@name='ControllerRecovery']")
     assert controller_recovery is not None
-    assert not any(
-        node.attrib.get("service_name") ==
-        "global_costmap/clear_entirely_global_costmap"
+    services = {
+        node.attrib.get("service_name")
         for node in controller_recovery.findall("./ClearEntireCostmap")
-    )
+    }
+    # Clear local controller state, but keep global obstacle markings so the
+    # 1.5 Hz planner can route around a persistent person/obstacle. Global
+    # clearing remains available only if the planner itself later fails.
+    assert "local_costmap/clear_entirely_local_costmap" in services
+    assert "global_costmap/clear_entirely_global_costmap" not in services
     assert tree.find(
         ".//Sequence[@name='PlannerRecovery']/ClearEntireCostmap"
         "[@service_name='global_costmap/clear_entirely_global_costmap']"

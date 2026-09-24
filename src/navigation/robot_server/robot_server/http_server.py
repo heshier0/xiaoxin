@@ -87,7 +87,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260923-noqr-r3.2-generic"
+NAVIGATION_BUILD_ID = "xiaoxin-driftfix-20260924-noqr-r3.3-dock-deterministic"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -149,7 +149,7 @@ QUEUE_HEADING_MIN_SEGMENT = float(os.environ.get("ROBOT_QUEUE_HEADING_MIN_SEGMEN
 QUEUE_HOME_PROXIMITY_DISTANCE = float(os.environ.get("ROBOT_QUEUE_HOME_PROXIMITY_DISTANCE", "0.45"))
 QUEUE_HOME_YAW_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_HOME_YAW_TOLERANCE", "0.75"))
 QUEUE_HOME_LANDING_TOLERANCE = float(os.environ.get("ROBOT_QUEUE_HOME_LANDING_TOLERANCE", "0.25"))
-QUEUE_HOME_LANDING_SKIP_YAW = _env_flag("ROBOT_QUEUE_HOME_LANDING_SKIP_YAW", "true")
+QUEUE_HOME_LANDING_SKIP_YAW = _env_flag("ROBOT_QUEUE_HOME_LANDING_SKIP_YAW", "false")
 QUEUE_HOME_LANDING_SKIP_ANCHOR = _env_flag("ROBOT_QUEUE_HOME_LANDING_SKIP_ANCHOR", "true")
 QUEUE_HOME_LANDING_SKIP_FINAL_REFINE = _env_flag(
     "ROBOT_QUEUE_HOME_LANDING_SKIP_FINAL_REFINE", "true")
@@ -298,21 +298,55 @@ TRUSTED_POSE_PERSIST_PERIOD_SEC = max(
 AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION = _env_flag("ROBOT_AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION", "true")
 LOCALIZATION_SWITCH_READY_TIMEOUT_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_READY_TIMEOUT_SEC", "45.0"))
 STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC = max(
-    12.0,
+    8.0,
     float(os.environ.get(
-        "ROBOT_STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC", "12.0")))
+        "ROBOT_STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC", "8.0")))
 STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS = max(
     1,
     int(os.environ.get(
-        "ROBOT_STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS", "3")))
+        "ROBOT_STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS", "4")))
 STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC = max(
     1.0,
     float(os.environ.get(
-        "ROBOT_STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC", "30.0")))
+        "ROBOT_STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC", "3.0")))
 SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE = max(
     0.50,
     float(os.environ.get(
         "ROBOT_SEEDED_RELOCALIZATION_MIN_ORIGIN_SCORE", "0.50")))
+# Production rule: the robot is powered on while physically seated on the
+# calibrated charging dock. Startup therefore verifies that fixed seed instead
+# of allowing one large scan-matcher correction to redefine the robot pose.
+STARTUP_DOCK_STRICT_ORIGIN_SCORE = max(
+    0.48, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_STRICT_ORIGIN_SCORE", "0.50")))
+STARTUP_DOCK_RELAXED_ORIGIN_SCORE = max(
+    0.40, min(STARTUP_DOCK_STRICT_ORIGIN_SCORE, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_RELAXED_ORIGIN_SCORE", "0.46"))))
+STARTUP_DOCK_MIN_MATCH_SCORE = max(
+    0.40, float(os.environ.get(
+        "ROBOT_STARTUP_DOCK_MIN_MATCH_SCORE", "0.56")))
+STARTUP_DOCK_CONSENSUS_SAMPLES = max(
+    2, int(os.environ.get("ROBOT_STARTUP_DOCK_CONSENSUS_SAMPLES", "3")))
+STARTUP_DOCK_MAX_SCORE_SPREAD = max(
+    0.01, float(os.environ.get("ROBOT_STARTUP_DOCK_MAX_SCORE_SPREAD", "0.10")))
+STARTUP_DOCK_POSE_TOLERANCE_M = max(
+    0.03, float(os.environ.get("ROBOT_STARTUP_DOCK_POSE_TOLERANCE_M", "0.15")))
+STARTUP_DOCK_YAW_TOLERANCE_RAD = max(
+    0.03, float(os.environ.get("ROBOT_STARTUP_DOCK_YAW_TOLERANCE_RAD", "0.12")))
+STARTUP_DOCK_STABLE_SEC = max(
+    0.5, float(os.environ.get("ROBOT_STARTUP_DOCK_STABLE_SEC", "1.5")))
+STARTUP_DOCK_MAX_LINEAR_SPEED_MPS = max(
+    0.005, float(os.environ.get("ROBOT_STARTUP_DOCK_MAX_LINEAR_SPEED_MPS", "0.03")))
+STARTUP_DOCK_MAX_ANGULAR_SPEED_RPS = max(
+    0.01, float(os.environ.get("ROBOT_STARTUP_DOCK_MAX_ANGULAR_SPEED_RPS", "0.08")))
+STARTUP_DOCK_CHARGE_SIGNAL_MAX_AGE_SEC = max(
+    0.5, float(os.environ.get("ROBOT_STARTUP_DOCK_CHARGE_SIGNAL_MAX_AGE_SEC", "3.0")))
+LOCALIZATION_DRIFT_STATUS_MAX_AGE_SEC = max(
+    0.5, float(os.environ.get("ROBOT_LOCALIZATION_DRIFT_STATUS_MAX_AGE_SEC", "2.5")))
+FINAL_ALIGNMENT_HEALTH_STABLE_SAMPLES = max(
+    2, int(os.environ.get("ROBOT_FINAL_ALIGNMENT_HEALTH_STABLE_SAMPLES", "3")))
+FINAL_ALIGNMENT_HEALTH_TIMEOUT_SEC = max(
+    1.0, float(os.environ.get("ROBOT_FINAL_ALIGNMENT_HEALTH_TIMEOUT_SEC", "4.0")))
 LOCALIZATION_SWITCH_SETTLE_SEC = float(os.environ.get("ROBOT_LOCALIZATION_SWITCH_SETTLE_SEC", "2.0"))
 POSE_HEALTH_MAX_TF_AGE_SEC = float(os.environ.get("ROBOT_POSE_HEALTH_MAX_TF_AGE_SEC", "2.0"))
 POSE_HEALTH_MAP_MARGIN_M = float(os.environ.get("ROBOT_POSE_HEALTH_MAP_MARGIN_M", "0.20"))
@@ -685,6 +719,8 @@ class NavigationServer:
         self.pose_health_max_jump_m = POSE_HEALTH_MAX_JUMP_M
         self.pose_health_max_speed_mps = POSE_HEALTH_MAX_SPEED_MPS
         self.pose_health_max_consecutive_jumps = max(1, POSE_HEALTH_MAX_CONSECUTIVE_JUMPS)
+        self.final_alignment_health_stable_samples = FINAL_ALIGNMENT_HEALTH_STABLE_SAMPLES
+        self.final_alignment_health_timeout_sec = FINAL_ALIGNMENT_HEALTH_TIMEOUT_SEC
         self.queue_odom_map_fusion_enabled = False
         if QUEUE_ODOM_MAP_FUSION_ENABLED:
             logger.warning(
@@ -757,6 +793,11 @@ class NavigationServer:
         self._startup_relocalization_retry_after_monotonic = 0.0
         self._startup_relocalization_probe_exhausted_logged = False
         self._startup_relocalization_rejection_logged_id = None
+        self._startup_dock_evidence = []
+        self._startup_dock_evidence_lock = threading.Lock()
+        self._localization_drift_lock = threading.Lock()
+        self._latest_localization_drift = None
+        self._latest_localization_drift_time = 0.0
         self._automatic_global_relocalization_generation = None
         self._localization_mode_lock = threading.Lock()
         self._localization_mode = (
@@ -1523,6 +1564,12 @@ class NavigationServer:
                 self._startup_relocalization_retry_after_monotonic = 0.0
                 self._startup_relocalization_probe_exhausted_logged = False
                 self._startup_relocalization_rejection_logged_id = None
+            dock_evidence_lock = getattr(self, '_startup_dock_evidence_lock', None)
+            if dock_evidence_lock is not None:
+                with dock_evidence_lock:
+                    self._startup_dock_evidence = []
+            else:
+                self._startup_dock_evidence = []
             pose = self._resolve_startup_pose()
             if pose:
                 requested_pose = (
@@ -1634,37 +1681,43 @@ class NavigationServer:
                     scan_status is not None
                     and self._scan_relocalization_status_ok(scan_status)
                 )
-                seed_pose_ok = (
+                # Startup is physically constrained to the calibrated dock.
+                # Do not use the generic saved-pose origin-score gate here:
+                # require either a tightly bounded Cartographer correction or
+                # dock-specific scan evidence (one strict probe or temporal
+                # consensus across several relaxed probes).
+                dock_evidence_ok = (
                     scan_status is not None
-                    and self._scan_relocalization_seed_pose_ok(scan_status)
+                    and self._startup_dock_seed_consensus_ok(scan_status)
                 )
-                if not corrected_pose_ok and not seed_pose_ok:
+                if not corrected_pose_ok and not dock_evidence_ok:
                     origin_score = (
                         scan_status.get('origin_score')
                         if scan_status else None)
                     logger.warning(
-                        "Startup pose restore rejected by scan validation: "
-                        "source=%s origin_score=%s",
+                        "Fixed-dock startup scan is not yet convincing: "
+                        "source=%s origin_score=%s; keeping calibrated dock seed "
+                        "and continuing background verification",
                         pose.get('source', 'auto_restore'), origin_score)
                     self._set_localization_mode(
                         "navigation_local_initializing",
                         NAVIGATION_LOCALIZATION_CONFIG,
                         generation)
+                    self._prepare_startup_relocalization_retry(
+                        generation, "fixed dock startup needs more scan evidence")
                     self._mark_pose_untrusted(
-                        "startup pose restore did not match the current scan",
+                        "fixed dock startup awaiting temporal scan consensus",
                         generation)
                     return
-                expected_pose = (
-                    self._matched_pose_from_status(scan_status)
-                    if corrected_pose_ok else requested_pose)
-                stable_pose = (
-                    self._wait_stable_relocalized_pose(
-                        expected_pose,
-                        "startup pose restore",
-                        validation_timeout,
-                        abort_on_cancel=False,
-                        localization_generation=generation)
-                    if expected_pose is not None else None)
+                # Physical dock occupancy is the startup prior.  The matcher
+                # validates the seed; a large proposed correction is diagnostic
+                # evidence, not permission to move the startup pose elsewhere.
+                expected_pose = requested_pose
+                stable_pose = self._wait_stable_startup_dock_pose(
+                    expected_pose,
+                    "fixed dock startup pose restore",
+                    validation_timeout,
+                    generation)
                 if stable_pose is None:
                     if generation != self._current_localization_generation():
                         logger.info(
@@ -1824,6 +1877,9 @@ class NavigationServer:
     def _setup_motion_state_subscriptions(self):
         self.navigator.create_subscription(Twist, '/cmd_vel', self._cmd_vel_callback, 10)
         self.navigator.create_subscription(String, '/alarm_state', self._alarm_state_callback, 10)
+        self.navigator.create_subscription(
+            String, '/localization_drift_diagnostics',
+            self._localization_drift_callback, 10)
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         wheel_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.navigator.create_subscription(
@@ -2117,6 +2173,44 @@ class NavigationServer:
         with self._charge_signal_lock:
             self._charge_signal_active = (raw_value == 0)
             self._charge_signal_time = time.monotonic()
+
+    def _localization_drift_callback(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        with self._localization_drift_lock:
+            self._latest_localization_drift = data
+            self._latest_localization_drift_time = time.monotonic()
+
+    def _localization_drift_health(self, require_good=False):
+        """Return generic drift-monitor health when a fresh sample exists."""
+        with self._localization_drift_lock:
+            data = self._latest_localization_drift
+            received_at = self._latest_localization_drift_time
+        if not data or received_at <= 0.0:
+            return True, 'drift monitor unavailable'
+        age = time.monotonic() - received_at
+        if age > LOCALIZATION_DRIFT_STATUS_MAX_AGE_SEC:
+            return True, f'drift monitor stale ({age:.2f}s)'
+        health = str(data.get('pose_health', 'UNKNOWN')).upper()
+        classes = data.get('classification') or []
+        detail = ','.join(str(item) for item in classes) or health
+        if health == 'CRITICAL':
+            return False, f'localization drift monitor critical: {detail}'
+        if require_good and health not in {'GOOD', 'OK'}:
+            return False, f'localization drift monitor not stable: {health} {detail}'
+        return True, f'drift monitor {health}: {detail}'
+
+    def _check_navigation_pose_health(self, require_good=False):
+        ok, reason = self._check_pose_health()
+        if not ok:
+            return False, reason
+        drift_ok, drift_reason = self._localization_drift_health(
+            require_good=require_good)
+        if not drift_ok:
+            return False, drift_reason
+        return True, reason
 
     def _is_charge_signal_active(self, max_age=None):
         with self._charge_signal_lock:
@@ -2784,9 +2878,9 @@ class NavigationServer:
                 return False
 
         corrected_pose_ok = self._scan_relocalization_status_ok(relocalization)
-        seed_pose_ok = self._scan_relocalization_seed_pose_ok(
+        dock_evidence_ok = self._startup_dock_seed_consensus_ok(
             relocalization)
-        if not corrected_pose_ok and not seed_pose_ok:
+        if not corrected_pose_ok and not dock_evidence_ok:
             if self._startup_relocalization_rejection_logged_id != expected_request_id:
                 logger.warning(
                     "Startup relocalization probe request %d was rejected; "
@@ -2812,17 +2906,18 @@ class NavigationServer:
                         self._last_relocalization_status = None
                         self._latest_relocalization_trajectory_id = -1
             return False
-        if seed_pose_ok and not corrected_pose_ok:
+        if dock_evidence_ok and not corrected_pose_ok:
             logger.info(
-                "Startup localization accepts the fixed dock seed without "
-                "applying a rejected correction: origin_score=%.3f",
+                "Startup localization keeps the calibrated dock seed despite "
+                "a rejected correction: origin_score=%.3f dock_evidence=true",
                 float(relocalization['origin_score']))
 
-        ok, reason = self._check_pose_health()
-        if not ok:
-            logger.debug(
-                "Startup localization readiness recheck failed after %s: %s",
-                context, reason)
+        stable_pose = self._wait_stable_startup_dock_pose(
+            expected_pose,
+            f"startup recovery after {context}",
+            STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC,
+            current_generation)
+        if stable_pose is None:
             return False
 
         if not self._commit_navigation_localization_ready(
@@ -3303,6 +3398,137 @@ class NavigationServer:
                 matched_pose, requested_pose)
         )
 
+    def _record_startup_dock_evidence(self, status):
+        if not status:
+            return None
+        try:
+            origin_score = float(status.get('origin_score'))
+            match_score = float(status.get('score'))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(origin_score) or not math.isfinite(match_score):
+            return None
+        sample = {
+            'origin_score': origin_score,
+            'score': match_score,
+            'matched': status.get('matched') is True,
+            'reason': str(status.get('reason', '')),
+            'received': time.monotonic(),
+        }
+        lock = getattr(self, '_startup_dock_evidence_lock', None)
+        if lock is None:
+            self._startup_dock_evidence = list(
+                getattr(self, '_startup_dock_evidence', []))
+            self._startup_dock_evidence.append(sample)
+        else:
+            with lock:
+                self._startup_dock_evidence.append(sample)
+                keep = max(STARTUP_DOCK_CONSENSUS_SAMPLES * 2, 6)
+                self._startup_dock_evidence = self._startup_dock_evidence[-keep:]
+        return sample
+
+    def _startup_dock_seed_consensus_ok(self, status):
+        """Verify the known dock seed without trusting a large correction."""
+        sample = self._record_startup_dock_evidence(status)
+        if sample is None:
+            return False
+        if (
+            sample['origin_score'] >= STARTUP_DOCK_STRICT_ORIGIN_SCORE
+            and sample['matched']
+            and sample['score'] >= STARTUP_DOCK_MIN_MATCH_SCORE
+        ):
+            return True
+
+        lock = getattr(self, '_startup_dock_evidence_lock', None)
+        if lock is None:
+            samples = list(getattr(self, '_startup_dock_evidence', []))
+        else:
+            with lock:
+                samples = list(self._startup_dock_evidence)
+        samples = samples[-STARTUP_DOCK_CONSENSUS_SAMPLES:]
+        if len(samples) < STARTUP_DOCK_CONSENSUS_SAMPLES:
+            return False
+        origins = [item['origin_score'] for item in samples]
+        matches = [item['score'] for item in samples if item['matched']]
+        if len(matches) < max(2, STARTUP_DOCK_CONSENSUS_SAMPLES - 1):
+            return False
+        origin_median = sorted(origins)[len(origins) // 2]
+        score_median = sorted(matches)[len(matches) // 2]
+        spread = max(origins) - min(origins)
+        return (
+            min(origins) >= STARTUP_DOCK_RELAXED_ORIGIN_SCORE
+            and origin_median >= STARTUP_DOCK_RELAXED_ORIGIN_SCORE
+            and score_median >= STARTUP_DOCK_MIN_MATCH_SCORE
+            and spread <= STARTUP_DOCK_MAX_SCORE_SPREAD
+        )
+
+    def _startup_dock_stationary(self):
+        lock = getattr(self, '_odom_lock', None)
+        if lock is None:
+            return True
+        with lock:
+            msg = self._latest_odom
+            received_at = self._latest_odom_time
+        if msg is None or received_at <= 0.0:
+            return False
+        if time.monotonic() - received_at > 1.0:
+            return False
+        linear = abs(float(msg.twist.twist.linear.x))
+        angular = abs(float(msg.twist.twist.angular.z))
+        return (
+            linear <= STARTUP_DOCK_MAX_LINEAR_SPEED_MPS
+            and angular <= STARTUP_DOCK_MAX_ANGULAR_SPEED_RPS
+        )
+
+    def _wait_stable_startup_dock_pose(
+            self, expected_pose, context, timeout_sec, localization_generation):
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        stable_since = None
+        last_reason = 'waiting for fixed dock pose'
+        charge_seen = False
+        while time.monotonic() < deadline:
+            if localization_generation != self._current_localization_generation():
+                return None
+            ok, last_reason = self._check_pose_health()
+            try:
+                charge_seen = charge_seen or self._is_charge_signal_active(
+                    STARTUP_DOCK_CHARGE_SIGNAL_MAX_AGE_SEC)
+            except Exception:
+                pass
+            try:
+                pose = self.navigator.getCurrentPose()
+                distance = self._distance_xy(
+                    pose[0], pose[1], expected_pose[0], expected_pose[1])
+                yaw = abs(self._normalize_angle(pose[2] - expected_pose[2]))
+            except Exception as error:
+                last_reason = f'dock pose read failed: {error}'
+                time.sleep(0.1)
+                continue
+            stationary = self._startup_dock_stationary()
+            if (
+                ok
+                and stationary
+                and distance <= STARTUP_DOCK_POSE_TOLERANCE_M
+                and yaw <= STARTUP_DOCK_YAW_TOLERANCE_RAD
+            ):
+                now = time.monotonic()
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= STARTUP_DOCK_STABLE_SEC:
+                    logger.info(
+                        'Fixed-dock startup pose stable: dist=%.3fm yaw=%.3frad '
+                        'stationary=true charge_seen=%s hold=%.1fs',
+                        distance, yaw, charge_seen, STARTUP_DOCK_STABLE_SEC)
+                    return tuple(float(value) for value in pose)
+            else:
+                stable_since = None
+                last_reason = (
+                    f'dock seed stability dist={distance:.3f} yaw={yaw:.3f} '
+                    f'stationary={stationary} pose_health={ok}')
+            time.sleep(0.1)
+        logger.warning('%s did not verify fixed dock pose: %s', context, last_reason)
+        return None
+
     def _scan_relocalization_seed_pose_ok(self, status):
         """Validate a map-bound saved or user-selected pose at its origin."""
         try:
@@ -3586,7 +3812,7 @@ class NavigationServer:
             idx, total, target_x, target_y, target_theta, tag=tag)
 
     def _recover_from_pose_drift(self, context):
-        ok, reason = self._check_pose_health()
+        ok, reason = self._check_navigation_pose_health()
         if ok:
             return True
 
@@ -3605,7 +3831,7 @@ class NavigationServer:
         last_reason = reason
         for _ in range(8):
             time.sleep(0.25)
-            ok, last_reason = self._check_pose_health()
+            ok, last_reason = self._check_navigation_pose_health()
             if ok:
                 healthy_samples += 1
                 if healthy_samples >= 3:

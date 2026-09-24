@@ -325,8 +325,12 @@ transform::Rigid3d PoseGraph2D::search_traj_initial_pose(
   constexpr double kNegligibleCorrectionYaw = 0.05;
   constexpr double kLocalLinearSearchWindow = 1.20;
   constexpr double kLocalAngularSearchWindow = M_PI / 4.0;
-  constexpr double kMaxAcceptedCorrectionDistance = 0.50;
-  constexpr double kMaxAcceptedCorrectionYaw = 0.30;
+  // A production startup pose is physically constrained by the calibrated
+  // charging dock. Large one-shot corrections are reported as safety_gate
+  // candidates instead of being automatically applied. Manual relocalization
+  // can still validate a coarse candidate through the server's second scan.
+  constexpr double kMaxAcceptedCorrectionDistance = 0.15;
+  constexpr double kMaxAcceptedCorrectionYaw = 0.12;
 
   const double min_initial_relocalization_score = kMinInitialRelocalizationScoreFloor;
 
