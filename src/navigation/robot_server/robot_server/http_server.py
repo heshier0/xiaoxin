@@ -295,9 +295,8 @@ if DIRECT_CMD_TOPIC in {"cmd_vel_nav", "/cmd_vel_nav"}:
     DIRECT_CMD_TOPIC = "/cmd_vel_alignment"
 DOCK_DIRECT_CMD_TOPIC = os.environ.get("ROBOT_DOCK_DIRECT_CMD_TOPIC", "/cmd_vel")
 POST_GOAL_REFINE_ENABLED = _env_flag("ROBOT_POST_GOAL_REFINE_ENABLED", "true")
-# tag_0 的 theta 已表示机器人面向充电桩的位姿；除非现场明确采用相反约定，
-# 不再额外加 pi 反转启动朝向。
-STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "false")
+# 当前现场 tag_0 theta 表示充电桩朝向，机器人底盘启动姿态需要反转 pi。
+STARTUP_DOCK_REVERSE_YAW = _env_flag("ROBOT_STARTUP_DOCK_REVERSE_YAW", "true")
 STARTUP_DOCK_FORWARD_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"))
 STARTUP_DOCK_LATERAL_OFFSET = float(os.environ.get("ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"))
 BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC = float(os.environ.get("ROBOT_BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC", "30.0"))
