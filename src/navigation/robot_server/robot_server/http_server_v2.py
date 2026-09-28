@@ -21,6 +21,7 @@ from collections import deque
 
 from flask import jsonify, request
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from std_srvs.srv import Empty
 
 from robot_server.http_server import NavigationServer, RobotState, logger
 
@@ -46,6 +47,8 @@ class NavigationServerV2(NavigationServer):
         self._amcl_last_monotonic = 0.0
         self._amcl_last_covariance = None
         self._amcl_last_pose = None
+        self._amcl_nomotion_update_client = None
+        self._amcl_nomotion_update_last = 0.0
 
         self.amcl_startup_xy_std = _env_float(
             'ROBOT_AMCL_STARTUP_XY_STD', 0.35)
@@ -81,6 +84,8 @@ class NavigationServerV2(NavigationServer):
             '/amcl_pose',
             self._amcl_pose_callback_v2,
             20)
+        self._amcl_nomotion_update_client = self.navigator.create_client(
+            Empty, '/request_nomotion_update')
 
         # v2 deliberately removes business-layer motion recovery.  Nav2's BT
         # owns replanning/waiting and the queue manager only sequences goals.
@@ -190,6 +195,7 @@ class NavigationServerV2(NavigationServer):
         if sample is None:
             return False, 'AMCL pose unavailable'
         if sample['age_sec'] > self.amcl_max_age_sec:
+            self._request_amcl_nomotion_update()
             return False, f"AMCL pose stale ({sample['age_sec']:.2f}s)"
         if not self._amcl_covariance_ok(sample, startup=require_converged):
             return False, (
@@ -200,6 +206,19 @@ class NavigationServerV2(NavigationServer):
         if not base_ok:
             return False, base_reason
         return True, 'AMCL and map->base_link TF are healthy'
+
+    def _request_amcl_nomotion_update(self):
+        """Ask AMCL to republish a stationary pose before declaring it stale."""
+        client = self._amcl_nomotion_update_client
+        now = time.monotonic()
+        if client is None or now - self._amcl_nomotion_update_last < 1.0:
+            return
+        self._amcl_nomotion_update_last = now
+        try:
+            if client.service_is_ready():
+                client.call_async(Empty.Request())
+        except Exception as error:
+            logger.debug('AMCL no-motion update request failed: %s', error)
 
     def _wait_amcl_convergence(
             self, start_seq, timeout_sec, expected_pose=None,
