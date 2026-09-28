@@ -195,7 +195,12 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     assert follow_path["regulated_linear_scaling_min_speed"] == 0.08
     assert follow_path["cost_scaling_dist"] == 0.35
     assert follow_path["cost_scaling_gain"] == 1.0
-    assert follow_path["use_rotate_to_heading"] is True
+    assert follow_path["use_rotate_to_heading"] is False
+    with DEPTH_PARAMS_FILE.open("r", encoding="utf-8") as stream:
+        depth_follow_path = yaml.safe_load(stream)["controller_server"][
+            "ros__parameters"
+        ]["FollowPath"]
+    assert depth_follow_path["use_rotate_to_heading"] is False
     assert follow_path["rotate_to_goal_heading"] is False
     assert follow_path["rotate_to_heading_min_angle"] == 0.35
     assert follow_path["rotate_to_heading_angular_vel"] == 0.20
@@ -250,7 +255,7 @@ def test_opt_in_depth_costmap_is_non_blocking():
     global_depth = global_costmap["depth_obstacle_layer"]
     assert global_depth["plugin"] == "nav2_costmap_2d::ObstacleLayer"
     assert global_depth["depth_points"]["topic"] == "/depth_obstacles/points"
-    assert global_depth["depth_points"]["observation_persistence"] == 0.50
+    assert global_depth["depth_points"]["observation_persistence"] == 0.15
 
 
 def test_navigation_launch_uses_depth_params_only_when_explicitly_enabled():

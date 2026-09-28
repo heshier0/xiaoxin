@@ -190,8 +190,8 @@ controller_server:
       # 差速底盘建议禁止普通导航倒车，倒车只给充电流程
       allow_reversing: false
 
-      # 起步角度修正；终点 yaw 由任务层 _direct_align_yaw 接管
-      use_rotate_to_heading: true            # 是否启用起步路径朝向修正
+      # 起步直接沿曲线切入路径，避免重规划时反复追逐首段朝向而原地旋转
+      use_rotate_to_heading: false           # 终点 yaw 仍由任务层 _direct_align_yaw 接管
       rotate_to_goal_heading: false          # 终点不由 RPP 原地旋转，避免到点前停转
       rotate_to_heading_min_angle: 0.35      # 触发 rotate-to-heading 的最小角偏差（弧度）
       rotate_to_heading_angular_vel: 0.20
@@ -217,9 +217,8 @@ local_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint 多边形（米）
       footprint_padding: 0.055             # 每侧外扩 5.5cm，覆盖手臂尺寸、测量和定位误差
       
-      # r3.7: D435i runs in shadow/diagnostic mode until ground/self filtering
-      # is field-qualified. Production collision avoidance uses the 2D lidar.
-      plugins: ["obstacle_layer", "inflation_layer"]
+      # 深度层仅补充实时障碍，短时保留并由 footprint 清除，不改变定位来源
+      plugins: ["obstacle_layer", "depth_voxel_layer", "inflation_layer"]
       
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"  # 膨胀层插件
@@ -245,7 +244,7 @@ local_costmap:
           expected_update_rate: 0.20
       depth_voxel_layer:
         plugin: "nav2_costmap_2d::VoxelLayer"
-        enabled: False
+        enabled: True
         publish_voxel_map: False
         footprint_clearing_enabled: True
         origin_z: 0.0
@@ -263,7 +262,7 @@ local_costmap:
           obstacle_max_range: 2.2
           raytrace_min_range: 0.0
           raytrace_max_range: 2.5
-          min_obstacle_height: 0.12
+          min_obstacle_height: 0.20
           max_obstacle_height: 1.2
           expected_update_rate: 0.0
           observation_persistence: 0.05
@@ -286,9 +285,8 @@ global_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint
       footprint_padding: 0.055             # 与局部及旋转安全外廓一致
  
-      # D435i remains diagnostic-only in r3.7; do not let unqualified low-Z
-      # points create global false obstacles.
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]  # 图层插件列表
+      # 深度动态障碍在膨胀前融合，静态地图和定位链保持不变
+      plugins: ["static_layer", "obstacle_layer", "depth_obstacle_layer", "inflation_layer"]  # 图层插件列表
      
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"  # 静态地图层
@@ -317,7 +315,7 @@ global_costmap:
       # 全局地图只需二维占据标记，使用 ObstacleLayer 避免第二套体素计算。
       depth_obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
-        enabled: False
+        enabled: True
         footprint_clearing_enabled: True
         observation_sources: depth_points
         depth_points:
@@ -329,10 +327,10 @@ global_costmap:
           obstacle_max_range: 2.2
           raytrace_min_range: 0.0
           raytrace_max_range: 2.5
-          min_obstacle_height: 0.12
+          min_obstacle_height: 0.20
           max_obstacle_height: 1.2
           expected_update_rate: 0.0
-          observation_persistence: 0.50
+          observation_persistence: 0.15
 
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"  # 膨胀层

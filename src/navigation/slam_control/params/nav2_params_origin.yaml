@@ -190,8 +190,8 @@ controller_server:
       # 差速底盘建议禁止普通导航倒车，倒车只给充电流程
       allow_reversing: false
 
-      # 起步角度修正；终点 yaw 由任务层 _direct_align_yaw 接管
-      use_rotate_to_heading: true            # 是否启用起步路径朝向修正
+      # 起步直接沿曲线切入路径，避免重规划时反复追逐首段朝向而原地旋转
+      use_rotate_to_heading: false           # 终点 yaw 仍由任务层 _direct_align_yaw 接管
       rotate_to_goal_heading: false          # 终点不由 RPP 原地旋转，避免到点前停转
       rotate_to_heading_min_angle: 0.35      # 触发 rotate-to-heading 的最小角偏差（弧度）
       rotate_to_heading_angular_vel: 0.20
