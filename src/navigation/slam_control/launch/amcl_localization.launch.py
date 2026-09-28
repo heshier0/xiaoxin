@@ -39,6 +39,7 @@ def generate_launch_description():
         package='nav2_map_server',
         executable='map_server',
         name='map_server',
+        namespace='',
         output='screen',
         parameters=[{
             'yaml_filename': map_filename,
@@ -50,6 +51,7 @@ def generate_launch_description():
         package='nav2_amcl',
         executable='amcl',
         name='amcl',
+        namespace='',
         output='screen',
         parameters=[amcl_params, {'use_sim_time': use_sim_time}],
         remappings=[('scan', '/scan')],
@@ -59,6 +61,7 @@ def generate_launch_description():
         package='nav2_lifecycle_manager',
         executable='lifecycle_manager',
         name='lifecycle_manager_localization',
+        namespace='',
         output='screen',
         parameters=[{
             'use_sim_time': use_sim_time,
