@@ -225,6 +225,9 @@ class NavigationServerV2(NavigationServer):
             max_seed_distance=None):
         deadline = time.monotonic() + max(1.0, float(timeout_sec))
         while time.monotonic() < deadline:
+            # 静止在充电桩上时，AMCL 不一定会因运动阈值自动连续发布位姿。
+            # 主动请求无运动更新，让启动收敛仍然使用多帧一致性判断。
+            self._request_amcl_nomotion_update()
             with self._amcl_lock:
                 samples = [
                     dict(item) for item in self._amcl_samples
