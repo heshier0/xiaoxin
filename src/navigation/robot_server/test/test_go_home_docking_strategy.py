@@ -369,7 +369,7 @@ def test_prepare_home_docking_pose_uses_nav2_before_direct_align_inside_direct_z
     assert args[0] == pytest_approx(1.05)
     assert args[1] == pytest_approx(0.08)
     assert called["heading"] == 1
-    assert called["align"] == 1
+    assert called["align"] == 0
 
 
 def test_go_home_virtual_approach_uses_travel_bearing_not_dock_yaw(monkeypatch):
@@ -391,7 +391,7 @@ def test_go_home_virtual_approach_uses_travel_bearing_not_dock_yaw(monkeypatch):
     result = manager._prepare_home_docking_pose(tag0)
 
     assert result == TaskResult.SUCCEEDED
-    assert called["align"] == 1
+    assert called["align"] == 0
     assert len(manager.navigator.goals) == 1
     args, kwargs = manager.navigator.goals[0]
     assert kwargs["behavior_tree"] == "go_home.xml"
@@ -423,7 +423,7 @@ def test_go_home_pre_heading_timeout_continues_to_nav2_handoff(monkeypatch):
 
     assert result == TaskResult.SUCCEEDED
     assert called["heading"] == 1
-    assert called["align"] == 1
+    assert called["align"] == 0
     assert len(manager.navigator.goals) == 1
 
 

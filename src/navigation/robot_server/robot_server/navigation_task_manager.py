@@ -1454,14 +1454,10 @@ class NavigationTaskManager:
 
             self._ensure_nav2_idle(f"go_home_virtual_approach_{attempt}_handoff", timeout_sec=3.0)
             self.server._set_docking_collision_bypass(True, "go_home_direct_align")
-            if self._direct_home_dock_align_from_any_pose(pose):
-                return self.TaskResult.SUCCEEDED
-
-            if attempt < attempts:
-                logger.warning(
-                    "Go-home direct docking align failed after virtual approach %d/%d; "
-                    "returning to virtual approach and retrying.",
-                    attempt, attempts)
+            logger.info(
+                "Go-home staging reached; handing final back-in to auto_docking "
+                "contact state machine")
+            return self.TaskResult.SUCCEEDED
 
         return self.TaskResult.FAILED
 
