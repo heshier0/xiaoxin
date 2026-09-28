@@ -432,6 +432,8 @@ HOME_DOCK_BACK_IN_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_
 HOME_DOCK_BACK_IN_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_TIMEOUT", "30.0"))
 HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED", "0.025"))
 HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED", "0.12"))
+HOME_DOCK_BACK_IN_DIRECT_TIMEOUT = float(
+    os.environ.get("ROBOT_HOME_DOCK_BACK_IN_DIRECT_TIMEOUT", "8.0"))
 GO_HOME_BEHAVIOR_TREE = os.environ.get(
     "ROBOT_GO_HOME_BEHAVIOR_TREE",
     _default_go_home_behavior_tree())
@@ -822,6 +824,8 @@ class NavigationServer:
         self.home_dock_back_in_align_timeout = HOME_DOCK_BACK_IN_ALIGN_TIMEOUT
         self.home_dock_back_in_align_min_speed = HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED
         self.home_dock_back_in_align_max_speed = HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED
+        self.home_dock_back_in_direct_timeout = max(
+            3.0, HOME_DOCK_BACK_IN_DIRECT_TIMEOUT)
         self.go_home_behavior_tree = GO_HOME_BEHAVIOR_TREE
         logger.info("Go-home behavior tree: %s", self.go_home_behavior_tree or "<Nav2 default>")
         self._last_pose_health_sample = None

@@ -1083,7 +1083,7 @@ class NavigationTaskManager:
 
     def _direct_drive_distance(
             self, distance, speed, label, completion_distance=None,
-            timeout_enabled=True, use_odom=False):
+            timeout_enabled=True, use_odom=False, timeout_sec=None):
         distance = max(0.0, float(distance))
         speed = float(speed)
         completion_distance = distance if completion_distance is None else min(
@@ -1112,7 +1112,9 @@ class NavigationTaskManager:
 
         deadline = None
         if timeout_enabled:
-            timeout = max(1.5, distance / max(0.01, abs(speed)) + 1.0)
+            timeout = (
+                max(1.5, distance / max(0.01, abs(speed)) + 1.0)
+                if timeout_sec is None else max(1.5, float(timeout_sec)))
             deadline = time.time() + timeout
         else:
             logger.info(
@@ -1149,15 +1151,19 @@ class NavigationTaskManager:
 
     def _direct_forward(
             self, distance, speed, label, completion_distance=None,
-            timeout_enabled=True, use_odom=False):
+            timeout_enabled=True, use_odom=False, timeout_sec=None):
         return self._direct_drive_distance(
             distance, abs(float(speed)), label,
             completion_distance=completion_distance,
             timeout_enabled=timeout_enabled,
-            use_odom=use_odom)
+            use_odom=use_odom,
+            timeout_sec=timeout_sec)
 
-    def _direct_backup(self, distance, speed, label):
-        return self._direct_drive_distance(distance, -abs(float(speed)), label)
+    def _direct_backup(
+            self, distance, speed, label, timeout_sec=None, use_odom=False):
+        return self._direct_drive_distance(
+            distance, -abs(float(speed)), label,
+            timeout_sec=timeout_sec, use_odom=use_odom)
 
     def _home_back_in_yaw(self, tag0_theta):
         return self._normalize_angle(float(tag0_theta) + math.pi)
@@ -1293,10 +1299,18 @@ class NavigationTaskManager:
                     return False
                 move = min(0.08, abs(lon_err))
                 if lon_err > 0.0:
-                    if not self._direct_forward(move, 0.06, "Go-home dock longitudinal away"):
+                    if not self._direct_forward(
+                            move, 0.06, "Go-home dock longitudinal away",
+                            timeout_sec=getattr(
+                                self, 'home_dock_back_in_direct_timeout', 8.0),
+                            use_odom=True):
                         return False
                 else:
-                    if not self._direct_backup(move, 0.05, "Go-home dock longitudinal toward"):
+                    if not self._direct_backup(
+                            move, 0.05, "Go-home dock longitudinal toward",
+                            timeout_sec=getattr(
+                                self, 'home_dock_back_in_direct_timeout', 8.0),
+                            use_odom=True):
                         return False
                 continue
 
