@@ -461,8 +461,15 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             server._set_state(self.RobotState.DOCKING)
-            if not self._verify_home_back_in_ready(pose):
-                logger.error("Go-home back-in pose changed before docking; refusing to reverse.")
+            check_pose_health = getattr(
+                server, '_check_navigation_pose_health', None)
+            pose_ok, pose_reason = (
+                check_pose_health(require_good=False)
+                if check_pose_health is not None else (True, ''))
+            if not pose_ok:
+                logger.error(
+                    "Go-home staging localization unhealthy before auto docking: %s",
+                    pose_reason)
                 return self.TaskResult.FAILED
 
             server._set_docking_collision_bypass(True, "go_home_dock_backin")
@@ -1094,7 +1101,8 @@ class NavigationTaskManager:
         def read_pose():
             pose = (
                 self._get_latest_odom_pose(max_age=0.5)
-                if use_odom else self.navigator.getCurrentPose()
+                if use_odom and hasattr(self, '_get_latest_odom_pose')
+                else self.navigator.getCurrentPose()
             )
             if pose is None or len(pose) < 2:
                 raise RuntimeError("pose is unavailable")
@@ -1328,6 +1336,36 @@ class NavigationTaskManager:
                      self.home_dock_back_in_line_align_attempts)
         return False
 
+    def _align_home_dock_lateral(self, pose, label):
+        """Align the robot laterally without changing its longitudinal station."""
+        current_x, current_y, current_theta = self.navigator.getCurrentPose()
+        _, lateral, _ = self._home_dock_frame_error(
+            current_x, current_y, current_theta, pose)
+        if abs(lateral) <= self.home_dock_back_in_y_tolerance:
+            return True
+
+        tag0_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+        lateral_heading = (
+            tag0_theta - math.pi / 2.0
+            if lateral > 0.0 else
+            tag0_theta + math.pi / 2.0)
+        if not self._direct_align_yaw(
+                self._normalize_angle(lateral_heading), 0.10,
+                self.home_dock_back_in_align_timeout,
+                self.home_dock_back_in_align_min_speed,
+                self.home_dock_back_in_align_max_speed,
+                f'{label} lateral yaw'):
+            return False
+
+        move = min(
+            getattr(self, 'home_dock_back_in_y_direct_step', 0.025),
+            abs(lateral))
+        return self._direct_forward(
+            move, 0.05, f'{label} lateral trim',
+            timeout_sec=getattr(
+                self, 'home_dock_back_in_direct_timeout', 8.0),
+            use_odom=True)
+
     def _home_dock_pose_error(self, current_x, current_y, current_theta, target_x, target_y, target_theta):
         dx = float(current_x) - float(target_x)
         dy = float(current_y) - float(target_y)
@@ -1454,9 +1492,38 @@ class NavigationTaskManager:
 
             self._ensure_nav2_idle(f"go_home_virtual_approach_{attempt}_handoff", timeout_sec=3.0)
             self.server._set_docking_collision_bypass(True, "go_home_direct_align")
+
+            if not self._align_home_dock_lateral(pose, 'Go-home staging'):
+                logger.error('Go-home staging lateral alignment failed.')
+                return self.TaskResult.FAILED
+
+            if not self._direct_forward(
+                    getattr(self, 'home_dock_forward_distance', 0.80),
+                    getattr(self, 'home_dock_forward_speed', 0.06),
+                    'Go-home dock forward stationing',
+                    timeout_sec=getattr(
+                        self, 'home_dock_forward_timeout', 20.0),
+                    use_odom=True):
+                logger.error('Go-home dock forward stationing failed.')
+                return self.TaskResult.FAILED
+
+            if not self._align_home_dock_lateral(pose, 'Go-home station'):
+                logger.error('Go-home station lateral re-alignment failed.')
+                return self.TaskResult.FAILED
+
+            back_yaw = self._home_back_in_yaw(float(pose.get('theta', 0.0)))
+            if not self._direct_align_yaw(
+                    back_yaw, self.home_dock_back_in_yaw_tolerance,
+                    self.home_dock_back_in_align_timeout,
+                    self.home_dock_back_in_align_min_speed,
+                    self.home_dock_back_in_align_max_speed,
+                    'Go-home station back-in yaw'):
+                logger.error('Go-home station back-in yaw alignment failed.')
+                return self.TaskResult.FAILED
+
             logger.info(
-                "Go-home staging reached; handing final back-in to auto_docking "
-                "contact state machine")
+                "Go-home station reached after 1.2m staging + 0.8m forward; "
+                "handing final back-in to auto_docking contact state machine")
             return self.TaskResult.SUCCEEDED
 
         return self.TaskResult.FAILED
