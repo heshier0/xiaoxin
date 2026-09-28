@@ -424,7 +424,10 @@ HOME_DOCK_BACK_IN_Y_DIRECT_MAX = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y
 HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS = int(
     os.environ.get("ROBOT_HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS", "25"))
 HOME_DOCK_APPROACH_ENABLED = _env_flag("ROBOT_HOME_DOCK_APPROACH_ENABLED", "true")
-HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "0.80"))
+HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "1.20"))
+HOME_DOCK_FORWARD_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_DISTANCE", "0.80"))
+HOME_DOCK_FORWARD_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_SPEED", "0.06"))
+HOME_DOCK_FORWARD_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_TIMEOUT", "20.0"))
 HOME_DOCK_APPROACH_RETRIES = int(os.environ.get("ROBOT_HOME_DOCK_APPROACH_RETRIES", "2"))
 HOME_DOCK_APPROACH_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_TIMEOUT", "90.0"))
 HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "60.0"))
@@ -817,6 +820,9 @@ class NavigationServer:
         self.home_dock_back_in_line_align_attempts = max(1, HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS)
         self.home_dock_approach_enabled = HOME_DOCK_APPROACH_ENABLED
         self.home_dock_approach_distance = HOME_DOCK_APPROACH_DISTANCE
+        self.home_dock_forward_distance = max(0.10, HOME_DOCK_FORWARD_DISTANCE)
+        self.home_dock_forward_speed = max(0.02, HOME_DOCK_FORWARD_SPEED)
+        self.home_dock_forward_timeout = max(5.0, HOME_DOCK_FORWARD_TIMEOUT)
         self.home_dock_approach_retries = max(0, HOME_DOCK_APPROACH_RETRIES)
         self.home_dock_approach_timeout = HOME_DOCK_APPROACH_TIMEOUT
         self.home_dock_final_timeout = HOME_DOCK_FINAL_TIMEOUT
