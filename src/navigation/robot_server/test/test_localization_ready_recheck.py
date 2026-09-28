@@ -72,7 +72,7 @@ def _load_method(name):
         'STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS': 1,
         'STARTUP_DOCK_POSE_TOLERANCE_M': 0.15,
         'STARTUP_DOCK_YAW_TOLERANCE_RAD': 0.12,
-        'STARTUP_DOCK_REVERSE_YAW': True,
+        'STARTUP_DOCK_REVERSE_YAW': False,
         'STARTUP_DOCK_FORWARD_OFFSET': -0.27,
         'STARTUP_DOCK_LATERAL_OFFSET': -0.045,
         'STARTUP_LOCALIZATION_CONFIG': NAVIGATION_CONFIG,
@@ -90,7 +90,7 @@ def _load_method(name):
 
 def test_startup_pose_always_uses_calibrated_dock_pose():
     text = HTTP_SERVER.read_text(encoding='utf-8')
-    assert 'ROBOT_STARTUP_DOCK_REVERSE_YAW", "true"' in text
+    assert 'ROBOT_STARTUP_DOCK_REVERSE_YAW", "false"' in text
     assert 'ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"' in text
     assert 'ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"' in text
     assert 'last_known_pose' not in text
@@ -112,9 +112,9 @@ def test_startup_pose_always_uses_calibrated_dock_pose():
     pose = types.MethodType(_load_method('_resolve_startup_pose'), server)()
 
     assert pose['source'] == 'dock_pose_from_home_tag_0'
-    assert pose['x'] == pytest.approx(-0.0205)
-    assert pose['y'] == pytest.approx(0.0385)
-    assert pose['theta'] == pytest.approx(0.0)
+    assert pose['x'] == pytest.approx(0.5195)
+    assert pose['y'] == pytest.approx(0.1285)
+    assert pose['theta'] == pytest.approx(math.pi)
 
 
 def test_dock_startup_rejects_low_scan_score_and_waits_full_probe_timeout():
