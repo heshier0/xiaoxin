@@ -76,6 +76,8 @@ class BasicNavigator(Node):
         self.initial_pose_pub = self.create_publisher(PoseWithCovarianceStamped,
                                                       'initialpose',
                                                       10)
+        self.amcl_pose_sub = self.create_subscription(
+            PoseWithCovarianceStamped, 'amcl_pose', self._amclPoseCallback, 10)
         self.change_maps_srv = self.create_client(LoadMap, 'map_server/load_map')
         self.clear_costmap_global_srv = self.create_client(
             ClearEntireCostmap, 'global_costmap/clear_entirely_global_costmap')
@@ -145,6 +147,38 @@ class BasicNavigator(Node):
         return (
             int(pose.header.stamp.sec) * 1_000_000_000
             + int(pose.header.stamp.nanosec)
+        )
+
+    def setInitialPoseByPointWithCovariance(
+            self, x, y, yaw, xy_std=0.35, yaw_std=0.26):
+        """Publish an AMCL initial pose with explicit uncertainty.
+
+        The old Cartographer integration treated /initialpose as a trajectory
+        replacement and published zero covariance.  AMCL is designed to use a
+        probabilistic prior, so the dock/manual hint should describe a search
+        region rather than pretend to be exact.
+        """
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x = float(x)
+        msg.pose.pose.position.y = float(y)
+        msg.pose.pose.orientation.z = math.sin(float(yaw) / 2.0)
+        msg.pose.pose.orientation.w = math.cos(float(yaw) / 2.0)
+        xy_var = max(1.0e-6, float(xy_std) ** 2)
+        yaw_var = max(1.0e-6, float(yaw_std) ** 2)
+        msg.pose.covariance[0] = xy_var
+        msg.pose.covariance[7] = xy_var
+        msg.pose.covariance[35] = yaw_var
+        self.initial_pose_received = False
+        self.initial_pose_pub.publish(msg)
+        self.info(
+            'Publishing AMCL initial pose: '
+            f'x={float(x):.3f} y={float(y):.3f} yaw={float(yaw):.3f} '
+            f'xy_std={float(xy_std):.3f} yaw_std={float(yaw_std):.3f}')
+        return (
+            int(msg.header.stamp.sec) * 1_000_000_000
+            + int(msg.header.stamp.nanosec)
         )
 
     # TODO 从/odom获取数据

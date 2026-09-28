@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>slam_control</name>
-  <version>7.0.0</version>
+  <version>8.0.0</version>
   <description>TODO: Package description</description>
   <maintainer email="your_email@example.com">Your Name</maintainer>
   <license>TODO: License declaration</license>
@@ -15,6 +15,9 @@
   <depend>std_msgs</depend>
   <!-- 添加其他依赖，比如cartographer相关的 -->
   <depend>cartographer_ros</depend>
+  <exec_depend>nav2_amcl</exec_depend>
+  <exec_depend>nav2_map_server</exec_depend>
+  <exec_depend>nav2_lifecycle_manager</exec_depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>sensor_msgs</depend>

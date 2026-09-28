@@ -63,13 +63,9 @@ NAVIGATION_DEBUG_BAG_TOPICS = [
     "/cmd_vel_nav", "/cmd_vel_pre_collision", "/cmd_vel_collision", "/cmd_vel",
     "/local_costmap/costmap", "/local_costmap/published_footprint",
     "/global_costmap/costmap", "/global_costmap/published_footprint", "/plan",
-    "/task_goal", "/map", "/depth_obstacles/points",
-    "/depth_obstacle_filter/status", "/bypass_events",
-    "/cartographer/relocalization_status",
-    "/cartographer_pose", "/cartographer/local_slam_pose",
-    "/cartographer/map_to_published_pose", "/localization_drift_diagnostics",
-    "/localization_drift_event",
-    "/parameter_events",
+    "/task_goal", "/map", "/amcl_pose", "/particle_cloud",
+    "/depth_obstacles/points", "/depth_obstacle_filter/status",
+    "/bypass_events", "/parameter_events",
 ]
 RAW_DEPTH_DEBUG_BAG_TOPICS = [
     "/camera_lower/camera_lower/depth/color/points",
@@ -87,7 +83,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-state-machine-20260924-noqr-r3.7"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-reset-20260928-amcl"
 logger.propagate = True # 确保日志向上层传播
 
 
