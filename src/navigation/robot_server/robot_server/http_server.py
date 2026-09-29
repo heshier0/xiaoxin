@@ -16,7 +16,7 @@ from flask_cors import CORS
 import math
 import rclpy
 from rclpy.node import Node
-from std_srvs.srv import Empty, Trigger
+from std_srvs.srv import Trigger
 from std_msgs.msg import Bool, String
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
@@ -84,7 +84,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-reset-20260928-r2-decoupled"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20260929-aruco-logging-fix"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -426,7 +426,7 @@ HOME_DOCK_BACK_IN_Y_DIRECT_MAX = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_Y
 HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS = int(
     os.environ.get("ROBOT_HOME_DOCK_BACK_IN_LINE_ALIGN_ATTEMPTS", "25"))
 HOME_DOCK_APPROACH_ENABLED = _env_flag("ROBOT_HOME_DOCK_APPROACH_ENABLED", "true")
-HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "1.20"))
+HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DISTANCE", "0.80"))
 HOME_DOCK_FORWARD_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_DISTANCE", "0.80"))
 HOME_DOCK_FORWARD_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_SPEED", "0.06"))
 HOME_DOCK_FORWARD_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_TIMEOUT", "20.0"))
@@ -457,134 +457,44 @@ DOCK_CLEARANCE_MAX_DISTANCE = float(os.environ.get(
     "ROBOT_DOCK_CLEARANCE_MAX_DISTANCE", "0.45"))
 
 class DockingClient:
-    """负责与 auto_docking_node 通信的 ROS2 客户端"""
+    """负责与 ArUco 回充控制器通信的 ROS 2 客户端。"""
     def __init__(self, node_name='docking_client'):
         self.node = Node(node_name)
         self.last_status = None
-        self.last_status_v2 = None
-        self.last_attempt_id = None
-        self._last_status_v2_monotonic = 0.0
         self._lock = threading.Lock()
 
-        # Legacy status is retained for compatibility.  v2 carries an attempt
-        # id so a new go-home task cannot consume the previous attempt's FAILED
-        # or CHARGING state.
         self.node.create_subscription(String, '/auto_dock/state', self._status_cb, 10)
-        self.node.create_subscription(String, '/docking/status', self._status_cb, 10)
-        self.node.create_subscription(String, '/docking/status_v2', self._status_v2_cb, 10)
-        self.auto_start_client = self.node.create_client(Trigger, '/auto_dock/start')
-        self.auto_cancel_client = self.node.create_client(Trigger, '/auto_dock/cancel')
-        self.auto_leave_client = self.node.create_client(Trigger, '/auto_dock/leave')
-        self.start_client = self.node.create_client(Empty, '/start_docking')
-        self.start_aligned_client = self.node.create_client(Empty, '/start_docking_aligned')
-        self.leave_client = self.node.create_client(Empty, '/leave_charger')
+        self.start_client = self.node.create_client(Trigger, '/auto_dock/start')
+        self.cancel_client = self.node.create_client(Trigger, '/auto_dock/cancel')
+        self.leave_client = self.node.create_client(Trigger, '/auto_dock/leave')
 
     def _status_cb(self, msg: String):
         with self._lock:
             self.last_status = msg.data
 
-    def _status_v2_cb(self, msg: String):
-        try:
-            data = json.loads(msg.data)
-            attempt_id = int(data.get('attempt_id'))
-            state = str(data.get('state', ''))
-            if not state:
-                return
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return
-        with self._lock:
-            self.last_attempt_id = attempt_id
-            self.last_status_v2 = state
-            self._last_status_v2_monotonic = time.monotonic()
-
     def get_status(self):
         with self._lock:
             return self.last_status
 
-    def get_attempt_snapshot(self):
-        with self._lock:
-            return self.last_attempt_id, self.last_status_v2
-
-    def get_attempt_status(self, expected_attempt_id):
-        """Return state only when it belongs to the requested attempt."""
-        with self._lock:
-            attempt_id = self.last_attempt_id
-            state = self.last_status_v2
-        if attempt_id is None or int(attempt_id) < int(expected_attempt_id):
-            return None
-        if int(attempt_id) > int(expected_attempt_id):
-            return 'SUPERSEDED'
-        return state
-
-    def _wait_for_attempt_protocol(self, timeout=1.0):
-        deadline = time.monotonic() + max(0.0, float(timeout))
-        while time.monotonic() < deadline:
-            with self._lock:
-                age = time.monotonic() - self._last_status_v2_monotonic
-                if self.last_attempt_id is not None and age <= 0.5:
-                    return int(self.last_attempt_id)
-            time.sleep(0.02)
-        return None
-
     @staticmethod
-    def _call_trigger(client, timeout):
+    def _call(client, timeout):
         if not client.wait_for_service(timeout_sec=min(2.0, timeout)):
             return False
         future = client.call_async(Trigger.Request())
-        deadline = time.monotonic() + max(0.0, float(timeout))
+        deadline = time.monotonic() + timeout
         while not future.done() and time.monotonic() < deadline:
             time.sleep(0.02)
         result = future.result() if future.done() else None
         return bool(result and result.success)
 
     def start_docking(self, timeout=10.0):
-        if self.auto_start_client.service_is_ready() or self.auto_start_client.wait_for_service(timeout_sec=2.0):
-            return self._call_trigger(self.auto_start_client, timeout)
-        if not self.start_client.wait_for_service(timeout_sec=2.0):
-            return False
-        req = Empty.Request()
-        fut = self.start_client.call_async(req)
-        return True # 异步触发成功
+        return self._call(self.start_client, timeout)
 
     def cancel_docking(self, timeout=3.0):
-        if self.auto_cancel_client.service_is_ready() or self.auto_cancel_client.wait_for_service(timeout_sec=2.0):
-            return self._call_trigger(self.auto_cancel_client, timeout)
-        return False
-
-    def start_docking_aligned(self, timeout=10.0):
-        if not self.start_aligned_client.wait_for_service(timeout_sec=2.0):
-            return False
-        req = Empty.Request()
-        self.start_aligned_client.call_async(req)
-        return True
-
-    def start_docking_aligned_attempt(self, timeout=10.0):
-        """Start docking and return the attempt id expected from status_v2.
-
-        Requiring the v2 baseline is intentional: silently falling back to an
-        uncorrelated terminal state recreates the stale-FAILED race this method
-        exists to remove.
-        """
-        if not self.start_aligned_client.wait_for_service(timeout_sec=2.0):
-            return None
-        # Capture a *fresh* baseline after the service is available so a node
-        # restart cannot make us predict an attempt id from an old process.
-        baseline = self._wait_for_attempt_protocol(timeout=min(1.0, timeout))
-        if baseline is None:
-            logger.error('Docking status_v2 unavailable; refusing uncorrelated docking attempt.')
-            return None
-        req = Empty.Request()
-        self.start_aligned_client.call_async(req)
-        return int(baseline) + 1
+        return self._call(self.cancel_client, timeout)
 
     def leave_charger(self, timeout=10.0):
-        if self.auto_leave_client.service_is_ready() or self.auto_leave_client.wait_for_service(timeout_sec=2.0):
-            return self._call_trigger(self.auto_leave_client, timeout)
-        if not self.leave_client.wait_for_service(timeout_sec=2.0):
-            return False
-        req = Empty.Request()
-        self.leave_client.call_async(req)
-        return True
+        return self._call(self.leave_client, timeout)
 
 class NavigationServer:
     def __init__(self, host='0.0.0.0', port=2333, debug=False):

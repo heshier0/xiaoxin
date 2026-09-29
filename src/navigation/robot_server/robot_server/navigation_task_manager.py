@@ -14,8 +14,6 @@ DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"
 # convergence loop executes here, not in http_server.py.
 SINGLE_FINAL_STABLE_HOLD_SEC = float(
     os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
-DOCKING_ATTEMPT_ACK_TIMEOUT_SEC = float(
-    os.environ.get("ROBOT_DOCKING_ATTEMPT_ACK_TIMEOUT_SEC", "3.0"))
 
 
 def depth_obstacle_status_error(
@@ -99,12 +97,6 @@ class NavigationTaskManager:
         self._lifecycle_lock = threading.RLock()
         self._last_queue_summary = None
         self._last_queue_summary_lock = threading.Lock()
-        # Set only after the Nav2 -> close-range handoff has frozen tag0 into
-        # odom and completed the local pre-dock alignment.  This lets the final
-        # docking handoff depend on fresh local odometry instead of re-gating
-        # on AMCL/map, which is intentionally no longer part of close-range
-        # charger control.
-        self._go_home_local_dock_ready = False
 
     def __getattr__(self, name):
         return getattr(self.server, name)
@@ -146,6 +138,9 @@ class NavigationTaskManager:
             )
             if not task_running:
                 self.server.navigator.cancelTask()
+                docking_client = getattr(self.server, 'docking_client', None)
+                if docking_client:
+                    docking_client.cancel_docking()
                 self.server._stop_bag_record()
                 self._stop_direct_cmd()
                 self._cancel_requested.clear()
@@ -155,6 +150,9 @@ class NavigationTaskManager:
             self._cancel_requested.set()
             self.server._set_state(self.RobotState.CANCELLING)
             self.server.navigator.cancelTask()
+            docking_client = getattr(self.server, 'docking_client', None)
+            if docking_client:
+                docking_client.cancel_docking()
             self.server._stop_bag_record()
             self._stop_direct_cmd()
 
@@ -487,107 +485,47 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             server._set_state(self.RobotState.DOCKING)
-
             server._set_docking_collision_bypass(True, "go_home_dock_backin")
-            start_docking = getattr(server.docking_client, 'start_docking', None)
-            expected_attempt_id = None
-            get_attempt_status = None
-            if callable(start_docking):
-                if not start_docking():
-                    logger.error("Failed to start ArUco docking; check calibration_confirmed.")
-                    return self.TaskResult.FAILED
-            else:
-                start_attempt = getattr(
-                    server.docking_client, 'start_docking_aligned_attempt', None)
-                get_attempt_status = getattr(
-                    server.docking_client, 'get_attempt_status', None)
-                if callable(start_attempt) and callable(get_attempt_status):
-                    expected_attempt_id = start_attempt()
-                    if expected_attempt_id is None:
-                        logger.error("Docking status protocol unavailable.")
-                        return self.TaskResult.FAILED
-                elif not server.docking_client.start_docking_aligned():
-                    logger.error("Failed to call /start_docking_aligned service.")
-                    return self.TaskResult.FAILED
+            if not server.docking_client.start_docking():
+                logger.error("Failed to start ArUco docking; check calibration_confirmed.")
+                return self.TaskResult.FAILED
 
             t0 = time.time()
             docking_started = False
-            stale_terminal_logged = False
+            stale_charging_logged = False
             active_states = {
                 "SEARCH_ARUCO", "VISUAL_APPROACH", "ODOM_APPROACH",
-                "TURN_TO_DOCK", "BACK_IN_CONTACT", "CONTACT_CREEP",
-                "RETRY_FORWARD", "TURN_TO_MARKER", "DOCKING",
+                "TURN_TO_DOCK",
+                "BACK_IN_CONTACT", "CONTACT_CREEP", "RETRY_FORWARD",
+                "TURN_TO_MARKER",
             }
-            final_dock_timeout = max(60.0, float(getattr(
-                server, 'home_dock_final_timeout', 180.0)))
-            while time.time() - t0 < final_dock_timeout:
-                if expected_attempt_id is not None:
-                    docking_status = get_attempt_status(expected_attempt_id)
-                    if docking_status is None:
-                        if time.time() - t0 >= DOCKING_ATTEMPT_ACK_TIMEOUT_SEC:
-                            logger.error(
-                                "Docking attempt %s was not acknowledged within %.1fs.",
-                                expected_attempt_id, DOCKING_ATTEMPT_ACK_TIMEOUT_SEC)
-                            return self.TaskResult.FAILED
-                        time.sleep(0.1)
-                        continue
-                    if docking_status == "SUPERSEDED":
-                        logger.error(
-                            "Docking attempt %s was superseded by another attempt.",
-                            expected_attempt_id)
-                        return self.TaskResult.FAILED
-                    # A v2 status with the expected id is already correlated, so
-                    # CHARGING may be accepted even if the 10 Hz DOCKING sample
-                    # was skipped between callbacks.
-                    if docking_status in active_states:
-                        docking_started = True
-                    elif docking_status == "CHARGING":
+            while time.time() - t0 < self.home_dock_final_timeout:
+                if self._cancel_requested.is_set():
+                    server.docking_client.cancel_docking()
+                    return self.TaskResult.CANCELED
+                docking_status = server.docking_client.get_status()
+                if docking_status in active_states:
+                    docking_started = True
+                elif docking_status == "CHARGING" and docking_started:
+                    if server._is_charge_signal_active():
                         server._set_state(self.RobotState.CHARGING)
                         self._notify_charge_confirmed_localization(pose)
                         return self.TaskResult.SUCCEEDED
-                    elif docking_status == "FAILED":
-                        logger.error(
-                            "Docking attempt %s failed after bounded local retries.",
-                            expected_attempt_id)
-                        mark_untrusted = getattr(server, '_mark_pose_untrusted', None)
-                        if callable(mark_untrusted):
-                            mark_untrusted(
-                                'go-home docking failed after local retry sequence; '
-                                'wheel slip or charger-edge contact may have corrupted odometry')
-                        return self.TaskResult.FAILED
-                else:
-                    docking_status = server.docking_client.get_status()
-                    if docking_status == "DOCKING":
-                        docking_started = True
-                    elif docking_status == "CHARGING" and docking_started:
-                        server._set_state(self.RobotState.CHARGING)
-                        self._notify_charge_confirmed_localization(pose)
-                        return self.TaskResult.SUCCEEDED
-                    elif docking_status in ("CHARGING", "FAILED") and not docking_started:
-                        if not stale_terminal_logged:
-                            logger.warning(
-                                "Ignoring stale legacy docking terminal status %s until "
-                                "this attempt enters DOCKING.", docking_status)
-                            stale_terminal_logged = True
-                    elif docking_status == "FAILED" and docking_started:
-                        logger.error("Docking failed after bounded local retries.")
-                        mark_untrusted = getattr(server, '_mark_pose_untrusted', None)
-                        if callable(mark_untrusted):
-                            mark_untrusted(
-                                'go-home docking failed after local retry sequence; '
-                                'wheel slip or charger-edge contact may have corrupted odometry')
-                        return self.TaskResult.FAILED
+                    logger.warning(
+                        "Ignoring CHARGING status without live charge signal.")
+                elif docking_status == "CHARGING" and not stale_charging_logged:
+                    logger.warning(
+                        "Ignoring stale CHARGING status until this docking attempt enters DOCKING.")
+                    stale_charging_logged = True
+                if docking_status == "FAILED" and docking_started:
+                    logger.error("Docking failed after go-home pose alignment.")
+                    return self.TaskResult.FAILED
                 time.sleep(0.1)
 
-            logger.error(
-                "Docking did not reach CHARGING within %.1fs.", final_dock_timeout)
-            mark_untrusted = getattr(server, '_mark_pose_untrusted', None)
-            if callable(mark_untrusted):
-                mark_untrusted(
-                    'go-home docking timed out; local odometry may be unreliable after contact attempts')
+            server.docking_client.cancel_docking()
+            logger.error("ArUco docking did not reach CHARGING within timeout.")
             return self.TaskResult.FAILED
         finally:
-            self._go_home_local_dock_ready = False
             server._set_docking_collision_bypass(False, "go_home_finished")
 
     def _prepare_queue_waypoints(self, queue_request):
@@ -1682,12 +1620,47 @@ class NavigationTaskManager:
             return base_timeout
 
         yaw_error = abs(self._normalize_angle(float(approach_nav_yaw) - float(current_theta)))
-        expected_speed = max(0.01, float(self.home_dock_direct_align_max_speed))
-        dynamic_timeout = yaw_error / expected_speed + 6.0
-        return max(base_timeout, min(45.0, dynamic_timeout))
+        expected_speed = max(0.08, float(self.home_dock_direct_align_max_speed))
+        dynamic_timeout = yaw_error / expected_speed + 8.0
+        return max(base_timeout, min(40.0, dynamic_timeout))
+
+    def _go_home_camera_yaw_timeout(self, target_theta):
+        return self._go_home_approach_heading_timeout(target_theta)
+
+    def _go_home_approach_nav_timeout(self, approach_x, approach_y):
+        floor_timeout = float(self.home_dock_approach_timeout)
+        try:
+            current_x, current_y, _ = self.navigator.getCurrentPose()
+            dist = self._distance_xy(current_x, current_y, approach_x, approach_y)
+        except Exception:
+            return max(floor_timeout, 90.0)
+        scaled = dist / 0.22 + 30.0
+        return max(floor_timeout, min(180.0, scaled))
+
+    def _is_at_home_staging(self, approach_x, approach_y):
+        try:
+            current_x, current_y, _ = self.navigator.getCurrentPose()
+        except Exception:
+            return False
+        accept = float(getattr(self, 'home_dock_staging_accept_distance', 0.45))
+        return self._distance_xy(current_x, current_y, approach_x, approach_y) <= accept
+
+    def _align_front_camera_yaw(self, target_theta):
+        timeout_sec = self._go_home_camera_yaw_timeout(target_theta)
+        max_speed = max(0.24, float(self.home_dock_direct_align_max_speed))
+        self.server._set_docking_collision_bypass(True, "go_home_camera_yaw")
+        try:
+            return self._direct_align_yaw(
+                target_theta,
+                self.home_dock_yaw_tolerance,
+                timeout_sec,
+                self.home_dock_direct_align_min_speed,
+                max_speed,
+                "Go-home front camera yaw")
+        finally:
+            self.server._set_docking_collision_bypass(False, "go_home_camera_yaw_done")
 
     def _prepare_home_docking_pose(self, pose):
-        self._go_home_local_dock_ready = False
         target_x = float(pose['x'])
         target_y = float(pose['y'])
         target_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
@@ -1698,23 +1671,22 @@ class NavigationTaskManager:
         if (not self.home_dock_approach_enabled and
                 dist_to_tag <= self.home_dock_direct_control_radius):
             logger.info(
-                "Go-home enters direct docking zone: dist=%.3f <= %.3f; "
-                "Nav2 approach is disabled, so direct docking align takes over",
+                "Go-home enters front-camera docking zone: dist=%.3f <= %.3f",
                 dist_to_tag,
                 self.home_dock_direct_control_radius)
             self._ensure_nav2_idle("go_home_direct_zone", timeout_sec=3.0)
-            self.server._set_docking_collision_bypass(True, "go_home_direct_zone")
-            if self._direct_home_dock_align_from_any_pose(pose):
+            if self._align_front_camera_yaw(target_theta):
                 return self.TaskResult.SUCCEEDED
-            logger.error(
-                "Direct home dock alignment failed in charger zone; not falling back to Nav2")
-            return self.TaskResult.FAILED
+            logger.warning(
+                "Front-camera yaw alignment failed in charger zone; continuing to ArUco search")
+            return self.TaskResult.SUCCEEDED
 
         for attempt in range(1, attempts + 1):
             if self._get_state() == self.RobotState.CANCELLING:
                 self.navigator.cancelTask()
                 return self.TaskResult.CANCELED
 
+            staging_reached = False
             if self.home_dock_approach_enabled:
                 approach_nav_yaw = self._home_dock_approach_nav_yaw(
                     approach_x, approach_y, approach_theta)
@@ -1748,84 +1720,39 @@ class NavigationTaskManager:
                 if not accepted:
                     logger.error("Go-home virtual approach goal was rejected by Nav2.")
                     return self.TaskResult.FAILED
+                nav_timeout = self._go_home_approach_nav_timeout(approach_x, approach_y)
                 approach_result = self._wait_current_task_result(
                     f"go_home_virtual_approach_{attempt}",
-                    timeout_sec=self.home_dock_approach_timeout)
+                    timeout_sec=nav_timeout)
                 if approach_result == self.TaskResult.CANCELED:
                     return self.TaskResult.CANCELED
-                if approach_result != self.TaskResult.SUCCEEDED:
+                staging_reached = (
+                    approach_result == self.TaskResult.SUCCEEDED or
+                    self._is_at_home_staging(approach_x, approach_y))
+                if not staging_reached:
                     logger.warning(
                         "Go-home virtual approach %d/%d did not succeed: %s",
                         attempt, attempts, approach_result)
                     if attempt >= attempts:
                         return self.TaskResult.FAILED
                     continue
+                if approach_result != self.TaskResult.SUCCEEDED:
+                    logger.warning(
+                        "Go-home virtual approach %d/%d Nav2 result=%s but robot is "
+                        "already at staging; continuing to camera yaw / ArUco search",
+                        attempt, attempts, approach_result)
+            else:
+                staging_reached = True
 
             self._ensure_nav2_idle(f"go_home_virtual_approach_{attempt}_handoff", timeout_sec=3.0)
-            self.server._set_docking_collision_bypass(True, "go_home_direct_align")
-
-            # Freeze tag0 in odom exactly once at the Nav2 -> direct-control
-            # handoff.  All close-range docking motion below uses this local
-            # frame so later AMCL map->odom corrections cannot move the target
-            # while the physical robot is already beside the charger.
-            dock_pose_odom = self._freeze_home_dock_pose_in_odom(pose)
-            if dock_pose_odom is None:
-                logger.error('Go-home could not freeze charger pose in odom.')
-                return self.TaskResult.FAILED
-
-            if not self._align_home_dock_lateral(
-                    dock_pose_odom, 'Go-home staging', use_odom=True):
-                logger.error('Go-home staging lateral alignment failed.')
-                return self.TaskResult.FAILED
-
-            # Lateral alignment intentionally rotates the robot +/-90 degrees.
-            # Restore the charger approach axis BEFORE the longitudinal 0.8 m
-            # stationing move; otherwise that distance becomes a large side-step.
-            approach_axis_yaw = self._normalize_angle(
-                float(dock_pose_odom.get('theta', 0.0)))
-            if not self._direct_align_yaw(
-                    approach_axis_yaw, self.home_dock_back_in_yaw_tolerance,
-                    self.home_dock_back_in_align_timeout,
-                    self.home_dock_back_in_align_min_speed,
-                    self.home_dock_back_in_align_max_speed,
-                    'Go-home station approach-axis yaw',
-                    use_odom=True):
-                logger.error('Go-home station approach-axis yaw alignment failed.')
-                return self.TaskResult.FAILED
-
-            if not self._direct_forward(
-                    getattr(self, 'home_dock_forward_distance', 0.80),
-                    getattr(self, 'home_dock_forward_speed', 0.06),
-                    'Go-home dock forward stationing',
-                    timeout_sec=getattr(
-                        self, 'home_dock_forward_timeout', 20.0),
-                    use_odom=True):
-                logger.error('Go-home dock forward stationing failed.')
-                return self.TaskResult.FAILED
-
-            if not self._align_home_dock_lateral(
-                    dock_pose_odom, 'Go-home station', use_odom=True):
-                logger.error('Go-home station lateral re-alignment failed.')
-                return self.TaskResult.FAILED
-
-            back_yaw = self._home_back_in_yaw(
-                float(dock_pose_odom.get('theta', 0.0)))
-            if not self._direct_align_yaw(
-                    back_yaw, self.home_dock_back_in_yaw_tolerance,
-                    self.home_dock_back_in_align_timeout,
-                    self.home_dock_back_in_align_min_speed,
-                    self.home_dock_back_in_align_max_speed,
-                    'Go-home station back-in yaw',
-                    use_odom=True):
-                logger.error('Go-home station back-in yaw alignment failed.')
-                return self.TaskResult.FAILED
-
-            self._go_home_local_dock_ready = True
-            logger.info(
-                "Go-home station reached after 1.2m staging + 0.8m forward; "
-                "frozen odom dock frame is ready; handing final back-in to "
-                "auto_docking contact state machine")
-            return self.TaskResult.SUCCEEDED
+            if self._align_front_camera_yaw(target_theta):
+                return self.TaskResult.SUCCEEDED
+            if staging_reached:
+                logger.warning(
+                    "Go-home front-camera yaw not verified after approach %d/%d; "
+                    "handing off to ArUco search anyway",
+                    attempt, attempts)
+                return self.TaskResult.SUCCEEDED
 
         return self.TaskResult.FAILED
 

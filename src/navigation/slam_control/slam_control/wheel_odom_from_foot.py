@@ -501,8 +501,7 @@ class WheelOdomFromFoot(Node):
             abs(float(cmd_vx)) >= self._direction_cmd_min_speed and
             self._direction_diag_count % self._direction_diag_log_every == 0)
         if persistent or periodic:
-            log = self.get_logger().error if persistent else self.get_logger().info
-            log(
+            message = (
                 'ODOM_DIRECTION_DIAGNOSTIC '
                 f'cmd_vx={cmd_vx:.3f} '
                 f'feedback=({feedback_left:.3f},{feedback_right:.3f}) '
@@ -515,6 +514,11 @@ class WheelOdomFromFoot(Node):
                 f'mismatch_cycles(cmd_feedback={self._feedback_cmd_direction_mismatch_count},'
                 f'cmd_encoder={self._encoder_cmd_direction_mismatch_count},'
                 f'feedback_encoder={self._feedback_encoder_direction_mismatch_count})')
+            # rclpy 按调用位置缓存日志级别，不同级别必须使用不同调用位置。
+            if persistent:
+                self.get_logger().error(message)
+            else:
+                self.get_logger().info(message)
 
     def _foot_speed_twist(self, msg: FootSideState, dt: float,
                           encoder_left_speed=None, encoder_right_speed=None,
