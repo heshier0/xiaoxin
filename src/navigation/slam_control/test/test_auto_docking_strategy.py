@@ -94,6 +94,16 @@ def test_aligned_start_resets_stale_charging_state():
     assert node.charge_state_value is None
 
 
+def test_docking_attempt_id_is_monotonic():
+    node = make_node()
+    node.docking_attempt_id = 4
+    node.dock_direction_mismatch_count = 9
+
+    assert node._begin_docking_attempt() == 5
+    assert node._begin_docking_attempt() == 6
+    assert node.dock_direction_mismatch_count == 0
+
+
 def test_docking_yaw_hold_clamps_angular_correction():
     node = make_node()
 
@@ -128,3 +138,49 @@ def pytest_approx(value):
     import pytest
 
     return pytest.approx(value, abs=1e-6)
+
+
+def test_docking_stops_when_odom_moves_opposite_to_reverse_command():
+    class FakeTime:
+        def __init__(self, seconds):
+            self.nanoseconds = int(seconds * 1e9)
+
+        def __sub__(self, other):
+            return FakeTime((self.nanoseconds - other.nanoseconds) / 1e9)
+
+    node = make_node()
+    node.state = DockingState.DOCKING
+    node.state_start_time = FakeTime(0.0)
+    node.get_clock = lambda: types.SimpleNamespace(now=lambda: FakeTime(1.2))
+    node.dock_speed = 0.04
+    node.dock_distance = 1.20
+    node.dock_distance_min = 1.20
+    node.dock_timeout = 45.0
+    node.dock_timeout_margin = 10.0
+    node.dock_start_xy = (0.0, 0.0)
+    node.dock_start_yaw = 0.0
+    node.robot_linear_x = 0.04
+    node.dock_direction_guard_enabled = True
+    node.dock_direction_guard_grace_sec = 0.8
+    node.dock_direction_wrong_way_distance_m = 0.03
+    node.dock_direction_min_speed_mps = 0.015
+    node.dock_direction_mismatch_cycles = 3
+    node.dock_direction_mismatch_count = 2
+    node.robot_pose = types.SimpleNamespace(
+        position=types.SimpleNamespace(x=0.04, y=0.0),
+        orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+    )
+    node.cmd_vel_pub = types.SimpleNamespace(publish=lambda _msg: None)
+    stopped = []
+    node._stop_robot = lambda: stopped.append(True)
+    node._transition_to = lambda state: setattr(node, 'state', state)
+    node.get_logger = lambda: types.SimpleNamespace(
+        info=lambda *_args: None,
+        warn=lambda *_args: None,
+        error=lambda *_args: None,
+    )
+
+    node._handle_docking()
+
+    assert node.state == DockingState.FAILED
+    assert stopped == [True]

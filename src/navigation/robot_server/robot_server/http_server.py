@@ -58,7 +58,8 @@ BAG_BASE_DIR = bag_dir()
 LOG_BASE_DIR = log_dir()
 MAX_BAG_KEEP = 10  # 最多保留的录制文件数量
 NAVIGATION_DEBUG_BAG_TOPICS = [
-    "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw", "/scan",
+    "/tf", "/tf_static", "/odom", "/wheel_odom", "/wheel_odom/diagnostics",
+    "/docking/status", "/docking/status_v2", "/imu/data_raw", "/scan",
     "/cmd_vel_controller", "/cmd_vel_recovery", "/cmd_vel_alignment",
     "/cmd_vel_nav", "/cmd_vel_pre_collision", "/cmd_vel_collision", "/cmd_vel",
     "/local_costmap/costmap", "/local_costmap/published_footprint",
@@ -460,10 +461,16 @@ class DockingClient:
     def __init__(self, node_name='docking_client'):
         self.node = Node(node_name)
         self.last_status = None
+        self.last_status_v2 = None
+        self.last_attempt_id = None
+        self._last_status_v2_monotonic = 0.0
         self._lock = threading.Lock()
 
-        # 订阅对接节点的状态
+        # Legacy status is retained for compatibility.  v2 carries an attempt
+        # id so a new go-home task cannot consume the previous attempt's FAILED
+        # or CHARGING state.
         self.node.create_subscription(String, '/docking/status', self._status_cb, 10)
+        self.node.create_subscription(String, '/docking/status_v2', self._status_v2_cb, 10)
         self.start_client = self.node.create_client(Empty, '/start_docking')
         self.start_aligned_client = self.node.create_client(Empty, '/start_docking_aligned')
         self.leave_client = self.node.create_client(Empty, '/leave_charger')
@@ -472,9 +479,48 @@ class DockingClient:
         with self._lock:
             self.last_status = msg.data
 
+    def _status_v2_cb(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+            attempt_id = int(data.get('attempt_id'))
+            state = str(data.get('state', ''))
+            if not state:
+                return
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        with self._lock:
+            self.last_attempt_id = attempt_id
+            self.last_status_v2 = state
+            self._last_status_v2_monotonic = time.monotonic()
+
     def get_status(self):
         with self._lock:
             return self.last_status
+
+    def get_attempt_snapshot(self):
+        with self._lock:
+            return self.last_attempt_id, self.last_status_v2
+
+    def get_attempt_status(self, expected_attempt_id):
+        """Return state only when it belongs to the requested attempt."""
+        with self._lock:
+            attempt_id = self.last_attempt_id
+            state = self.last_status_v2
+        if attempt_id is None or int(attempt_id) < int(expected_attempt_id):
+            return None
+        if int(attempt_id) > int(expected_attempt_id):
+            return 'SUPERSEDED'
+        return state
+
+    def _wait_for_attempt_protocol(self, timeout=1.0):
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            with self._lock:
+                age = time.monotonic() - self._last_status_v2_monotonic
+                if self.last_attempt_id is not None and age <= 0.5:
+                    return int(self.last_attempt_id)
+            time.sleep(0.02)
+        return None
 
     def start_docking(self, timeout=10.0):
         if not self.start_client.wait_for_service(timeout_sec=2.0):
@@ -489,6 +535,25 @@ class DockingClient:
         req = Empty.Request()
         self.start_aligned_client.call_async(req)
         return True
+
+    def start_docking_aligned_attempt(self, timeout=10.0):
+        """Start docking and return the attempt id expected from status_v2.
+
+        Requiring the v2 baseline is intentional: silently falling back to an
+        uncorrelated terminal state recreates the stale-FAILED race this method
+        exists to remove.
+        """
+        if not self.start_aligned_client.wait_for_service(timeout_sec=2.0):
+            return None
+        # Capture a *fresh* baseline after the service is available so a node
+        # restart cannot make us predict an attempt id from an old process.
+        baseline = self._wait_for_attempt_protocol(timeout=min(1.0, timeout))
+        if baseline is None:
+            logger.error('Docking status_v2 unavailable; refusing uncorrelated docking attempt.')
+            return None
+        req = Empty.Request()
+        self.start_aligned_client.call_async(req)
+        return int(baseline) + 1
 
     def leave_charger(self, timeout=10.0):
         if not self.leave_client.wait_for_service(timeout_sec=2.0):

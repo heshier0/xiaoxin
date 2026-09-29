@@ -997,7 +997,9 @@ def test_complete_go_home_docking_waits_for_charging(monkeypatch):
 def test_complete_go_home_docking_rejects_cached_charging_status(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
     home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
-    statuses = iter(("CHARGING", "FAILED"))
+    # Cached CHARGING is ignored.  FAILED is accepted only after this attempt
+    # has actually entered DOCKING.
+    statuses = iter(("CHARGING", "DOCKING", "FAILED"))
     manager.server.docking_client = types.SimpleNamespace(
         start_docking_aligned=lambda: True,
         get_status=lambda: next(statuses),
@@ -1012,6 +1014,50 @@ def test_complete_go_home_docking_rejects_cached_charging_status(monkeypatch):
     assert manager._complete_go_home_docking(home_pose) == TaskResult.FAILED
     assert manager.server.state == RobotState.DOCKING
     assert manager.server.docking_bypass is False
+
+
+
+
+def test_complete_go_home_docking_ignores_stale_failed_before_legacy_start(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("FAILED", "DOCKING", "CHARGING"))
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert manager.server.state == RobotState.CHARGING
+
+
+def test_complete_go_home_docking_uses_attempt_correlated_status(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter((None, "DOCKING", "CHARGING"))
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned_attempt=lambda: 7,
+        get_attempt_status=lambda attempt_id: (
+            next(statuses) if attempt_id == 7 else "SUPERSEDED"),
+        start_docking_aligned=lambda: (_ for _ in ()).throw(
+            AssertionError("legacy start must not be used when v2 is available")),
+        get_status=lambda: "FAILED",
+    )
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert manager.server.state == RobotState.CHARGING
 
 
 def test_home_landing_skip_yaw_flag_is_ignored_and_full_pose_finalize_runs(monkeypatch):

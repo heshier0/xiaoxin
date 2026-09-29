@@ -265,6 +265,14 @@ def generate_launch_description():
             'dock_timeout_margin': 10.0,
             'dock_yaw_hold_gain': 0.35,
             'dock_yaw_hold_max': 0.05,
+            # Abort quickly if fused odometry reports motion opposite to the
+            # commanded reverse direction.  This is a safety guard, not an
+            # automatic sign correction.
+            'dock_direction_guard_enabled': True,
+            'dock_direction_guard_grace_sec': 0.8,
+            'dock_direction_wrong_way_distance_m': 0.03,
+            'dock_direction_min_speed_mps': 0.015,
+            'dock_direction_mismatch_cycles': 3,
         }],
         output='screen',
     )

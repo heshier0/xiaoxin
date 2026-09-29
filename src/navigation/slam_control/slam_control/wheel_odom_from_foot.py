@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Integrate differential-drive odometry from robot_control_node /foot_state (mm travel per wheel)."""
 
+import json
 import math
 import statistics
 from collections import deque
@@ -9,11 +10,13 @@ import rclpy
 from geometry_msgs.msg import Twist
 from geometry_msgs.msg import Quaternion
 from nav_msgs.msg import Odometry
+from std_msgs.msg import String
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 from robot_control_node.msg import FootSideState
+from slam_control.motion_consistency import directions_disagree, motion_sign
 
 
 def _normalize_angle(angle: float) -> float:
@@ -60,6 +63,12 @@ class WheelOdomFromFoot(Node):
         self.declare_parameter('feedback_encoder_ratio_history_size', 40)
         self.declare_parameter('feedback_encoder_ratio_log_every', 20)
         self.declare_parameter('reject_feedback_encoder_mismatch', False)
+        self.declare_parameter('direction_check_cmd_min_speed_mps', 0.02)
+        self.declare_parameter('direction_check_measured_min_speed_mps', 0.015)
+        self.declare_parameter('direction_mismatch_consecutive', 3)
+        self.declare_parameter('direction_diag_log_every', 20)
+        self.declare_parameter('feedback_sign_repair_from_encoder', True)
+        self.declare_parameter('feedback_sign_repair_max_abs_cmd_wz', 0.10)
         self.declare_parameter('max_linear_speed_mps', 1.20)
         self.declare_parameter('max_yaw_rate_rps', 4.50)
         self.declare_parameter('sync_reset_delta_tolerance_m', 0.08)
@@ -97,6 +106,18 @@ class WheelOdomFromFoot(Node):
             self.get_parameter('feedback_encoder_ratio_log_every').value))
         self._reject_feedback_encoder_mismatch = bool(
             self.get_parameter('reject_feedback_encoder_mismatch').value)
+        self._direction_cmd_min_speed = float(
+            self.get_parameter('direction_check_cmd_min_speed_mps').value)
+        self._direction_measured_min_speed = float(
+            self.get_parameter('direction_check_measured_min_speed_mps').value)
+        self._direction_mismatch_consecutive = max(1, int(
+            self.get_parameter('direction_mismatch_consecutive').value))
+        self._direction_diag_log_every = max(1, int(
+            self.get_parameter('direction_diag_log_every').value))
+        self._feedback_sign_repair_enabled = bool(
+            self.get_parameter('feedback_sign_repair_from_encoder').value)
+        self._feedback_sign_repair_max_abs_cmd_wz = abs(float(
+            self.get_parameter('feedback_sign_repair_max_abs_cmd_wz').value))
         self._max_linear_speed = float(self.get_parameter('max_linear_speed_mps').value)
         self._max_yaw_rate = float(self.get_parameter('max_yaw_rate_rps').value)
         self._sync_reset_delta_tol = float(
@@ -114,6 +135,8 @@ class WheelOdomFromFoot(Node):
 
         qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
         self._pub = self.create_publisher(Odometry, out_topic, qos)
+        self._diag_pub = self.create_publisher(
+            String, '/wheel_odom/diagnostics', 10)
         self.create_subscription(FootSideState, foot_topic, self._on_foot, qos)
         self.create_subscription(Twist, cmd_topic, self._on_cmd_vel, 10)
 
@@ -132,6 +155,12 @@ class WheelOdomFromFoot(Node):
         self._feedback_glitch_warn_count = 0
         self._feedback_encoder_warn_count = 0
         self._feedback_encoder_ratio_count = 0
+        self._direction_diag_count = 0
+        self._feedback_cmd_direction_mismatch_count = 0
+        self._encoder_cmd_direction_mismatch_count = 0
+        self._feedback_encoder_direction_mismatch_count = 0
+        self._feedback_sign_repair_candidate_count = 0
+        self._feedback_sign_repair_applied_count = 0
         self._feedback_encoder_left_ratios = deque(maxlen=ratio_history_size)
         self._feedback_encoder_right_ratios = deque(maxlen=ratio_history_size)
         self._prev_feedback_left_mps = None
@@ -228,7 +257,7 @@ class WheelOdomFromFoot(Node):
             encoder_left_speed = None if left_bad else dsl / dt
             encoder_right_speed = None if right_bad else dsr / dt
             feedback = self._foot_speed_twist(
-                msg, dt, encoder_left_speed, encoder_right_speed)
+                msg, dt, encoder_left_speed, encoder_right_speed, stamp)
             self._prev_sl = sl
             self._prev_sr = sr
             self._prev_stamp = stamp
@@ -358,8 +387,138 @@ class WheelOdomFromFoot(Node):
                  min(self._max_yaw_rate, float(self._last_cmd_vel.angular.z)))
         return vx, wz
 
+    def _reconcile_feedback_sign_from_encoder(
+            self, cmd_vx, cmd_wz, left_mps, right_mps,
+            encoder_left_speed, encoder_right_speed):
+        """Repair only a proven global feedback-sign inversion.
+
+        Encoder *magnitude* remains diagnostic-only.  Its sign is used only
+        when both encoder wheels agree with the commanded straight-line
+        direction while both MCU feedback wheels agree with each other in the
+        opposite direction for several consecutive samples.
+        """
+        cmd_sign = motion_sign(cmd_vx, self._direction_cmd_min_speed)
+        left_feedback_sign = motion_sign(
+            left_mps, self._direction_measured_min_speed)
+        right_feedback_sign = motion_sign(
+            right_mps, self._direction_measured_min_speed)
+        left_encoder_sign = (
+            0 if encoder_left_speed is None else motion_sign(
+                encoder_left_speed, self._direction_measured_min_speed))
+        right_encoder_sign = (
+            0 if encoder_right_speed is None else motion_sign(
+                encoder_right_speed, self._direction_measured_min_speed))
+
+        candidate = (
+            self._feedback_sign_repair_enabled and
+            cmd_sign != 0 and
+            abs(float(cmd_wz)) <= self._feedback_sign_repair_max_abs_cmd_wz and
+            left_encoder_sign == cmd_sign and
+            right_encoder_sign == cmd_sign and
+            left_feedback_sign == -cmd_sign and
+            right_feedback_sign == -cmd_sign)
+        if candidate:
+            self._feedback_sign_repair_candidate_count += 1
+        else:
+            self._feedback_sign_repair_candidate_count = 0
+
+        if self._feedback_sign_repair_candidate_count < self._direction_mismatch_consecutive:
+            return left_mps, right_mps, False
+
+        repaired_left = math.copysign(abs(left_mps), float(encoder_left_speed))
+        repaired_right = math.copysign(abs(right_mps), float(encoder_right_speed))
+        self._feedback_sign_repair_applied_count += 1
+        if (
+                self._feedback_sign_repair_applied_count <= 5 or
+                self._feedback_sign_repair_applied_count % 20 == 0):
+            self.get_logger().warning(
+                'ODOM_FEEDBACK_SIGN_REPAIR applied using encoder direction only '
+                '(cmd_vx=%.3f cmd_wz=%.3f raw_feedback=(%.3f,%.3f) '
+                'encoder=(%.3f,%.3f) repaired_feedback=(%.3f,%.3f) candidates=%d)',
+                cmd_vx, cmd_wz, left_mps, right_mps,
+                encoder_left_speed, encoder_right_speed,
+                repaired_left, repaired_right,
+                self._feedback_sign_repair_candidate_count)
+        return repaired_left, repaired_right, True
+
+    def _publish_direction_diagnostic(
+            self, cmd_vx, feedback_left, feedback_right,
+            encoder_left, encoder_right, output_vx, sign_repair_applied=False):
+        """Publish signed motion evidence without silently changing odometry."""
+        feedback_vx = 0.5 * (feedback_left + feedback_right)
+        encoder_vx = None
+        if encoder_left is not None and encoder_right is not None:
+            encoder_vx = 0.5 * (encoder_left + encoder_right)
+
+        feedback_cmd_bad = directions_disagree(
+            cmd_vx, feedback_vx, self._direction_cmd_min_speed,
+            self._direction_measured_min_speed)
+        encoder_cmd_bad = (
+            encoder_vx is not None and directions_disagree(
+                cmd_vx, encoder_vx, self._direction_cmd_min_speed,
+                self._direction_measured_min_speed))
+        feedback_encoder_bad = (
+            encoder_vx is not None and
+            motion_sign(feedback_vx, self._direction_measured_min_speed) != 0 and
+            motion_sign(encoder_vx, self._direction_measured_min_speed) != 0 and
+            motion_sign(feedback_vx, self._direction_measured_min_speed) !=
+            motion_sign(encoder_vx, self._direction_measured_min_speed))
+
+        self._feedback_cmd_direction_mismatch_count = (
+            self._feedback_cmd_direction_mismatch_count + 1
+            if feedback_cmd_bad else 0)
+        self._encoder_cmd_direction_mismatch_count = (
+            self._encoder_cmd_direction_mismatch_count + 1
+            if encoder_cmd_bad else 0)
+        self._feedback_encoder_direction_mismatch_count = (
+            self._feedback_encoder_direction_mismatch_count + 1
+            if feedback_encoder_bad else 0)
+        self._direction_diag_count += 1
+
+        payload = {
+            'cmd_vx': round(float(cmd_vx), 6),
+            'feedback_left_mps': round(float(feedback_left), 6),
+            'feedback_right_mps': round(float(feedback_right), 6),
+            'feedback_vx': round(float(feedback_vx), 6),
+            'encoder_left_mps': None if encoder_left is None else round(float(encoder_left), 6),
+            'encoder_right_mps': None if encoder_right is None else round(float(encoder_right), 6),
+            'encoder_vx': None if encoder_vx is None else round(float(encoder_vx), 6),
+            'output_vx': round(float(output_vx), 6),
+            'sign_repair_applied': bool(sign_repair_applied),
+            'feedback_cmd_mismatch_cycles': self._feedback_cmd_direction_mismatch_count,
+            'encoder_cmd_mismatch_cycles': self._encoder_cmd_direction_mismatch_count,
+            'feedback_encoder_mismatch_cycles': self._feedback_encoder_direction_mismatch_count,
+        }
+        msg = String()
+        msg.data = json.dumps(payload, separators=(',', ':'))
+        self._diag_pub.publish(msg)
+
+        threshold = self._direction_mismatch_consecutive
+        persistent = (
+            self._feedback_cmd_direction_mismatch_count >= threshold or
+            self._encoder_cmd_direction_mismatch_count >= threshold or
+            self._feedback_encoder_direction_mismatch_count >= threshold)
+        periodic = (
+            abs(float(cmd_vx)) >= self._direction_cmd_min_speed and
+            self._direction_diag_count % self._direction_diag_log_every == 0)
+        if persistent or periodic:
+            log = self.get_logger().error if persistent else self.get_logger().info
+            log(
+                'ODOM_DIRECTION_DIAGNOSTIC cmd_vx=%.3f feedback=(%.3f,%.3f) '
+                'feedback_vx=%.3f encoder=(%s,%s) encoder_vx=%s output_vx=%.3f '
+                'sign_repair=%s mismatch_cycles(cmd_feedback=%d,cmd_encoder=%d,feedback_encoder=%d)',
+                cmd_vx, feedback_left, feedback_right, feedback_vx,
+                'n/a' if encoder_left is None else f'{encoder_left:.3f}',
+                'n/a' if encoder_right is None else f'{encoder_right:.3f}',
+                'n/a' if encoder_vx is None else f'{encoder_vx:.3f}',
+                output_vx, 'true' if sign_repair_applied else 'false',
+                self._feedback_cmd_direction_mismatch_count,
+                self._encoder_cmd_direction_mismatch_count,
+                self._feedback_encoder_direction_mismatch_count)
+
     def _foot_speed_twist(self, msg: FootSideState, dt: float,
-                          encoder_left_speed=None, encoder_right_speed=None):
+                          encoder_left_speed=None, encoder_right_speed=None,
+                          stamp=None):
         """Convert MCU-reported *actual* motor feedback speed to chassis twist.
 
         The 0x0103/0x010B fields are actual feedback RPM.  We still validate
@@ -389,6 +548,10 @@ class WheelOdomFromFoot(Node):
         rpm_to_mps = (2.0 * math.pi * self._wheel_radius) / 60.0
         left_mps = left_wheel_rpm * rpm_to_mps
         right_mps = right_wheel_rpm * rpm_to_mps
+        raw_left_mps = left_mps
+        raw_right_mps = right_mps
+        command_stamp = stamp if stamp is not None else self.get_clock().now()
+        cmd_vx, cmd_wz = self._command_twist(command_stamp)
 
         feedback_bad = (
             not math.isfinite(left_mps) or not math.isfinite(right_mps) or
@@ -421,17 +584,22 @@ class WheelOdomFromFoot(Node):
             # Do not advance the accepted feedback baseline on a rejected sample.
             return None
 
+        left_mps, right_mps, sign_repair_applied = (
+            self._reconcile_feedback_sign_from_encoder(
+                cmd_vx, cmd_wz, left_mps, right_mps,
+                encoder_left_speed, encoder_right_speed))
+
         mismatch = False
         residual_left = residual_right = 0.0
         if encoder_left_speed is not None and encoder_right_speed is not None:
-            residual_left = abs(left_mps - encoder_left_speed)
-            residual_right = abs(right_mps - encoder_right_speed)
+            residual_left = abs(raw_left_mps - encoder_left_speed)
+            residual_right = abs(raw_right_mps - encoder_right_speed)
             max_residual = max(residual_left, residual_right)
             if max_residual > self._feedback_encoder_residual_warn:
                 if self._feedback_encoder_warn_count < 20 or self._feedback_encoder_warn_count % 50 == 0:
                     self.get_logger().warning(
                         'Wheel feedback/encoder speed mismatch '
-                        f'(feedback=({left_mps:.3f},{right_mps:.3f})m/s, '
+                        f'(feedback=({raw_left_mps:.3f},{raw_right_mps:.3f})m/s, '
                         f'encoder=({encoder_left_speed:.3f},{encoder_right_speed:.3f})m/s, '
                         f'residual=({residual_left:.3f},{residual_right:.3f})m/s)')
                 self._feedback_encoder_warn_count += 1
@@ -442,12 +610,12 @@ class WheelOdomFromFoot(Node):
             # side may still require field calibration. Use signed magnitudes
             # only when both estimates are moving fast enough to avoid noisy
             # near-zero ratios.
-            if (abs(left_mps) >= self._feedback_encoder_ratio_min_speed and
-                    abs(right_mps) >= self._feedback_encoder_ratio_min_speed and
+            if (abs(raw_left_mps) >= self._feedback_encoder_ratio_min_speed and
+                    abs(raw_right_mps) >= self._feedback_encoder_ratio_min_speed and
                     abs(encoder_left_speed) >= self._feedback_encoder_ratio_min_speed and
                     abs(encoder_right_speed) >= self._feedback_encoder_ratio_min_speed):
-                left_ratio = abs(encoder_left_speed / left_mps)
-                right_ratio = abs(encoder_right_speed / right_mps)
+                left_ratio = abs(encoder_left_speed / raw_left_mps)
+                right_ratio = abs(encoder_right_speed / raw_right_mps)
                 if math.isfinite(left_ratio) and math.isfinite(right_ratio):
                     self._feedback_encoder_left_ratios.append(left_ratio)
                     self._feedback_encoder_right_ratios.append(right_ratio)
@@ -476,11 +644,15 @@ class WheelOdomFromFoot(Node):
             self._feedback_glitch_warn_count += 1
             return None
 
-        self._prev_feedback_left_mps = left_mps
-        self._prev_feedback_right_mps = right_mps
+        self._prev_feedback_left_mps = raw_left_mps
+        self._prev_feedback_right_mps = raw_right_mps
 
         vx = 0.5 * (left_mps + right_mps) * self._foot_speed_linear_scale
         wz = ((right_mps - left_mps) / self._wheel_base) * self._foot_speed_angular_scale
+        self._publish_direction_diagnostic(
+            cmd_vx, raw_left_mps, raw_right_mps,
+            encoder_left_speed, encoder_right_speed, vx,
+            sign_repair_applied=sign_repair_applied)
         return vx, wz, left_mps, right_mps
 
     def _log_encoder_anomalies(self, left_bad: bool, right_bad: bool,

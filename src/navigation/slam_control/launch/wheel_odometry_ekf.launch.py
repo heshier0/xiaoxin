@@ -30,6 +30,13 @@ def generate_launch_description():
             'foot_state_topic': foot_state_topic,
             'wheel_odom_topic': '/wheel_odom',
             'wheel_base_m': wheel_base_m,
+            # Encoder magnitude is not fused here.  Its direction may repair
+            # only a strict multi-sample global sign inversion in MCU feedback.
+            'feedback_sign_repair_from_encoder': True,
+            'feedback_sign_repair_max_abs_cmd_wz': 0.10,
+            'direction_check_cmd_min_speed_mps': 0.02,
+            'direction_check_measured_min_speed_mps': 0.015,
+            'direction_mismatch_consecutive': 3,
         }],
     )
 

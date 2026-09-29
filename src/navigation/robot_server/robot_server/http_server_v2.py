@@ -24,9 +24,10 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from std_srvs.srv import Empty
 
 from robot_server.http_server import NavigationServer, RobotState, logger
+from robot_server.localization_health import evaluate_amcl_freshness
 
 
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260928-amcl"
+NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260928-r2-decoupled"
 
 
 def _env_float(name, default):
@@ -66,8 +67,17 @@ class NavigationServerV2(NavigationServer):
             'ROBOT_AMCL_RUNTIME_XY_STD_MAX', 0.80)
         self.amcl_runtime_yaw_std_max = _env_float(
             'ROBOT_AMCL_RUNTIME_YAW_STD_MAX', 0.75)
+        # Soft staleness requests an AMCL no-motion refresh but must not, by
+        # itself, reject a navigation command.  Hard staleness is a genuine
+        # localization liveness failure.
         self.amcl_max_age_sec = _env_float(
             'ROBOT_AMCL_MAX_AGE_SEC', 3.0)
+        self.amcl_hard_max_age_sec = _env_float(
+            'ROBOT_AMCL_HARD_MAX_AGE_SEC', 15.0)
+        self.amcl_refresh_wait_sec = _env_float(
+            'ROBOT_AMCL_REFRESH_WAIT_SEC', 1.2)
+        self.amcl_refresh_poll_sec = _env_float(
+            'ROBOT_AMCL_REFRESH_POLL_SEC', 0.05)
         self.amcl_startup_timeout_sec = _env_float(
             'ROBOT_AMCL_STARTUP_TIMEOUT_SEC', 15.0)
         self.amcl_manual_timeout_sec = _env_float(
@@ -181,7 +191,15 @@ class NavigationServerV2(NavigationServer):
             sample['std_y'] <= xy_limit and
             sample['std_yaw'] <= yaw_limit)
 
-    def _amcl_runtime_health(self, require_converged=False):
+    def _amcl_runtime_health(self, require_converged=False, refresh_stale=False):
+        """Check AMCL/TF health without conflating silence with localization loss.
+
+        AMCL commonly stays quiet while a robot is stationary.  A sample older
+        than ``amcl_max_age_sec`` is therefore soft-stale: request a no-motion
+        update, optionally wait briefly for it, but keep navigation available
+        while covariance and map->base_link TF are healthy.  Only hard staleness
+        or an actual covariance/TF failure revokes localization readiness.
+        """
         process_state = None
         if self.navigation_manager is not None:
             try:
@@ -194,9 +212,23 @@ class NavigationServerV2(NavigationServer):
         sample = self._amcl_snapshot()
         if sample is None:
             return False, 'AMCL pose unavailable'
-        if sample['age_sec'] > self.amcl_max_age_sec:
-            self._request_amcl_nomotion_update()
-            return False, f"AMCL pose stale ({sample['age_sec']:.2f}s)"
+
+        freshness = evaluate_amcl_freshness(
+            sample['age_sec'], self.amcl_max_age_sec, self.amcl_hard_max_age_sec)
+        if freshness.should_refresh:
+            start_seq = int(sample['seq'])
+            requested = self._request_amcl_nomotion_update()
+            if refresh_stale and (requested or freshness.hard_stale):
+                refreshed = self._wait_for_amcl_sample_after(
+                    start_seq, self.amcl_refresh_wait_sec)
+                if refreshed is not None:
+                    sample = refreshed
+                    freshness = evaluate_amcl_freshness(
+                        sample['age_sec'], self.amcl_max_age_sec,
+                        self.amcl_hard_max_age_sec)
+
+        if not freshness.usable:
+            return False, freshness.reason
         if not self._amcl_covariance_ok(sample, startup=require_converged):
             return False, (
                 'AMCL covariance too large '
@@ -205,20 +237,37 @@ class NavigationServerV2(NavigationServer):
         base_ok, base_reason = self._check_pose_health()
         if not base_ok:
             return False, base_reason
+        if freshness.should_refresh:
+            return True, freshness.reason
         return True, 'AMCL and map->base_link TF are healthy'
 
+    def _wait_for_amcl_sample_after(self, start_seq, timeout_sec):
+        """Wait briefly for a callback newer than ``start_seq``."""
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        poll = max(0.01, float(self.amcl_refresh_poll_sec))
+        while time.monotonic() < deadline:
+            sample = self._amcl_snapshot()
+            if sample is not None and int(sample['seq']) > int(start_seq):
+                return sample
+            time.sleep(poll)
+        return None
+
     def _request_amcl_nomotion_update(self):
-        """Ask AMCL to republish a stationary pose before declaring it stale."""
+        """Ask AMCL for a stationary update and report whether it was sent."""
         client = self._amcl_nomotion_update_client
         now = time.monotonic()
         if client is None or now - self._amcl_nomotion_update_last < 1.0:
-            return
-        self._amcl_nomotion_update_last = now
+            return False
         try:
-            if client.service_is_ready():
-                client.call_async(Empty.Request())
+            if not client.service_is_ready():
+                return False
+            client.call_async(Empty.Request())
+            # Rate-limit only requests that were actually handed to ROS.
+            self._amcl_nomotion_update_last = now
+            return True
         except Exception as error:
             logger.debug('AMCL no-motion update request failed: %s', error)
+            return False
 
     def _wait_amcl_convergence(
             self, start_seq, timeout_sec, expected_pose=None,
@@ -366,7 +415,8 @@ class NavigationServerV2(NavigationServer):
     def _try_recover_startup_localization_ready(self, context):
         if self._navigation_localization_ready.is_set():
             return True
-        ok, reason = self._amcl_runtime_health(require_converged=True)
+        ok, reason = self._amcl_runtime_health(
+            require_converged=True, refresh_stale=True)
         if ok:
             generation = self._current_localization_generation()
             self._set_localization_mode(
@@ -590,7 +640,8 @@ class NavigationServerV2(NavigationServer):
         }
 
     def _check_navigation_pose_health(self, require_good=False):
-        return self._amcl_runtime_health(require_converged=False)
+        return self._amcl_runtime_health(
+            require_converged=False, refresh_stale=True)
 
     def _enforce_pose_health_or_lock(self, context):
         if self._localization_switching.is_set():
@@ -598,7 +649,8 @@ class NavigationServerV2(NavigationServer):
         if not self._navigation_localization_ready.is_set():
             if not self._try_recover_startup_localization_ready(context):
                 return False
-        ok, reason = self._amcl_runtime_health(require_converged=False)
+        ok, reason = self._amcl_runtime_health(
+            require_converged=False, refresh_stale=True)
         if not ok:
             self._mark_pose_untrusted(f'{context}: {reason}')
             return False

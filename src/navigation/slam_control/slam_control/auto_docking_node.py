@@ -15,6 +15,10 @@ from std_srvs.srv import Empty
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 from slam_control.site_paths import charge_latch_json_path
+from slam_control.motion_consistency import (
+    directions_disagree,
+    signed_longitudinal_displacement,
+)
 
 CHARGE_LATCH_FILE = os.environ.get(
     "ROBOT_CHARGE_LATCH_FILE",
@@ -52,6 +56,11 @@ class AutoDockingNode(Node):
         self.declare_parameter('dock_timeout_margin', DOCK_TIMEOUT_MARGIN_SEC)
         self.declare_parameter('dock_yaw_hold_gain', 0.35)
         self.declare_parameter('dock_yaw_hold_max', 0.05)
+        self.declare_parameter('dock_direction_guard_enabled', True)
+        self.declare_parameter('dock_direction_guard_grace_sec', 0.8)
+        self.declare_parameter('dock_direction_wrong_way_distance_m', 0.03)
+        self.declare_parameter('dock_direction_min_speed_mps', 0.015)
+        self.declare_parameter('dock_direction_mismatch_cycles', 3)
         self.declare_parameter('cmd_vel_topic', '/cmd_vel_pre_collision')
         self.dock_distance = self.get_parameter('dock_distance').value
         self.dock_distance_min = self.get_parameter('dock_distance_min').value
@@ -68,6 +77,16 @@ class AutoDockingNode(Node):
         self.dock_timeout_margin = self.get_parameter('dock_timeout_margin').value
         self.dock_yaw_hold_gain = self.get_parameter('dock_yaw_hold_gain').value
         self.dock_yaw_hold_max = self.get_parameter('dock_yaw_hold_max').value
+        self.dock_direction_guard_enabled = bool(
+            self.get_parameter('dock_direction_guard_enabled').value)
+        self.dock_direction_guard_grace_sec = float(
+            self.get_parameter('dock_direction_guard_grace_sec').value)
+        self.dock_direction_wrong_way_distance_m = float(
+            self.get_parameter('dock_direction_wrong_way_distance_m').value)
+        self.dock_direction_min_speed_mps = float(
+            self.get_parameter('dock_direction_min_speed_mps').value)
+        self.dock_direction_mismatch_cycles = max(1, int(
+            self.get_parameter('dock_direction_mismatch_cycles').value))
         
         # --- State Variables ---
         self.state = DockingState.IDLE
@@ -86,6 +105,10 @@ class AutoDockingNode(Node):
         self.leave_start_xy = None
         self.leave_stop_time = None
         self.dock_start_xy = None
+        self.dock_start_yaw = None
+        self.robot_linear_x = None
+        self.dock_direction_mismatch_count = 0
+        self.docking_attempt_id = 0
         self.rotate_aligned_since = None
         
         # --- ROS Setup ---
@@ -95,7 +118,11 @@ class AutoDockingNode(Node):
         # Pub/Sub
         cmd_vel_topic = self.get_parameter('cmd_vel_topic').value
         self.cmd_vel_pub = self.create_publisher(Twist, cmd_vel_topic, 10)
+        # Keep the legacy scalar state topic for compatibility.  status_v2
+        # adds an attempt id so clients can never confuse a previous FAILED or
+        # CHARGING state with the newly requested docking attempt.
         self.status_pub = self.create_publisher(String, '/docking/status', 10)
+        self.status_v2_pub = self.create_publisher(String, '/docking/status_v2', 10)
         
         # Use EKF odometry so dock departure distance and heading stay stable.
         self.create_subscription(Odometry, '/odom', self._odom_cb, qos_best_effort)
@@ -117,6 +144,7 @@ class AutoDockingNode(Node):
 
     def _odom_cb(self, msg):
         self.robot_pose = msg.pose.pose
+        self.robot_linear_x = float(msg.twist.twist.linear.x)
 
     def _load_charge_latch(self):
         try:
@@ -171,8 +199,30 @@ class AutoDockingNode(Node):
         except (json.JSONDecodeError, TypeError, ValueError):
             self.get_logger().error("Failed to parse alarm_state JSON")
 
+    def _begin_docking_attempt(self):
+        """Allocate a monotonically increasing id for one physical attempt."""
+        self.docking_attempt_id = int(getattr(self, 'docking_attempt_id', 0)) + 1
+        self.dock_direction_mismatch_count = 0
+        return self.docking_attempt_id
+
+    def _publish_status(self):
+        """Publish backward-compatible state plus attempt-correlated status."""
+        state = self.state.value
+        legacy = String()
+        legacy.data = state
+        self.status_pub.publish(legacy)
+
+        status_v2 = String()
+        status_v2.data = json.dumps({
+            'version': 2,
+            'attempt_id': int(getattr(self, 'docking_attempt_id', 0)),
+            'state': state,
+        }, separators=(',', ':'))
+        self.status_v2_pub.publish(status_v2)
+
     def _start_srv_cb(self, request, response):
         if self.state in (DockingState.IDLE, DockingState.FAILED):
+            self._begin_docking_attempt()
             self._transition_to(DockingState.APPROACHING)
         else:
             self.get_logger().warn(f"Ignoring start_docking while state={self.state.value}")
@@ -187,7 +237,9 @@ class AutoDockingNode(Node):
                 self.charge_contact_active = False
                 self.charge_state_value = None
                 self._save_charge_latch()
-            self.get_logger().info("Starting docking from externally aligned back-in yaw.")
+            self._begin_docking_attempt()
+            self.get_logger().info(
+                f"Starting docking attempt={self.docking_attempt_id} from externally aligned back-in yaw.")
             if self.robot_pose is not None:
                 self.target_yaw = self._get_yaw(self.robot_pose.orientation)
             self._transition_to(DockingState.DOCKING)
@@ -223,11 +275,15 @@ class AutoDockingNode(Node):
                 self.robot_pose.position.x,
                 self.robot_pose.position.y
             )
+            self.dock_start_yaw = self._get_yaw(self.robot_pose.orientation)
+            self.dock_direction_mismatch_count = 0
         elif new_state != DockingState.LEAVE_CHARGER:
             self.leave_start_xy = None
             self.leave_stop_time = None
         if new_state != DockingState.DOCKING:
             self.dock_start_xy = None
+            self.dock_start_yaw = None
+            self.dock_direction_mismatch_count = 0
 
     def _stop_robot(self):
         self.get_logger().info(f"cmd: 0 0 0")
@@ -306,12 +362,13 @@ class AutoDockingNode(Node):
         dock_distance_limit = self._effective_dock_distance()
         dock_timeout_limit = self._effective_dock_timeout()
 
-        if self.dock_start_xy is None:
+        if self.dock_start_xy is None or self.dock_start_yaw is None:
             if self.robot_pose is not None:
                 self.dock_start_xy = (
                     self.robot_pose.position.x,
                     self.robot_pose.position.y
                 )
+                self.dock_start_yaw = self._get_yaw(self.robot_pose.orientation)
             elif elapsed > 1.0:
                 self.get_logger().error(
                     "Docking aborted: odom pose unavailable, refusing blind reverse.")
@@ -322,16 +379,58 @@ class AutoDockingNode(Node):
                 self._stop_robot()
                 return
 
-        distance_moved = 0.0
-        if self.dock_start_xy is not None and self.robot_pose is not None:
-            dx = self.robot_pose.position.x - self.dock_start_xy[0]
-            dy = self.robot_pose.position.y - self.dock_start_xy[1]
-            distance_moved = math.hypot(dx, dy)
+        signed_forward = 0.0
+        reverse_distance = 0.0
+        if self.robot_pose is not None:
+            signed_forward = signed_longitudinal_displacement(
+                self.dock_start_xy[0], self.dock_start_xy[1],
+                self.dock_start_yaw,
+                self.robot_pose.position.x, self.robot_pose.position.y)
+            reverse_distance = max(0.0, -signed_forward)
 
-        if distance_moved >= dock_distance_limit:
+        # Safety rule: docking commands reverse motion.  If fused odometry says
+        # the robot is persistently moving forward, do not keep backing blindly
+        # for the full distance.  Stop early and leave an actionable diagnostic.
+        guard_enabled = bool(getattr(self, 'dock_direction_guard_enabled', True))
+        grace = max(0.0, float(getattr(
+            self, 'dock_direction_guard_grace_sec', 0.8)))
+        wrong_way_limit = max(0.0, float(getattr(
+            self, 'dock_direction_wrong_way_distance_m', 0.03)))
+        min_speed = max(0.0, float(getattr(
+            self, 'dock_direction_min_speed_mps', 0.015)))
+        mismatch_limit = max(1, int(getattr(
+            self, 'dock_direction_mismatch_cycles', 3)))
+        measured_vx = getattr(self, 'robot_linear_x', None)
+
+        if guard_enabled and elapsed >= grace:
+            speed_mismatch = (
+                measured_vx is not None and
+                directions_disagree(-abs(float(self.dock_speed)), measured_vx,
+                                    min_speed, min_speed))
+            if speed_mismatch:
+                self.dock_direction_mismatch_count = int(getattr(
+                    self, 'dock_direction_mismatch_count', 0)) + 1
+            else:
+                self.dock_direction_mismatch_count = 0
+
+            wrong_way_pose = signed_forward >= wrong_way_limit > 0.0
+            if wrong_way_pose or self.dock_direction_mismatch_count >= mismatch_limit:
+                self.get_logger().error(
+                    'ODOM_DIRECTION_MISMATCH during docking: command_vx=%.3f, '
+                    'odom_vx=%s, signed_forward=%.3f m, reverse_distance=%.3f m, '
+                    'mismatch_cycles=%d/%d; stopping instead of blind reverse',
+                    -abs(float(self.dock_speed)),
+                    'unavailable' if measured_vx is None else f'{measured_vx:.3f}',
+                    signed_forward, reverse_distance,
+                    self.dock_direction_mismatch_count, mismatch_limit)
+                self._stop_robot()
+                self._transition_to(DockingState.FAILED)
+                return
+
+        if reverse_distance >= dock_distance_limit:
             self.get_logger().warn(
-                f"Dock distance reached without charge connection: "
-                f"{distance_moved:.2f} m >= {dock_distance_limit:.2f} m")
+                f"Dock reverse distance reached without charge connection: "
+                f"{reverse_distance:.2f} m >= {dock_distance_limit:.2f} m")
             self._stop_robot()
             self._transition_to(DockingState.FAILED)
         elif elapsed > dock_timeout_limit:
@@ -348,7 +447,9 @@ class AutoDockingNode(Node):
             self.cmd_vel_pub.publish(cmd)
             self.get_logger().info(
                 f"cmd: {cmd.linear.x:.2f} {cmd.angular.z:.2f}, "
-                f"dock_dist: {distance_moved:.2f}/{dock_distance_limit:.2f}, "
+                f"dock_reverse_dist: {reverse_distance:.2f}/{dock_distance_limit:.2f}, "
+                f"signed_forward: {signed_forward:.2f}, "
+                f"odom_vx: {'n/a' if measured_vx is None else f'{measured_vx:.3f}'}, "
                 f"dock_time: {elapsed:.1f}/{dock_timeout_limit:.1f}s")
 
     def _handle_leaving(self):
@@ -411,10 +512,9 @@ class AutoDockingNode(Node):
             elif self.state == DockingState.CHARGING:
                 if not self.is_connected:
                     self._transition_to(DockingState.IDLE)
-            # Status Update
-            msg = String()
-            msg.data = self.state.value
-            self.status_pub.publish(msg)
+            # Status update is attempt-correlated in v2 while preserving the
+            # legacy scalar topic for existing tools.
+            self._publish_status()
             
         except Exception as e:
             self.get_logger().error(f"Loop error: {e}")

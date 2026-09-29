@@ -14,6 +14,8 @@ DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"
 # convergence loop executes here, not in http_server.py.
 SINGLE_FINAL_STABLE_HOLD_SEC = float(
     os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
+DOCKING_ATTEMPT_ACK_TIMEOUT_SEC = float(
+    os.environ.get("ROBOT_DOCKING_ATTEMPT_ACK_TIMEOUT_SEC", "3.0"))
 
 
 def depth_obstacle_status_error(
@@ -473,27 +475,76 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             server._set_docking_collision_bypass(True, "go_home_dock_backin")
-            if not server.docking_client.start_docking_aligned():
+
+            # Prefer attempt-correlated status.  The legacy scalar status is
+            # kept only as a compatibility fallback, and terminal legacy states
+            # are ignored until this attempt has visibly entered DOCKING.
+            start_attempt = getattr(
+                server.docking_client, 'start_docking_aligned_attempt', None)
+            get_attempt_status = getattr(
+                server.docking_client, 'get_attempt_status', None)
+            expected_attempt_id = None
+            if callable(start_attempt) and callable(get_attempt_status):
+                expected_attempt_id = start_attempt()
+                if expected_attempt_id is None:
+                    logger.error(
+                        "Docking status protocol unavailable; refusing to start an "
+                        "uncorrelated go-home docking attempt.")
+                    return self.TaskResult.FAILED
+                logger.info(
+                    "Started correlated docking attempt id=%s", expected_attempt_id)
+            elif not server.docking_client.start_docking_aligned():
                 logger.error("Failed to call /start_docking_aligned service.")
                 return self.TaskResult.FAILED
 
             t0 = time.time()
             docking_started = False
-            stale_charging_logged = False
+            stale_terminal_logged = False
             while time.time() - t0 < 60.0:
-                docking_status = server.docking_client.get_status()
-                if docking_status == "DOCKING":
-                    docking_started = True
-                elif docking_status == "CHARGING" and docking_started:
-                    server._set_state(self.RobotState.CHARGING)
-                    return self.TaskResult.SUCCEEDED
-                elif docking_status == "CHARGING" and not stale_charging_logged:
-                    logger.warning(
-                        "Ignoring stale CHARGING status until this docking attempt enters DOCKING.")
-                    stale_charging_logged = True
-                if docking_status == "FAILED":
-                    logger.error("Docking failed after go-home pose alignment.")
-                    return self.TaskResult.FAILED
+                if expected_attempt_id is not None:
+                    docking_status = get_attempt_status(expected_attempt_id)
+                    if docking_status is None:
+                        if time.time() - t0 >= DOCKING_ATTEMPT_ACK_TIMEOUT_SEC:
+                            logger.error(
+                                "Docking attempt %s was not acknowledged within %.1fs.",
+                                expected_attempt_id, DOCKING_ATTEMPT_ACK_TIMEOUT_SEC)
+                            return self.TaskResult.FAILED
+                        time.sleep(0.1)
+                        continue
+                    if docking_status == "SUPERSEDED":
+                        logger.error(
+                            "Docking attempt %s was superseded by another attempt.",
+                            expected_attempt_id)
+                        return self.TaskResult.FAILED
+                    # A v2 status with the expected id is already correlated, so
+                    # CHARGING may be accepted even if the 10 Hz DOCKING sample
+                    # was skipped between callbacks.
+                    if docking_status == "DOCKING":
+                        docking_started = True
+                    elif docking_status == "CHARGING":
+                        server._set_state(self.RobotState.CHARGING)
+                        return self.TaskResult.SUCCEEDED
+                    elif docking_status == "FAILED":
+                        logger.error(
+                            "Docking attempt %s failed after go-home pose alignment.",
+                            expected_attempt_id)
+                        return self.TaskResult.FAILED
+                else:
+                    docking_status = server.docking_client.get_status()
+                    if docking_status == "DOCKING":
+                        docking_started = True
+                    elif docking_status == "CHARGING" and docking_started:
+                        server._set_state(self.RobotState.CHARGING)
+                        return self.TaskResult.SUCCEEDED
+                    elif docking_status in ("CHARGING", "FAILED") and not docking_started:
+                        if not stale_terminal_logged:
+                            logger.warning(
+                                "Ignoring stale legacy docking terminal status %s until "
+                                "this attempt enters DOCKING.", docking_status)
+                            stale_terminal_logged = True
+                    elif docking_status == "FAILED" and docking_started:
+                        logger.error("Docking failed after go-home pose alignment.")
+                        return self.TaskResult.FAILED
                 time.sleep(0.1)
 
             logger.error("Docking did not reach CHARGING within timeout.")
