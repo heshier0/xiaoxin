@@ -84,7 +84,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-reset-20260928-amcl"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-reset-20260928-r2-decoupled"
 logger.propagate = True # 确保日志向上层传播
 
 
