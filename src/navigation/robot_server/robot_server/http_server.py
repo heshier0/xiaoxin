@@ -16,7 +16,7 @@ from flask_cors import CORS
 import math
 import rclpy
 from rclpy.node import Node
-from std_srvs.srv import Empty
+from std_srvs.srv import Empty, Trigger
 from std_msgs.msg import Bool, String
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
@@ -469,8 +469,12 @@ class DockingClient:
         # Legacy status is retained for compatibility.  v2 carries an attempt
         # id so a new go-home task cannot consume the previous attempt's FAILED
         # or CHARGING state.
+        self.node.create_subscription(String, '/auto_dock/state', self._status_cb, 10)
         self.node.create_subscription(String, '/docking/status', self._status_cb, 10)
         self.node.create_subscription(String, '/docking/status_v2', self._status_v2_cb, 10)
+        self.auto_start_client = self.node.create_client(Trigger, '/auto_dock/start')
+        self.auto_cancel_client = self.node.create_client(Trigger, '/auto_dock/cancel')
+        self.auto_leave_client = self.node.create_client(Trigger, '/auto_dock/leave')
         self.start_client = self.node.create_client(Empty, '/start_docking')
         self.start_aligned_client = self.node.create_client(Empty, '/start_docking_aligned')
         self.leave_client = self.node.create_client(Empty, '/leave_charger')
@@ -522,12 +526,30 @@ class DockingClient:
             time.sleep(0.02)
         return None
 
+    @staticmethod
+    def _call_trigger(client, timeout):
+        if not client.wait_for_service(timeout_sec=min(2.0, timeout)):
+            return False
+        future = client.call_async(Trigger.Request())
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        result = future.result() if future.done() else None
+        return bool(result and result.success)
+
     def start_docking(self, timeout=10.0):
+        if self.auto_start_client.service_is_ready() or self.auto_start_client.wait_for_service(timeout_sec=2.0):
+            return self._call_trigger(self.auto_start_client, timeout)
         if not self.start_client.wait_for_service(timeout_sec=2.0):
             return False
         req = Empty.Request()
         fut = self.start_client.call_async(req)
         return True # 异步触发成功
+
+    def cancel_docking(self, timeout=3.0):
+        if self.auto_cancel_client.service_is_ready() or self.auto_cancel_client.wait_for_service(timeout_sec=2.0):
+            return self._call_trigger(self.auto_cancel_client, timeout)
+        return False
 
     def start_docking_aligned(self, timeout=10.0):
         if not self.start_aligned_client.wait_for_service(timeout_sec=2.0):
@@ -556,6 +578,8 @@ class DockingClient:
         return int(baseline) + 1
 
     def leave_charger(self, timeout=10.0):
+        if self.auto_leave_client.service_is_ready() or self.auto_leave_client.wait_for_service(timeout_sec=2.0):
+            return self._call_trigger(self.auto_leave_client, timeout)
         if not self.leave_client.wait_for_service(timeout_sec=2.0):
             return False
         req = Empty.Request()
