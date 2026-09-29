@@ -1,0 +1,33 @@
+<!--
+  xiaoxin_nav_v2: deliberately simple production navigation tree.
+  - Replan globally at 1 Hz so a lidar obstacle with enough clearance can be
+    routed around before the controller reaches it.
+  - Controller recovery clears LOCAL controller state only; global obstacle
+    evidence is preserved.
+  - If no route exists, wait and retry.  No blind backup/spin is performed by
+    this tree; docking is handled separately by the docking workflow.
+-->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="1000" name="NavigateReplanWait">
+      <PipelineSequence name="NavigateWithContinuousReplanning">
+        <RateController hz="1.0">
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+        </RateController>
+        <RecoveryNode number_of_retries="2" name="FollowPathWithLocalReset">
+          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
+          <Sequence name="ControllerLocalRecovery">
+            <ClearEntireCostmap name="ClearLocalOnly" service_name="local_costmap/clear_entirely_local_costmap"/>
+            <Wait wait_duration="0.5"/>
+          </Sequence>
+        </RecoveryNode>
+      </PipelineSequence>
+      <ReactiveFallback name="BlockedWaitAndReplan">
+        <GoalUpdated/>
+        <Sequence name="WaitForObstacleChange">
+          <Wait wait_duration="2.0"/>
+        </Sequence>
+      </ReactiveFallback>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

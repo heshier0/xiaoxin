@@ -23,7 +23,7 @@ from rclpy.node import Node
 from launch_ros.substitutions import FindPackageShare
 from rclpy.executors import SingleThreadedExecutor
 
-from slam_control.site_paths import default_cartographer_map_prefix, log_dir as site_log_dir
+from slam_control.site_paths import default_map_prefix, log_dir as site_log_dir
 
 from robot_server.robot_navigator import BasicNavigator, TaskResult
 
@@ -35,7 +35,7 @@ Navigation_COMMAND = [
     'launch',
     'slam_control',
     'navigation.launch.py',
-    f'map_filename:={default_cartographer_map_prefix()}',
+    f'map_filename:={default_map_prefix()}',
     'sim:=false'
 ]
 # ros2 launch slam_control mapping.launch.py
@@ -50,10 +50,9 @@ Localization_Command = [
     'ros2',
     'launch',
     'slam_control',
-    'localization.launch.py',
-    f'map_filename:={default_cartographer_map_prefix()}',
-    'sim:=false',
-    f'configuration_basename:={os.environ.get("ROBOT_STARTUP_LOCALIZATION_CONFIG", "m10p_2d_localization.lua")}'
+    'amcl_localization.launch.py',
+    f'map_filename:={default_map_prefix()}.yaml',
+    'use_sim_time:=false',
 ]
 
 Update_COMMAND = [
@@ -61,7 +60,7 @@ Update_COMMAND = [
     'launch',
     'slam_control',
     'update_mapping.launch.py',
-    f'map_filename:={default_cartographer_map_prefix()}',
+    f'map_filename:={default_map_prefix()}',
     'sim:=false'
 ]
 
@@ -319,18 +318,33 @@ class SimpleCartographerStarter:
         self.log_file_path = None
         self._stale_patterns = {
             'loc': [
+                '/opt/ros/humble/bin/ros2 launch slam_control amcl_localization.launch.py',
                 '/opt/ros/humble/bin/ros2 launch slam_control localization.launch.py',
-                'cartographer_ros cartographer_node',
+                'nav2_amcl amcl',
+                '__node:=amcl',
                 '__node:=map_server',
-                '__node:=lifecycle_manager_map_server',
+                '__node:=lifecycle_manager_localization',
+                # Kill an orphaned pre-v2 Cartographer localization process so
+                # it cannot publish a second map->odom transform beside AMCL.
+                'cartographer_ros cartographer_node',
             ],
             'mapping': [
                 '/opt/ros/humble/bin/ros2 launch slam_control imu_mapping.launch.py',
                 'cartographer_ros cartographer_node',
+                # Mapping and AMCL are mutually exclusive in v2. These also
+                # clean stale processes left by a hard service restart.
+                'nav2_amcl amcl',
+                '__node:=amcl',
+                '__node:=map_server',
+                '__node:=lifecycle_manager_localization',
             ],
             'update': [
                 '/opt/ros/humble/bin/ros2 launch slam_control update_mapping.launch.py',
                 'cartographer_ros cartographer_node',
+                'nav2_amcl amcl',
+                '__node:=amcl',
+                '__node:=map_server',
+                '__node:=lifecycle_manager_localization',
             ],
         }
     def __del__(self):
@@ -357,7 +371,7 @@ class SimpleCartographerStarter:
 
     def _start(self, mode, map_file=None, configuration_basename=None):
         if self.process != None:
-            logger.info("结束之前cartographer进程")
+            logger.info("Stopping previous localization/mapping process")
             self.stop()
 
         self._cleanup_stale_processes(mode)
@@ -372,7 +386,7 @@ class SimpleCartographerStarter:
         if not os.path.exists(log_d):
             os.makedirs(log_d, exist_ok=True)
         time_str = time.strftime("%Y%m%d_%H%M%S")
-        log_file_path = os.path.join(log_d, f"log_cartographer_{time_str}.log")
+        log_file_path = os.path.join(log_d, f"log_localization_mapping_{time_str}.log")
         self.log_file_path = log_file_path
         self.log_file = open(log_file_path, "a")
         
@@ -425,14 +439,11 @@ class SimpleCartographerStarter:
             cmd = list(Mapping_COMMAND)  
         if mode == 'loc' and map_file is not None:
             cmd = list(Localization_Command)
-            cmd[4] = f'map_filename:={map_file}'
-            if configuration_basename:
-                for idx, value in enumerate(cmd):
-                    if str(value).startswith('configuration_basename:='):
-                        cmd[idx] = f'configuration_basename:={configuration_basename}'
-                        break
-                else:
-                    cmd.append(f'configuration_basename:={configuration_basename}')
+            cmd[4] = f'map_filename:={map_file}.yaml'
+            # Navigation localization is AMCL in v2. The legacy
+            # Cartographer configuration_basename argument is intentionally
+            # ignored so old callers remain API-compatible without changing
+            # the localization backend.
             # start_robot_service / xiaoxin.service 已启动 wheel_odometry_ekf，避免第二套 EKF+/wheel_odom
             cmd.append('launch_wheel_odometry_ekf:=false')
         
@@ -449,7 +460,7 @@ class SimpleCartographerStarter:
             except ProcessLookupError:
                 pass
             except subprocess.TimeoutExpired:
-                logger.warning('Cartographer did not stop on SIGINT; terminating process group.')
+                logger.warning('Localization/mapping process did not stop on SIGINT; terminating process group.')
                 try:
                     os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
                 except ProcessLookupError:

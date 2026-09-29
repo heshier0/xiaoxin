@@ -118,17 +118,24 @@ def test_dock_clearance_pose_requires_home_proximity_and_back_in_heading():
 class FakeServer:
     def __init__(self, pose):
         self.navigator = FakeNavigator(pose)
-        self.home_dock_approach_distance = 1.10
+        self.home_dock_approach_distance = 0.80
         self.home_dock_approach_enabled = True
         self.home_dock_approach_retries = 0
         self.home_dock_approach_timeout = 1.0
-        self.home_dock_staging_accept_distance = 0.45
         self.home_dock_final_timeout = 1.0
         self.home_dock_yaw_tolerance = 0.10
         self.home_dock_direct_align_timeout = 1.0
         self.home_dock_direct_align_min_speed = 0.035
         self.home_dock_direct_align_max_speed = 0.18
         self.home_dock_direct_control_radius = 1.20
+        self.home_dock_back_in_standoff = 0.45
+        self.home_dock_back_in_y_tolerance = 0.035
+        self.home_dock_back_in_standoff_tolerance = 0.05
+        self.home_dock_back_in_yaw_tolerance = 0.06
+        self.home_dock_back_in_align_timeout = 1.0
+        self.home_dock_back_in_align_min_speed = 0.025
+        self.home_dock_back_in_align_max_speed = 0.12
+        self.home_dock_back_in_line_align_attempts = 1
         self.home_dock_direct_step = 0.025
         self.queue_departure_min_distance = 0.15
         self.queue_start_skip_distance = 0.05
@@ -209,7 +216,6 @@ class FakeServer:
         self.single_final_align_min_speed = 0.02
         self.single_final_align_max_speed = 0.08
         self.single_final_direct_yaw_gain = 0.14
-        self.charge_signal_active = False
 
     def _check_navigation_pose_health(self, require_good=False):
         return True, ''
@@ -222,6 +228,10 @@ class FakeServer:
 
     def _map_bounds_contains(self, x, y):
         return True
+
+    def _get_latest_odom_pose(self, max_age=None):
+        # Unit-test default: map and odom coincide unless a test overrides it.
+        return self.navigator.pose
 
     def _get_state(self):
         return self.state
@@ -251,12 +261,7 @@ class FakeServer:
         self.manual_relocalization_updates.append((required, reason))
 
     def _sync_idle_or_charging_state(self):
-        self.state = (
-            RobotState.CHARGING
-            if self.charge_signal_active else RobotState.IDLE)
-
-    def _is_charge_signal_active(self, max_age=None):
-        return self.charge_signal_active
+        self.state = RobotState.IDLE
 
     def _set_docking_collision_bypass(self, enabled, reason=""):
         self.docking_bypass = bool(enabled)
@@ -320,74 +325,205 @@ def test_home_pre_dock_is_behind_tag0_open_side():
     x, y, yaw = manager._home_dock_approach_pose(
         {"x": 0.25, "y": 0.08, "theta": math.pi})
 
-    assert x == pytest_approx(1.35)
+    assert x == pytest_approx(1.05)
     assert y == pytest_approx(0.08)
     assert yaw == pytest_approx(math.pi)
 
 
-def test_prepare_home_docking_pose_uses_nav2_then_faces_front_camera_to_marker(monkeypatch):
-    manager = make_manager((0.25, 0.08, math.pi))
-    called = {"heading": 0}
+def test_back_in_frame_uses_tag0_local_axes_and_yaw_plus_pi():
+    manager = make_manager((0.0, 0.0, 0.0))
+    tag_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
 
-    def align_heading(*_args, **_kwargs):
-        called["heading"] += 1
+    assert manager._home_back_in_yaw(math.pi) == pytest_approx(0.0)
+
+    sx, sy, syaw = manager._home_back_in_staging_pose(tag_pose)
+    assert sx == pytest_approx(0.70)
+    assert sy == pytest_approx(0.08)
+    assert syaw == pytest_approx(0.0)
+
+    longitudinal, lateral, yaw_error = manager._home_dock_frame_error(
+        sx, sy, syaw, tag_pose)
+    assert longitudinal == pytest_approx(-0.45)
+    assert lateral == pytest_approx(0.0)
+    assert yaw_error == pytest_approx(0.0)
+
+
+def _stub_direct_docking_handoff(monkeypatch, manager, dock_pose):
+    monkeypatch.setattr(manager, "_freeze_home_dock_pose_in_odom", lambda _pose: dict(dock_pose))
+    monkeypatch.setattr(manager, "_align_home_dock_lateral", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(manager, "_direct_forward", lambda *_args, **_kwargs: True)
+
+
+def test_prepare_home_docking_pose_uses_nav2_before_direct_align_inside_direct_zone(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    called = {"align": 0, "headings": []}
+    tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
+
+    def align_from_any_pose(pose):
+        called["align"] += 1
         return True
 
-    monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+    def align_heading(target, _tol, _timeout, _min_speed, _max_speed, label, **kwargs):
+        called["headings"].append((target, label, kwargs.get("use_odom", False)))
+        return True
 
-    result = manager._prepare_home_docking_pose({"x": 0.25, "y": 0.08, "theta": math.pi})
+    monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", align_from_any_pose)
+    monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+    _stub_direct_docking_handoff(monkeypatch, manager, tag0)
+
+    result = manager._prepare_home_docking_pose(tag0)
 
     assert result == TaskResult.SUCCEEDED
     assert manager.navigator.cancel_count == 1
     assert len(manager.navigator.goals) == 1
     args, kwargs = manager.navigator.goals[0]
     assert kwargs["behavior_tree"] == "go_home.xml"
-    assert args[0] == pytest_approx(1.35)
+    assert args[0] == pytest_approx(1.05)
     assert args[1] == pytest_approx(0.08)
-    assert called["heading"] == 2
+    assert called["headings"][0][1] == "Go-home approach heading"
+    assert any(label == "Go-home station approach-axis yaw" and use_odom
+               for _, label, use_odom in called["headings"])
+    assert any(label == "Go-home station back-in yaw" and use_odom
+               for _, label, use_odom in called["headings"])
+    assert called["align"] == 0
 
 
 def test_go_home_virtual_approach_uses_travel_bearing_not_dock_yaw(monkeypatch):
     manager = make_manager((-1.60, -1.61, 0.0))
     tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
-    called = {"heading": []}
+    called = {"align": 0, "heading": []}
 
-    def align_heading(target_theta, *_args, **_kwargs):
-        called["heading"].append(target_theta)
+    def align_from_any_pose(pose):
+        called["align"] += 1
         return True
 
+    def align_heading(target_theta, _tol, _timeout, _min_speed, _max_speed, label, **_kwargs):
+        called["heading"].append((target_theta, label))
+        return True
+
+    monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", align_from_any_pose)
     monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+    _stub_direct_docking_handoff(monkeypatch, manager, tag0)
 
     result = manager._prepare_home_docking_pose(tag0)
 
     assert result == TaskResult.SUCCEEDED
+    assert called["align"] == 0
     assert len(manager.navigator.goals) == 1
     args, kwargs = manager.navigator.goals[0]
     assert kwargs["behavior_tree"] == "go_home.xml"
-    assert args[0] == pytest_approx(1.35)
+    assert args[0] == pytest_approx(1.05)
     assert args[1] == pytest_approx(0.08)
-    expected_yaw = math.atan2(0.08 - (-1.61), 1.35 - (-1.60))
+    expected_yaw = math.atan2(0.08 - (-1.61), 1.05 - (-1.60))
     assert args[2] == pytest_approx(expected_yaw)
     assert abs(args[2] - math.pi) > 1.0
-    assert called["heading"] == [pytest_approx(expected_yaw), pytest_approx(math.pi)]
+    assert called["heading"][0][0] == pytest_approx(expected_yaw)
+    assert called["heading"][0][1] == "Go-home approach heading"
 
 
 def test_go_home_pre_heading_timeout_continues_to_nav2_handoff(monkeypatch):
     manager = make_manager((0.10, -0.52, 2.16))
     tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
-    called = {"heading": 0}
+    called = {"align": 0, "heading": []}
 
-    def align_heading(*_args, **_kwargs):
-        called["heading"] += 1
-        return False
+    def align_heading(_target, _tol, _timeout, _min_speed, _max_speed, label, **_kwargs):
+        called["heading"].append(label)
+        return label != "Go-home approach heading"
+
+    def align_from_any_pose(pose):
+        called["align"] += 1
+        return True
 
     monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+    monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", align_from_any_pose)
+    _stub_direct_docking_handoff(monkeypatch, manager, tag0)
 
     result = manager._prepare_home_docking_pose(tag0)
 
     assert result == TaskResult.SUCCEEDED
-    assert called["heading"] == 2
+    assert called["heading"].count("Go-home approach heading") == 1
+    assert called["align"] == 0
     assert len(manager.navigator.goals) == 1
+
+
+
+def test_direct_align_yaw_uses_hysteresis_settle_in_odom(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    poses = iter([
+        (0.0, 0.0, -0.049),
+        (0.0, 0.0, -0.052),
+        (0.0, 0.0, -0.051),
+        (0.0, 0.0, -0.050),
+        (0.0, 0.0, -0.049),
+    ])
+    last_pose = [0.0, 0.0, -0.049]
+
+    def get_pose(max_age=None):
+        try:
+            last_pose[:] = next(poses)
+        except StopIteration:
+            pass
+        return tuple(last_pose)
+
+    fake_clock = {"t": 0.0}
+
+    def now():
+        return fake_clock["t"]
+
+    def sleep(duration):
+        fake_clock["t"] += float(duration)
+
+    monkeypatch.setattr(manager, "_get_latest_odom_pose", get_pose)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.time", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.monotonic", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", sleep)
+
+    assert manager._direct_align_yaw(
+        0.0, 0.05, 2.0, 0.025, 0.12,
+        "test odom settle", use_odom=True) is True
+
+    # Once the exact tolerance is entered, small excursions inside the release
+    # band must keep the robot stopped rather than restarting minimum-speed
+    # rotation and dithering forever.
+    nonzero_angular = [
+        msg.angular.z for msg in (manager.server.cmd_vel_pub.messages + manager.server.raw_cmd_vel_pub.messages)
+        if abs(msg.angular.z) > 1e-9
+    ]
+    assert nonzero_angular == []
+
+
+def test_direct_align_yaw_accepts_final_in_tolerance_at_deadline(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    samples = [(0.0, 0.0, -0.060)] * 9 + [(0.0, 0.0, -0.049)]
+    index = {"i": 0}
+
+    def get_pose(max_age=None):
+        i = min(index["i"], len(samples) - 1)
+        index["i"] += 1
+        return samples[i]
+
+    fake_clock = {"t": 0.0}
+
+    def now():
+        return fake_clock["t"]
+
+    def sleep(duration):
+        fake_clock["t"] += float(duration)
+
+    monkeypatch.setattr(manager, "_get_latest_odom_pose", get_pose)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.time", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.monotonic", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", sleep)
+
+    assert manager._direct_align_yaw(
+        0.0, 0.05, 1.0, 0.025, 0.12,
+        "test timeout acceptance", use_odom=True) is True
 
 
 def test_go_home_pre_heading_timeout_scales_with_initial_yaw_error(monkeypatch):
@@ -396,65 +532,112 @@ def test_go_home_pre_heading_timeout_scales_with_initial_yaw_error(monkeypatch):
     tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
     calls = []
 
-    def align_heading(target, tolerance, timeout, min_speed, max_speed, label, gain=0.8):
+    def align_heading(target, tolerance, timeout, min_speed, max_speed, label, gain=0.8, **kwargs):
         calls.append({
             "target": target,
             "timeout": timeout,
             "max_speed": max_speed,
             "label": label,
+            "use_odom": kwargs.get("use_odom", False),
         })
         return True
 
     monkeypatch.setattr(manager, "_direct_align_yaw", align_heading)
+    monkeypatch.setattr(manager, "_direct_home_dock_align_from_any_pose", lambda _pose: True)
+    _stub_direct_docking_handoff(monkeypatch, manager, tag0)
 
     result = manager._prepare_home_docking_pose(tag0)
 
     assert result == TaskResult.SUCCEEDED
-    assert len(calls) == 2
     assert calls[0]["label"] == "Go-home approach heading"
     assert calls[0]["timeout"] > 12.0
-    assert calls[1]["label"] == "Go-home front camera yaw"
-    assert calls[1]["target"] == pytest_approx(math.pi)
-    assert calls[1]["timeout"] > 12.0
-    assert calls[1]["max_speed"] == pytest_approx(0.24)
 
 
-def test_go_home_nav_timeout_scales_with_distance_to_staging():
-    manager = make_manager((-1.60, -1.61, 0.0))
-    manager.server.home_dock_approach_timeout = 90.0
-    approach_x, approach_y, _ = manager._home_dock_approach_pose(
-        {"x": 0.25, "y": 0.08, "theta": math.pi})
+def test_freeze_home_dock_pose_preserves_robot_relative_geometry_in_odom(monkeypatch):
+    manager = make_manager((10.0, 4.0, math.pi / 2.0))
+    manager.server._get_latest_odom_pose = lambda max_age=None: (2.0, 3.0, 0.0)
+    tag0 = {"x": 10.0, "y": 5.0, "theta": math.pi / 2.0}
 
-    timeout = manager._go_home_approach_nav_timeout(approach_x, approach_y)
+    frozen = manager._freeze_home_dock_pose_in_odom(tag0)
 
-    assert timeout == pytest_approx(90.0)
-    far = make_manager((-20.0, -20.0, 0.0))
-    far.server.home_dock_approach_timeout = 90.0
-    far_timeout = far._go_home_approach_nav_timeout(approach_x, approach_y)
-    assert far_timeout > 90.0
-    assert far_timeout <= 180.0
+    # tag0 is one metre straight ahead in map/base coordinates.  With the
+    # current odom yaw=0 it must therefore be one metre +X in odom.
+    assert frozen["x"] == pytest_approx(3.0)
+    assert frozen["y"] == pytest_approx(3.0)
+    assert frozen["theta"] == pytest_approx(0.0)
+    assert frozen["_frame"] == "odom"
 
 
-def test_go_home_continues_when_nav2_times_out_but_already_at_staging(monkeypatch):
-    manager = make_manager((1.35, 0.08, 0.40))
-    manager.navigator.result = TaskResult.FAILED
-    monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: False)
+def test_lateral_alignment_remeasures_until_tolerance(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_line_align_attempts = 6
+    manager.server.home_dock_back_in_y_direct_step = 0.025
+    manager.server.home_dock_back_in_y_direct_max = 0.35
+    manager.server.home_dock_back_in_y_tolerance = 0.035
+    tag0 = {"x": 0.0, "y": 0.0, "theta": 0.0}
+    poses = iter([
+        (0.0, 0.10, 0.0),
+        (0.0, 0.075, -math.pi / 2.0),
+        (0.0, 0.050, -math.pi / 2.0),
+        (0.0, 0.025, -math.pi / 2.0),
+    ])
+    last = [None]
 
-    result = manager._prepare_home_docking_pose({"x": 0.25, "y": 0.08, "theta": math.pi})
+    def odom(max_age=None):
+        try:
+            last[0] = next(poses)
+        except StopIteration:
+            pass
+        return last[0]
+
+    yaw_calls = []
+    moves = []
+    manager.server._get_latest_odom_pose = odom
+    monkeypatch.setattr(
+        manager, "_direct_align_yaw",
+        lambda target, *_args, **kwargs: yaw_calls.append((target, kwargs.get("use_odom"))) or True)
+    monkeypatch.setattr(
+        manager, "_direct_forward",
+        lambda distance, *_args, **kwargs: moves.append((distance, kwargs.get("use_odom"))) or True)
+
+    assert manager._align_home_dock_lateral(tag0, "test", use_odom=True)
+    assert len(moves) >= 2
+    assert all(use_odom for _, use_odom in moves)
+    assert all(use_odom for _, use_odom in yaw_calls)
+
+
+def test_prepare_home_docking_restores_axis_before_forward_stationing(monkeypatch):
+    manager = make_manager((1.05, 0.08, math.pi))
+    tag0_map = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    tag0_odom = {"x": 0.25, "y": 0.08, "theta": math.pi, "_frame": "odom"}
+    events = []
+
+    monkeypatch.setattr(manager, "_freeze_home_dock_pose_in_odom", lambda _pose: dict(tag0_odom))
+    monkeypatch.setattr(
+        manager, "_align_home_dock_lateral",
+        lambda _pose, label, **kwargs: events.append(("lateral", label, kwargs.get("use_odom"))) or True)
+    monkeypatch.setattr(
+        manager, "_direct_align_yaw",
+        lambda target, _tol, _timeout, _min_speed, _max_speed, label, **kwargs:
+            events.append(("yaw", label, target, kwargs.get("use_odom", False))) or True)
+    monkeypatch.setattr(
+        manager, "_direct_forward",
+        lambda distance, _speed, label, **kwargs:
+            events.append(("forward", label, distance, kwargs.get("use_odom", False))) or True)
+
+    result = manager._prepare_home_docking_pose(tag0_map)
 
     assert result == TaskResult.SUCCEEDED
-    assert len(manager.navigator.goals) == 1
-
-
-def test_go_home_fails_when_nav2_misses_staging_and_robot_is_far(monkeypatch):
-    manager = make_manager((-20.0, -20.0, 0.0))
-    manager.navigator.result = TaskResult.FAILED
-    monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: True)
-
-    result = manager._prepare_home_docking_pose({"x": 0.25, "y": 0.08, "theta": math.pi})
-
-    assert result == TaskResult.FAILED
-    assert len(manager.navigator.goals) == 1
+    forward_index = next(i for i, event in enumerate(events)
+                         if event[0] == "forward" and event[1] == "Go-home dock forward stationing")
+    axis_index = next(i for i, event in enumerate(events)
+                      if event[0] == "yaw" and event[1] == "Go-home station approach-axis yaw")
+    assert axis_index < forward_index
+    axis_event = events[axis_index]
+    assert axis_event[2] == pytest_approx(math.pi)
+    assert axis_event[3] is True
+    forward_event = events[forward_index]
+    assert forward_event[3] is True
 
 
 def test_go_home_behavior_tree_uses_position_goal_checker_for_staging():
@@ -883,6 +1066,38 @@ def test_dock_departure_policy_uses_twenty_cm_without_timeout():
     assert 'ROBOT_DOCK_CLEARANCE_MAX_DISTANCE:=0.45' in site_config
 
 
+def test_close_to_dock_facing_tag0_backs_away_before_turning(monkeypatch):
+    tag0 = {"x": 0.2495, "y": 0.0835, "theta": math.pi}
+    manager = make_manager((0.4345, 0.1245, 3.099))
+    manager.server.home_dock_back_in_line_align_attempts = 2
+    calls = []
+    ready_checks = {"count": 0}
+
+    def verify_ready(_pose, log=True):
+        ready_checks["count"] += 1
+        return ready_checks["count"] > 1
+
+    def fail_align(*_args, **_kwargs):
+        raise AssertionError("should back away before turning in tight dock zone")
+
+    def backup(distance, speed, label):
+        calls.append(("backup", distance, speed, label))
+        return True
+
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", verify_ready)
+    monkeypatch.setattr(manager, "_direct_align_yaw", fail_align)
+    monkeypatch.setattr(manager, "_direct_backup", backup)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep",
+        lambda _duration: None)
+
+    assert manager._direct_home_dock_align_from_any_pose(tag0) is True
+    assert calls
+    assert calls[0][0] == "backup"
+    assert calls[0][1] > 0.0
+    assert "escape" in calls[0][3]
+
+
 def test_home_pose_is_not_appended_as_queue_waypoint():
     manager = make_manager((0.0, 0.0, 0.0))
 
@@ -946,15 +1161,15 @@ def test_complete_go_home_docking_waits_for_charging(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
     home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
     docking_calls = []
-    manager.server.charge_signal_active = True
-    statuses = iter(("CHARGING", "FAILED", "SEARCH_ARUCO", "CHARGING"))
+    statuses = iter(("CHARGING", "DOCKING", "CHARGING"))
     manager.server.docking_client = types.SimpleNamespace(
-        start_docking=lambda: docking_calls.append("start") or True,
+        start_docking_aligned=lambda: docking_calls.append("start") or True,
         get_status=lambda: next(statuses),
     )
 
     monkeypatch.setattr(
         manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
     monkeypatch.setattr(
         "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
@@ -966,17 +1181,49 @@ def test_complete_go_home_docking_waits_for_charging(monkeypatch):
     assert manager.server.docking_bypass is False
 
 
-def test_complete_go_home_docking_accepts_failure_only_after_active_state(monkeypatch):
+
+def test_complete_go_home_docking_uses_fresh_odom_after_local_handoff(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
     home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
-    statuses = iter(("CHARGING", "FAILED", "SEARCH_ARUCO", "FAILED"))
+    statuses = iter(("DOCKING", "CHARGING"))
     manager.server.docking_client = types.SimpleNamespace(
-        start_docking=lambda: True,
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+
+    def prepare(_pose):
+        manager._go_home_local_dock_ready = True
+        return TaskResult.SUCCEEDED
+
+    monkeypatch.setattr(manager, "_prepare_home_docking_pose", prepare)
+    monkeypatch.setattr(
+        manager.server, "_check_navigation_pose_health",
+        lambda require_good=False: (False, "AMCL intentionally unavailable"))
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose",
+        lambda max_age=None: (0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert manager.server.state == RobotState.CHARGING
+    assert manager._go_home_local_dock_ready is False
+
+
+def test_complete_go_home_docking_rejects_cached_charging_status(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    # Cached CHARGING is ignored.  FAILED is accepted only after this attempt
+    # has actually entered DOCKING.
+    statuses = iter(("CHARGING", "DOCKING", "FAILED"))
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
         get_status=lambda: next(statuses),
     )
 
     monkeypatch.setattr(
         manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
     monkeypatch.setattr(
         "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
@@ -985,25 +1232,48 @@ def test_complete_go_home_docking_accepts_failure_only_after_active_state(monkey
     assert manager.server.docking_bypass is False
 
 
-def test_complete_go_home_docking_rejects_transient_charging_status(monkeypatch):
+
+
+def test_complete_go_home_docking_ignores_stale_failed_before_legacy_start(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
-    statuses = iter(("SEARCH_ARUCO", "CHARGING", "FAILED"))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("FAILED", "DOCKING", "CHARGING"))
     manager.server.docking_client = types.SimpleNamespace(
-        start_docking=lambda: True,
+        start_docking_aligned=lambda: True,
         get_status=lambda: next(statuses),
     )
-    monkeypatch.setattr(
-        manager, "_prepare_home_docking_pose",
-        lambda _pose: TaskResult.SUCCEEDED)
-    monkeypatch.setattr(
-        "robot_server.navigation_task_manager.time.sleep",
-        lambda _duration: None)
 
-    result = manager._complete_go_home_docking(
-        {"x": 0.25, "y": 0.08, "theta": math.pi})
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
-    assert result == TaskResult.FAILED
-    assert manager.server.state == RobotState.DOCKING
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert manager.server.state == RobotState.CHARGING
+
+
+def test_complete_go_home_docking_uses_attempt_correlated_status(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter((None, "DOCKING", "CHARGING"))
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned_attempt=lambda: 7,
+        get_attempt_status=lambda attempt_id: (
+            next(statuses) if attempt_id == 7 else "SUPERSEDED"),
+        start_docking_aligned=lambda: (_ for _ in ()).throw(
+            AssertionError("legacy start must not be used when v2 is available")),
+        get_status=lambda: "FAILED",
+    )
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, "_verify_home_back_in_ready", lambda _pose: True)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert manager.server.state == RobotState.CHARGING
 
 
 def test_home_landing_skip_yaw_flag_is_ignored_and_full_pose_finalize_runs(monkeypatch):
@@ -1502,3 +1772,47 @@ def test_dynamic_obstacle_state_machine_probes_left_then_right(monkeypatch):
     assert [item[0] for item in calls] == ['left', 'right']
     assert calls[0][1] == pytest_approx(0.25 + math.pi / 2.0)
     assert calls[1][1] == pytest_approx(0.25 - math.pi / 2.0)
+
+
+def test_complete_go_home_docking_notifies_localization_after_charge(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("DOCKING", "CHARGING"))
+    anchored = []
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+    manager.server._on_docking_charge_confirmed = (
+        lambda pose: anchored.append(dict(pose)) or True)
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert anchored == [home_pose]
+    assert manager.server.state == RobotState.CHARGING
+
+
+def test_post_dock_localization_failure_does_not_revoke_charging(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("DOCKING", "CHARGING"))
+    calls = []
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+    manager.server._on_docking_charge_confirmed = (
+        lambda pose: calls.append(dict(pose)) or False)
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert calls == [home_pose]
+    assert manager.server.state == RobotState.CHARGING

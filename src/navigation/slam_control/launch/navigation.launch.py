@@ -36,7 +36,7 @@ def _env_flag(name, default='false'):
 def generate_launch_description():
     # Get the launch directory
     bringup_dir = get_package_share_directory('slam_control')
-    use_depth_obstacles = _env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'true')
+    use_depth_obstacles = _env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'false')
     require_depth_obstacles = _env_flag(
         'ROBOT_REQUIRE_DEPTH_OBSTACLES', 'false')
     if require_depth_obstacles and not use_depth_obstacles:
@@ -86,8 +86,8 @@ def generate_launch_description():
     remappings = [('/tf', 'tf'),
                   ('/tf_static', 'tf_static')]
 
-    bt_nav_to_pose = os.path.join(bringup_dir, 'behavior_trees', 'single.xml')
-    bt_nav_through = os.path.join(bringup_dir, 'behavior_trees', 'multiple.xml')
+    bt_nav_to_pose = os.path.join(bringup_dir, 'behavior_trees', 'nav_v2_replan_wait.xml')
+    bt_nav_through = os.path.join(bringup_dir, 'behavior_trees', 'nav_v2_through_replan_wait.xml')
     docking_params = os.path.join(bringup_dir, 'config', 'docking.yaml')
 
     # Create our own temporary YAML files that include substitutions

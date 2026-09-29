@@ -71,7 +71,8 @@ cameras:
       max_x: 2.20
       min_y: -1.00
       max_y: 1.00
-      min_z: 0.15
+      # 现场固定地面带最高约 0.17m，留出余量避免空场景持续误报
+      min_z: 0.20
       max_z: 1.2
       voxel_size: 0.05
       max_rate_hz: 8.0

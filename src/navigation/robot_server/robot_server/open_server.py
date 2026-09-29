@@ -6,9 +6,9 @@ import fcntl
 import os
 import sys
 
-from slam_control.site_paths import default_cartographer_map_prefix
+from slam_control.site_paths import default_map_prefix
 
-from robot_server.http_server import NavigationServer
+from robot_server.http_server_v2 import NavigationServerV2
 from robot_server.slam_process_manager import SlamProcessManager
 
 
@@ -53,9 +53,9 @@ def main():
     )
     
     args = parser.parse_args()
-    navigation_manager = SlamProcessManager(default_cartographer_map_prefix())
+    navigation_manager = SlamProcessManager(default_map_prefix())
     print("server port:", args.port)
-    server = NavigationServer(
+    server = NavigationServerV2(
         host='0.0.0.0',
         port=args.port,
         debug=args.debug)

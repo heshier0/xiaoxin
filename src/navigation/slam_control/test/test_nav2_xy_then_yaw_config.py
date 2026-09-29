@@ -120,24 +120,14 @@ def test_packaged_navigation_bts_never_auto_backup():
         assert ET.parse(path).find(".//BackUp") is None, path.name
 
 
-def test_queue_stuck_recovery_uses_bounded_slow_backup():
-    server_text = HTTP_SERVER_FILE.read_text(encoding="utf-8")
-    manager_text = NAVIGATION_TASK_MANAGER_FILE.read_text(encoding="utf-8")
+def test_nav_v2_disables_business_layer_stuck_motion_recovery():
+    v2_file = REPO_ROOT / "src/navigation/robot_server/robot_server/http_server_v2.py"
+    text = v2_file.read_text(encoding="utf-8")
 
-    assert '_env_flag("ROBOT_QUEUE_STUCK_BACKUP_ENABLED", "true")' in server_text
-    assert 'os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DISTANCE", "0.20")' in server_text
-    assert 'os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.035")' in server_text
-    assert 'os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "10.0")' in server_text
-    assert "0.05, min(0.30, QUEUE_STUCK_BACKUP_DISTANCE)" in server_text
-    assert "0.01, min(0.05, QUEUE_STUCK_BACKUP_SPEED)" in server_text
-    assert "1.0, min(30.0, QUEUE_STUCK_BACKUP_TIMEOUT)" in server_text
-    assert "self.navigator.backup(" in manager_text
-    assert "backup_dist=self.queue_stuck_backup_distance" in manager_text
-    assert "backup_speed=self.queue_stuck_backup_speed" in manager_text
-    assert 'ROBOT_QUEUE_STUCK_DIRECT_BACKUP_ENABLED", "true"' in server_text
-    assert "def _queue_escape_backup_safety(" in manager_text
-    assert "coverage < 6.0" in manager_text
-    assert "self.cmd_vel_pub.publish(cmd)" in manager_text
+    assert "self.queue_stuck_recovery_enabled = False" in text
+    assert "self.queue_nav2_failure_recovery_enabled = False" in text
+    assert "self.queue_obstacle_state_machine_enabled = False" in text
+    assert "self.queue_doorway_centering_enabled = False" in text
 
 
 def test_velocity_smoother_preserves_the_guarded_reverse_command():
@@ -256,7 +246,7 @@ def test_opt_in_depth_costmap_is_non_blocking():
 def test_navigation_launch_uses_depth_params_only_when_explicitly_enabled():
     text = NAVIGATION_LAUNCH_FILE.read_text(encoding="utf-8")
 
-    assert "_env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'true')" in text
+    assert "_env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'false')" in text
     assert "nav2_params_origin.yaml" in text
     assert "nav2_params_depth_obstacles.yaml" in text
 
@@ -297,7 +287,7 @@ def test_depth_pipeline_health_check_covers_topic_tf_and_costmap():
     assert "ros2 param get /local_costmap/local_costmap plugins" in text
 
 
-def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
+def test_default_navigation_bag_records_amcl_and_control_diagnostics():
     tree = ast.parse(HTTP_SERVER_FILE.read_text(encoding="utf-8"))
     topics = None
     for node in tree.body:
@@ -308,23 +298,22 @@ def test_default_navigation_bag_records_full_control_and_depth_diagnostics():
             topics = ast.literal_eval(node.value)
             break
 
-    assert topics == [
-        "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw", "/scan",
-        "/cmd_vel_controller", "/cmd_vel_recovery", "/cmd_vel_alignment",
-        "/cmd_vel_nav", "/cmd_vel_pre_collision", "/cmd_vel_collision", "/cmd_vel",
-        "/local_costmap/costmap", "/local_costmap/published_footprint",
-        "/global_costmap/costmap", "/global_costmap/published_footprint", "/plan",
-        "/task_goal", "/map", "/depth_obstacles/points",
-        "/depth_obstacle_filter/status", "/bypass_events",
+    assert topics is not None
+    for required in (
+        "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw",
+        "/scan", "/plan", "/map", "/amcl_pose", "/particle_cloud",
+        "/depth_obstacles/points", "/depth_obstacle_filter/status",
+    ):
+        assert required in topics
+    for legacy in (
         "/cartographer/relocalization_status",
-        "/camera_lower/camera_lower/color/image_raw",
-        "/camera_lower/camera_lower/color/camera_info",
-        "/docking/marker_pose", "/docking/aruco_reprojection_error",
-        "/auto_dock/state", "/charging_contact", "/battery_state", "/alarm_state",
-        "/cartographer_pose", "/cartographer/local_slam_pose",
-        "/cartographer/map_to_published_pose", "/localization_drift_diagnostics",
-        "/localization_drift_event", "/parameter_events",
-    ]
+        "/cartographer_pose",
+        "/cartographer/local_slam_pose",
+        "/cartographer/map_to_published_pose",
+        "/localization_drift_diagnostics",
+        "/localization_drift_event",
+    ):
+        assert legacy not in topics
 
 
 def test_navigation_bag_requires_debug_startup_flag():

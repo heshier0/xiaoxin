@@ -54,12 +54,17 @@ def default_map_stem() -> str:
     return os.environ.get("ROBOT_DEFAULT_MAP_STEM", "myfloor3")
 
 
-def default_cartographer_map_prefix() -> str:
-    """Map path without .pbstream / .yaml (Cartographer + map_server)."""
+def default_map_prefix() -> str:
+    """Map path without extension; shared by AMCL/map_server and mapping tools."""
     raw = os.environ.get("ROBOT_DEFAULT_MAP_PATH", "").strip()
     if raw:
         return os.path.splitext(os.path.expanduser(raw))[0]
     return os.path.join(map_dir(), default_map_stem())
+
+
+def default_cartographer_map_prefix() -> str:
+    """Backward-compatible alias for older callers."""
+    return default_map_prefix()
 
 
 def charge_latch_json_path() -> str:

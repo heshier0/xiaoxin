@@ -217,9 +217,7 @@ local_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint 多边形（米）
       footprint_padding: 0.055             # 每侧外扩 5.5cm，覆盖手臂尺寸、测量和定位误差
       
-      # r3.7: D435i runs in shadow/diagnostic mode until ground/self filtering
-      # is field-qualified. Production collision avoidance uses the 2D lidar.
-      plugins: ["obstacle_layer", "inflation_layer"]
+      plugins: ["obstacle_layer", "depth_voxel_layer", "inflation_layer"]
       
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"  # 膨胀层插件
@@ -245,7 +243,7 @@ local_costmap:
           expected_update_rate: 0.20
       depth_voxel_layer:
         plugin: "nav2_costmap_2d::VoxelLayer"
-        enabled: False
+        enabled: True
         publish_voxel_map: False
         footprint_clearing_enabled: True
         origin_z: 0.0
@@ -286,9 +284,7 @@ global_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint
       footprint_padding: 0.055             # 与局部及旋转安全外廓一致
  
-      # D435i remains diagnostic-only in r3.7; do not let unqualified low-Z
-      # points create global false obstacles.
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]  # 图层插件列表
+      plugins: ["static_layer", "obstacle_layer", "depth_obstacle_layer", "inflation_layer"]  # 图层插件列表
      
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"  # 静态地图层
@@ -317,7 +313,7 @@ global_costmap:
       # 全局地图只需二维占据标记，使用 ObstacleLayer 避免第二套体素计算。
       depth_obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
-        enabled: False
+        enabled: True
         footprint_clearing_enabled: True
         observation_sources: depth_points
         depth_points:

@@ -38,19 +38,19 @@ def test_require_depth_cannot_start_without_depth_costmap_mode():
     assert 'requires ROBOT_USE_DEPTH_OBSTACLES=true' in text
 
 
-def test_navigation_defaults_to_required_depth_without_external_startup_env():
+def test_navigation_defaults_to_lidar_only_without_external_startup_env():
     text = (SLAM_ROOT / 'launch/navigation.launch.py').read_text(
         encoding='utf-8')
 
-    assert "_env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'true')" in text
-    assert "'ROBOT_REQUIRE_DEPTH_OBSTACLES', 'true'" in text
+    assert "_env_flag('ROBOT_USE_DEPTH_OBSTACLES', 'false')" in text
+    assert "'ROBOT_REQUIRE_DEPTH_OBSTACLES', 'false'" in text
 
 
-def test_robot_site_enables_required_depth_mode_without_raw_pointcloud_bag():
+def test_robot_site_keeps_depth_in_shadow_mode_by_default():
     text = (SLAM_ROOT / 'config/robot_site.env.sh').read_text(encoding='utf-8')
 
-    assert ': "${ROBOT_USE_DEPTH_OBSTACLES:=true}"' in text
-    assert ': "${ROBOT_REQUIRE_DEPTH_OBSTACLES:=true}"' in text
+    assert ': "${ROBOT_USE_DEPTH_OBSTACLES:=false}"' in text
+    assert ': "${ROBOT_REQUIRE_DEPTH_OBSTACLES:=false}"' in text
     assert ': "${ROBOT_RECORD_RAW_DEPTH_POINTS:=false}"' in text
     assert 'ROBOT_USE_DEPTH_OBSTACLES' in text.split('export ', 1)[1]
 
