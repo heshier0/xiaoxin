@@ -455,6 +455,24 @@ class NavigationTaskManager:
                 self._cancel_requested.clear()
                 self.active.clear()
 
+    def _notify_charge_confirmed_localization(self, home_pose):
+        """Notify localization that a mechanically confirmed dock pose exists.
+
+        The task manager owns charging workflow only.  Localization backends may
+        optionally use this event as an absolute landmark, but failure is
+        deliberately non-fatal because physical charging has already succeeded.
+        """
+        hook = getattr(self.server, '_on_docking_charge_confirmed', None)
+        if not callable(hook):
+            return
+        try:
+            if not hook(home_pose):
+                logger.warning(
+                    'Charging succeeded, but post-dock localization re-anchor did not complete.')
+        except Exception as error:
+            logger.exception(
+                'Charging succeeded, but post-dock localization hook failed: %s', error)
+
     def _complete_go_home_docking(self, pose):
         server = self.server
         try:
@@ -547,6 +565,7 @@ class NavigationTaskManager:
                         docking_started = True
                     elif docking_status == "CHARGING":
                         server._set_state(self.RobotState.CHARGING)
+                        self._notify_charge_confirmed_localization(pose)
                         return self.TaskResult.SUCCEEDED
                     elif docking_status == "FAILED":
                         logger.error(
@@ -559,6 +578,7 @@ class NavigationTaskManager:
                         docking_started = True
                     elif docking_status == "CHARGING" and docking_started:
                         server._set_state(self.RobotState.CHARGING)
+                        self._notify_charge_confirmed_localization(pose)
                         return self.TaskResult.SUCCEEDED
                     elif docking_status in ("CHARGING", "FAILED") and not docking_started:
                         if not stale_terminal_logged:

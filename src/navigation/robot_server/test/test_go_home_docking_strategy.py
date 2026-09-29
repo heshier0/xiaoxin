@@ -1772,3 +1772,47 @@ def test_dynamic_obstacle_state_machine_probes_left_then_right(monkeypatch):
     assert [item[0] for item in calls] == ['left', 'right']
     assert calls[0][1] == pytest_approx(0.25 + math.pi / 2.0)
     assert calls[1][1] == pytest_approx(0.25 - math.pi / 2.0)
+
+
+def test_complete_go_home_docking_notifies_localization_after_charge(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("DOCKING", "CHARGING"))
+    anchored = []
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+    manager.server._on_docking_charge_confirmed = (
+        lambda pose: anchored.append(dict(pose)) or True)
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert anchored == [home_pose]
+    assert manager.server.state == RobotState.CHARGING
+
+
+def test_post_dock_localization_failure_does_not_revoke_charging(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("DOCKING", "CHARGING"))
+    calls = []
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+    manager.server._on_docking_charge_confirmed = (
+        lambda pose: calls.append(dict(pose)) or False)
+
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose", lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert calls == [home_pose]
+    assert manager.server.state == RobotState.CHARGING

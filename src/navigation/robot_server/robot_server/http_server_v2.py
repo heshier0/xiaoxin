@@ -27,7 +27,7 @@ from robot_server.http_server import NavigationServer, RobotState, logger
 from robot_server.localization_health import evaluate_amcl_freshness
 
 
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260929-r4-dock-handoff"
+NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260929-r5-post-dock-anchor"
 
 
 def _env_float(name, default):
@@ -86,6 +86,14 @@ class NavigationServerV2(NavigationServer):
             'ROBOT_AMCL_STABLE_POSITION_M', 0.12)
         self.amcl_stable_yaw_rad = _env_float(
             'ROBOT_AMCL_STABLE_YAW_RAD', 0.12)
+        self.amcl_post_dock_xy_std = _env_float(
+            'ROBOT_AMCL_POST_DOCK_XY_STD', 0.05)
+        self.amcl_post_dock_yaw_std = _env_float(
+            'ROBOT_AMCL_POST_DOCK_YAW_STD', 0.05)
+        self.amcl_post_dock_timeout_sec = _env_float(
+            'ROBOT_AMCL_POST_DOCK_TIMEOUT_SEC', 4.0)
+        self.amcl_post_dock_max_seed_distance = _env_float(
+            'ROBOT_AMCL_POST_DOCK_MAX_SEED_DISTANCE', 0.20)
 
         super().__init__(*args, **kwargs)
 
@@ -332,6 +340,76 @@ class NavigationServerV2(NavigationServer):
         self.navigator.setInitialPoseByPointWithCovariance(
             x, y, theta, xy_std=xy_std, yaw_std=yaw_std)
         return True, '', start_seq
+
+    def _on_docking_charge_confirmed(self, home_pose=None):
+        """Best-effort AMCL re-anchor after physical charge contact.
+
+        Final close-range docking intentionally runs in a frozen odom frame so
+        live map->odom corrections cannot disturb contact acquisition.  Once
+        charge contact is confirmed, however, the robot has acquired a strong
+        absolute landmark: it is mechanically seated at the calibrated dock
+        pose.  Feed that fact back into AMCL so the map pose and laser overlay
+        are consistent again before the next navigation task.
+
+        Charging success must never be revoked because AMCL re-anchoring fails;
+        failure only leaves localization untrusted until it recovers.
+        """
+        try:
+            dock_pose = None
+            if isinstance(home_pose, dict):
+                dock_pose = self._dock_startup_pose_from_home_pose(home_pose)
+            if dock_pose is None:
+                dock_pose = self._resolve_startup_pose()
+            if not dock_pose:
+                logger.warning(
+                    'Post-dock AMCL re-anchor skipped: calibrated dock pose unavailable')
+                return False
+
+            expected = (
+                float(dock_pose['x']),
+                float(dock_pose['y']),
+                self._normalize_angle(float(dock_pose.get('theta', 0.0))),
+            )
+            logger.info(
+                'Post-dock AMCL re-anchor started from confirmed charge contact: '
+                'x=%.3f y=%.3f yaw=%.3f', *expected)
+
+            self._navigation_localization_ready.clear()
+            ok, reason, start_seq = self._publish_amcl_prior(
+                expected[0], expected[1], expected[2],
+                self.amcl_post_dock_xy_std, self.amcl_post_dock_yaw_std)
+            if not ok:
+                self._mark_pose_untrusted(
+                    f'post-dock AMCL re-anchor publish failed: {reason}')
+                logger.warning(
+                    'Post-dock AMCL re-anchor could not publish dock prior: %s', reason)
+                return False
+
+            stable = self._wait_amcl_convergence(
+                start_seq, self.amcl_post_dock_timeout_sec,
+                expected_pose=expected,
+                max_seed_distance=self.amcl_post_dock_max_seed_distance)
+            if stable is None:
+                self._mark_pose_untrusted(
+                    'post-dock AMCL did not converge around confirmed dock pose')
+                logger.warning(
+                    'Post-dock AMCL re-anchor did not converge within %.1fs; '
+                    'charging remains valid but navigation localization stays untrusted.',
+                    self.amcl_post_dock_timeout_sec)
+                return False
+
+            self._mark_pose_trusted(
+                'AMCL re-anchored from confirmed charging dock contact')
+            self._navigation_localization_ready.set()
+            logger.info(
+                'Post-dock AMCL re-anchor READY: pose=(%.3f, %.3f, %.3f)',
+                stable[0], stable[1], stable[2])
+            return True
+        except Exception as error:
+            self._mark_pose_untrusted(
+                f'post-dock AMCL re-anchor exception: {error}')
+            logger.exception('Post-dock AMCL re-anchor failed')
+            return False
 
     def _start_localization_bootstrap(self):
         if self._localization_bootstrap_started:
