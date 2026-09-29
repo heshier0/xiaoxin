@@ -99,6 +99,12 @@ class NavigationTaskManager:
         self._lifecycle_lock = threading.RLock()
         self._last_queue_summary = None
         self._last_queue_summary_lock = threading.Lock()
+        # Set only after the Nav2 -> close-range handoff has frozen tag0 into
+        # odom and completed the local pre-dock alignment.  This lets the final
+        # docking handoff depend on fresh local odometry instead of re-gating
+        # on AMCL/map, which is intentionally no longer part of close-range
+        # charger control.
+        self._go_home_local_dock_ready = False
 
     def __getattr__(self, name):
         return getattr(self.server, name)
@@ -463,16 +469,34 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             server._set_state(self.RobotState.DOCKING)
-            check_pose_health = getattr(
-                server, '_check_navigation_pose_health', None)
-            pose_ok, pose_reason = (
-                check_pose_health(require_good=False)
-                if check_pose_health is not None else (True, ''))
-            if not pose_ok:
-                logger.error(
-                    "Go-home staging localization unhealthy before auto docking: %s",
-                    pose_reason)
-                return self.TaskResult.FAILED
+
+            # Once close-range alignment has frozen tag0 into odom, the final
+            # back-in controller intentionally no longer depends on live AMCL.
+            # Re-checking map localization here can abort a perfectly aligned
+            # robot because of a late map->odom correction.  Gate the handoff
+            # on fresh local odometry instead; keep the old map-health gate for
+            # legacy/direct paths that did not complete the frozen-odom handoff.
+            if self._go_home_local_dock_ready:
+                odom_pose = self._get_latest_odom_pose(max_age=0.5)
+                if odom_pose is None or len(odom_pose) < 3:
+                    logger.error(
+                        "Go-home final docking handoff lost fresh odometry; "
+                        "refusing blind reverse.")
+                    return self.TaskResult.FAILED
+                logger.info(
+                    "Go-home final docking handoff accepted from frozen odom dock frame; "
+                    "map/AMCL is no longer a close-range control dependency.")
+            else:
+                check_pose_health = getattr(
+                    server, '_check_navigation_pose_health', None)
+                pose_ok, pose_reason = (
+                    check_pose_health(require_good=False)
+                    if check_pose_health is not None else (True, ''))
+                if not pose_ok:
+                    logger.error(
+                        "Go-home staging localization unhealthy before auto docking: %s",
+                        pose_reason)
+                    return self.TaskResult.FAILED
 
             server._set_docking_collision_bypass(True, "go_home_dock_backin")
 
@@ -550,6 +574,7 @@ class NavigationTaskManager:
             logger.error("Docking did not reach CHARGING within timeout.")
             return self.TaskResult.FAILED
         finally:
+            self._go_home_local_dock_ready = False
             server._set_docking_collision_bypass(False, "go_home_finished")
 
     def _prepare_queue_waypoints(self, queue_request):
@@ -1034,14 +1059,33 @@ class NavigationTaskManager:
         use_odom=False,
     ):
         deadline = time.time() + max(1.0, float(timeout_sec))
-        stable_count = 0
         last_yaw_error = None
 
+        # Close-range steering used to require 3 consecutive samples inside the
+        # exact threshold.  Near the threshold, encoder/IMU quantisation plus
+        # motor dead-band made the controller dither between e.g. 0.048 and
+        # 0.052 rad forever even though the physical heading was already good.
+        #
+        # Use a Schmitt-trigger style settle window instead:
+        #   * enter "aligned" at yaw_tolerance,
+        #   * command zero while inside a slightly wider release band,
+        #   * accept after a short dwell at rest,
+        #   * resume rotation only if the error leaves the release band.
+        #
+        # This prevents a diagnostic/verification rule from blocking the actual
+        # docking motion while still rejecting a genuinely bad heading.
+        enter_tolerance = max(0.001, float(yaw_tolerance))
+        release_tolerance = enter_tolerance + max(0.02, enter_tolerance * 0.5)
+        settle_sec = 0.25
+        aligned_since = None
+
         logger.warning(
-            "%s direct yaw alignment started: target=%.3f rad tol=%.3f rad gain=%.2f source=%s",
+            "%s direct yaw alignment started: target=%.3f rad tol=%.3f rad "
+            "release=%.3f rad gain=%.2f source=%s",
             label,
             target_theta,
-            yaw_tolerance,
+            enter_tolerance,
+            release_tolerance,
             float(gain),
             'odom' if use_odom else 'map')
 
@@ -1083,23 +1127,34 @@ class NavigationTaskManager:
                 current_theta = float(pose[2])
             else:
                 _, _, current_theta = self.navigator.getCurrentPose()
+
             yaw_delta = self._normalize_angle(target_theta - current_theta)
             last_yaw_error = abs(yaw_delta)
+            now_mono = time.monotonic()
 
-            if last_yaw_error <= yaw_tolerance:
-                stable_count += 1
+            if aligned_since is not None:
+                if last_yaw_error <= release_tolerance:
+                    self._publish_direct_cmd()
+                    if now_mono - aligned_since >= settle_sec:
+                        self._stop_direct_cmd()
+                        logger.info(
+                            "%s direct yaw alignment verified at rest: "
+                            "error=%.3f rad (tol=%.3f, release=%.3f)",
+                            label,
+                            last_yaw_error,
+                            enter_tolerance,
+                            release_tolerance)
+                        return True
+                    time.sleep(0.1)
+                    continue
+                aligned_since = None
+
+            if last_yaw_error <= enter_tolerance:
+                aligned_since = now_mono
                 self._publish_direct_cmd()
-                if stable_count >= 3:
-                    self._stop_direct_cmd()
-                    logger.info(
-                        "%s direct yaw alignment verified: yaw=%.3f rad",
-                        label,
-                        last_yaw_error)
-                    return True
                 time.sleep(0.1)
                 continue
 
-            stable_count = 0
             angular = float(gain) * yaw_delta
             angular = max(
                 -float(max_speed),
@@ -1109,11 +1164,26 @@ class NavigationTaskManager:
             self._publish_direct_cmd(0.0, angular)
             time.sleep(0.1)
 
+        # A hard timeout should not turn an already acceptable physical pose
+        # into a failed go-home task.  Stop first, then accept only when the
+        # final measured heading is actually inside the requested tolerance.
         self._stop_direct_cmd()
+        if last_yaw_error is not None and last_yaw_error <= enter_tolerance:
+            logger.warning(
+                "%s direct yaw alignment reached timeout but final heading is "
+                "inside tolerance: error=%.3f <= %.3f rad; accepting handoff",
+                label,
+                last_yaw_error,
+                enter_tolerance)
+            return True
+
         logger.error(
-            "%s direct yaw alignment timed out: last_yaw=%.3f rad",
+            "%s direct yaw alignment timed out: last_error=%.3f rad "
+            "(tol=%.3f, release=%.3f)",
             label,
-            last_yaw_error if last_yaw_error is not None else float('nan'))
+            last_yaw_error if last_yaw_error is not None else float('nan'),
+            enter_tolerance,
+            release_tolerance)
         return False
 
     def _direct_align_home_yaw(self, target_theta):
@@ -1604,6 +1674,7 @@ class NavigationTaskManager:
         return max(base_timeout, min(45.0, dynamic_timeout))
 
     def _prepare_home_docking_pose(self, pose):
+        self._go_home_local_dock_ready = False
         target_x = float(pose['x'])
         target_y = float(pose['y'])
         target_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
@@ -1736,9 +1807,11 @@ class NavigationTaskManager:
                 logger.error('Go-home station back-in yaw alignment failed.')
                 return self.TaskResult.FAILED
 
+            self._go_home_local_dock_ready = True
             logger.info(
                 "Go-home station reached after 1.2m staging + 0.8m forward; "
-                "handing final back-in to auto_docking contact state machine")
+                "frozen odom dock frame is ready; handing final back-in to "
+                "auto_docking contact state machine")
             return self.TaskResult.SUCCEEDED
 
         return self.TaskResult.FAILED

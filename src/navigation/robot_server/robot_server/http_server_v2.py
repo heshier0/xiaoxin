@@ -27,7 +27,7 @@ from robot_server.http_server import NavigationServer, RobotState, logger
 from robot_server.localization_health import evaluate_amcl_freshness
 
 
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260929-r3-dock-frame"
+NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260929-r4-dock-handoff"
 
 
 def _env_float(name, default):

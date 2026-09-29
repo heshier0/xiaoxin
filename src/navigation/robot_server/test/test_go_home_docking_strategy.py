@@ -446,6 +446,86 @@ def test_go_home_pre_heading_timeout_continues_to_nav2_handoff(monkeypatch):
     assert len(manager.navigator.goals) == 1
 
 
+
+def test_direct_align_yaw_uses_hysteresis_settle_in_odom(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    poses = iter([
+        (0.0, 0.0, -0.049),
+        (0.0, 0.0, -0.052),
+        (0.0, 0.0, -0.051),
+        (0.0, 0.0, -0.050),
+        (0.0, 0.0, -0.049),
+    ])
+    last_pose = [0.0, 0.0, -0.049]
+
+    def get_pose(max_age=None):
+        try:
+            last_pose[:] = next(poses)
+        except StopIteration:
+            pass
+        return tuple(last_pose)
+
+    fake_clock = {"t": 0.0}
+
+    def now():
+        return fake_clock["t"]
+
+    def sleep(duration):
+        fake_clock["t"] += float(duration)
+
+    monkeypatch.setattr(manager, "_get_latest_odom_pose", get_pose)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.time", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.monotonic", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", sleep)
+
+    assert manager._direct_align_yaw(
+        0.0, 0.05, 2.0, 0.025, 0.12,
+        "test odom settle", use_odom=True) is True
+
+    # Once the exact tolerance is entered, small excursions inside the release
+    # band must keep the robot stopped rather than restarting minimum-speed
+    # rotation and dithering forever.
+    nonzero_angular = [
+        msg.angular.z for msg in (manager.server.cmd_vel_pub.messages + manager.server.raw_cmd_vel_pub.messages)
+        if abs(msg.angular.z) > 1e-9
+    ]
+    assert nonzero_angular == []
+
+
+def test_direct_align_yaw_accepts_final_in_tolerance_at_deadline(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    samples = [(0.0, 0.0, -0.060)] * 9 + [(0.0, 0.0, -0.049)]
+    index = {"i": 0}
+
+    def get_pose(max_age=None):
+        i = min(index["i"], len(samples) - 1)
+        index["i"] += 1
+        return samples[i]
+
+    fake_clock = {"t": 0.0}
+
+    def now():
+        return fake_clock["t"]
+
+    def sleep(duration):
+        fake_clock["t"] += float(duration)
+
+    monkeypatch.setattr(manager, "_get_latest_odom_pose", get_pose)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.time", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.monotonic", now)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", sleep)
+
+    assert manager._direct_align_yaw(
+        0.0, 0.05, 1.0, 0.025, 0.12,
+        "test timeout acceptance", use_odom=True) is True
+
+
 def test_go_home_pre_heading_timeout_scales_with_initial_yaw_error(monkeypatch):
     manager = make_manager((0.10, -0.52, 2.16))
     manager.server.home_dock_direct_align_timeout = 1.0
@@ -1099,6 +1179,35 @@ def test_complete_go_home_docking_waits_for_charging(monkeypatch):
     assert docking_calls == ["start"]
     assert manager.server.state == RobotState.CHARGING
     assert manager.server.docking_bypass is False
+
+
+
+def test_complete_go_home_docking_uses_fresh_odom_after_local_handoff(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    statuses = iter(("DOCKING", "CHARGING"))
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking_aligned=lambda: True,
+        get_status=lambda: next(statuses),
+    )
+
+    def prepare(_pose):
+        manager._go_home_local_dock_ready = True
+        return TaskResult.SUCCEEDED
+
+    monkeypatch.setattr(manager, "_prepare_home_docking_pose", prepare)
+    monkeypatch.setattr(
+        manager.server, "_check_navigation_pose_health",
+        lambda require_good=False: (False, "AMCL intentionally unavailable"))
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose",
+        lambda max_age=None: (0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert manager.server.state == RobotState.CHARGING
+    assert manager._go_home_local_dock_ready is False
 
 
 def test_complete_go_home_docking_rejects_cached_charging_status(monkeypatch):
