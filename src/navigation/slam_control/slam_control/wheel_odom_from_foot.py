@@ -433,12 +433,11 @@ class WheelOdomFromFoot(Node):
                 self._feedback_sign_repair_applied_count % 20 == 0):
             self.get_logger().warning(
                 'ODOM_FEEDBACK_SIGN_REPAIR applied using encoder direction only '
-                '(cmd_vx=%.3f cmd_wz=%.3f raw_feedback=(%.3f,%.3f) '
-                'encoder=(%.3f,%.3f) repaired_feedback=(%.3f,%.3f) candidates=%d)',
-                cmd_vx, cmd_wz, left_mps, right_mps,
-                encoder_left_speed, encoder_right_speed,
-                repaired_left, repaired_right,
-                self._feedback_sign_repair_candidate_count)
+                f'(cmd_vx={cmd_vx:.3f} cmd_wz={cmd_wz:.3f} '
+                f'raw_feedback=({left_mps:.3f},{right_mps:.3f}) '
+                f'encoder=({encoder_left_speed:.3f},{encoder_right_speed:.3f}) '
+                f'repaired_feedback=({repaired_left:.3f},{repaired_right:.3f}) '
+                f'candidates={self._feedback_sign_repair_candidate_count})')
         return repaired_left, repaired_right, True
 
     def _publish_direction_diagnostic(
@@ -504,17 +503,18 @@ class WheelOdomFromFoot(Node):
         if persistent or periodic:
             log = self.get_logger().error if persistent else self.get_logger().info
             log(
-                'ODOM_DIRECTION_DIAGNOSTIC cmd_vx=%.3f feedback=(%.3f,%.3f) '
-                'feedback_vx=%.3f encoder=(%s,%s) encoder_vx=%s output_vx=%.3f '
-                'sign_repair=%s mismatch_cycles(cmd_feedback=%d,cmd_encoder=%d,feedback_encoder=%d)',
-                cmd_vx, feedback_left, feedback_right, feedback_vx,
-                'n/a' if encoder_left is None else f'{encoder_left:.3f}',
-                'n/a' if encoder_right is None else f'{encoder_right:.3f}',
-                'n/a' if encoder_vx is None else f'{encoder_vx:.3f}',
-                output_vx, 'true' if sign_repair_applied else 'false',
-                self._feedback_cmd_direction_mismatch_count,
-                self._encoder_cmd_direction_mismatch_count,
-                self._feedback_encoder_direction_mismatch_count)
+                'ODOM_DIRECTION_DIAGNOSTIC '
+                f'cmd_vx={cmd_vx:.3f} '
+                f'feedback=({feedback_left:.3f},{feedback_right:.3f}) '
+                f'feedback_vx={feedback_vx:.3f} '
+                f'encoder=({"n/a" if encoder_left is None else f"{encoder_left:.3f}"},'
+                f'{"n/a" if encoder_right is None else f"{encoder_right:.3f}"}) '
+                f'encoder_vx={"n/a" if encoder_vx is None else f"{encoder_vx:.3f}"} '
+                f'output_vx={output_vx:.3f} '
+                f'sign_repair={"true" if sign_repair_applied else "false"} '
+                f'mismatch_cycles(cmd_feedback={self._feedback_cmd_direction_mismatch_count},'
+                f'cmd_encoder={self._encoder_cmd_direction_mismatch_count},'
+                f'feedback_encoder={self._feedback_encoder_direction_mismatch_count})')
 
     def _foot_speed_twist(self, msg: FootSideState, dt: float,
                           encoder_left_speed=None, encoder_right_speed=None,

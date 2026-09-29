@@ -416,13 +416,13 @@ class AutoDockingNode(Node):
             wrong_way_pose = signed_forward >= wrong_way_limit > 0.0
             if wrong_way_pose or self.dock_direction_mismatch_count >= mismatch_limit:
                 self.get_logger().error(
-                    'ODOM_DIRECTION_MISMATCH during docking: command_vx=%.3f, '
-                    'odom_vx=%s, signed_forward=%.3f m, reverse_distance=%.3f m, '
-                    'mismatch_cycles=%d/%d; stopping instead of blind reverse',
-                    -abs(float(self.dock_speed)),
-                    'unavailable' if measured_vx is None else f'{measured_vx:.3f}',
-                    signed_forward, reverse_distance,
-                    self.dock_direction_mismatch_count, mismatch_limit)
+                    'ODOM_DIRECTION_MISMATCH during docking: '
+                    f'command_vx={-abs(float(self.dock_speed)):.3f}, '
+                    f'odom_vx={"unavailable" if measured_vx is None else f"{measured_vx:.3f}"}, '
+                    f'signed_forward={signed_forward:.3f} m, '
+                    f'reverse_distance={reverse_distance:.3f} m, '
+                    f'mismatch_cycles={self.dock_direction_mismatch_count}/{mismatch_limit}; '
+                    'stopping instead of blind reverse')
                 self._stop_robot()
                 self._transition_to(DockingState.FAILED)
                 return
