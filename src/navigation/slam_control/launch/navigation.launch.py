@@ -259,12 +259,17 @@ def generate_launch_description():
         parameters=[{
             'cmd_vel_topic': 'cmd_vel_pre_collision',
             'dock_speed': 0.04,
-            'dock_distance': 1.20,
-            'dock_distance_min': 1.20,
+            # The robot has historically reached the contacts at ~0.85-0.90 m.
+            # Keep a small margin, but do not allow a full 1.20 m wheel-spin
+            # before deciding that this lane missed the charger.
+            'dock_distance': 1.05,
+            'dock_distance_min': 1.05,
             'dock_timeout': 45.0,
             'dock_timeout_margin': 10.0,
             'dock_yaw_hold_gain': 0.35,
-            'dock_yaw_hold_max': 0.05,
+            'dock_yaw_hold_max': 0.04,
+            'dock_slow_after_m': 0.60,
+            'dock_contact_speed': 0.025,
             # Abort quickly if fused odometry reports motion opposite to the
             # commanded reverse direction.  This is a safety guard, not an
             # automatic sign correction.
@@ -273,6 +278,22 @@ def generate_launch_description():
             'dock_direction_wrong_way_distance_m': 0.03,
             'dock_direction_min_speed_mps': 0.015,
             'dock_direction_mismatch_cycles': 3,
+            # No-vision charger: stop on asymmetric edge contact and search a
+            # few bounded lateral lanes instead of continuing blind wheel-spin.
+            'dock_edge_yaw_error_rad': 0.070,
+            'dock_edge_yaw_hold_sec': 0.60,
+            'dock_edge_min_reverse_m': 0.35,
+            'dock_back_collision_settle_sec': 0.80,
+            'dock_max_retries': 4,
+            'dock_retry_clearance_m': 0.18,
+            'dock_retry_forward_speed': 0.05,
+            'dock_retry_lateral_step_m': 0.04,
+            'dock_retry_max_lateral_offset_m': 0.08,
+            'dock_retry_shift_speed': 0.04,
+            'dock_retry_move_timeout_sec': 8.0,
+            'dock_retry_yaw_tolerance_rad': 0.045,
+            'dock_retry_yaw_speed_max': 0.16,
+            'dock_total_timeout_sec': 150.0,
         }],
         output='screen',
     )

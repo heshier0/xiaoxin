@@ -184,3 +184,75 @@ def test_docking_stops_when_odom_moves_opposite_to_reverse_command():
 
     assert node.state == DockingState.FAILED
     assert stopped == [True]
+
+
+def test_alarm_callback_keeps_back_collision_when_charge_field_is_unavailable():
+    node = make_node()
+    node.state = DockingState.DOCKING
+    node.is_connected = False
+    node.charge_contact_active = None
+    node.back_collision_active = None
+    node._save_charge_latch = lambda: None
+    node._stop_robot = lambda: None
+    node._transition_to = lambda state: setattr(node, 'state', state)
+    node.get_logger = lambda: types.SimpleNamespace(
+        info=lambda *_args: None,
+        warn=lambda *_args: None,
+        error=lambda *_args: None,
+    )
+
+    node._alarm_cb(types.SimpleNamespace(
+        data='{"charge_state":{"value":-1},"back_collision":{"value":0}}'))
+
+    assert node.back_collision_active is True
+    assert node.state == DockingState.DOCKING
+
+
+def test_retry_planner_searches_neighboring_lanes_without_new_attempt_id():
+    class FakeTime:
+        def __init__(self, seconds):
+            self.nanoseconds = int(seconds * 1e9)
+
+        def __sub__(self, other):
+            return FakeTime((self.nanoseconds - other.nanoseconds) / 1e9)
+
+    node = make_node()
+    node.docking_attempt_id = 7
+    node.docking_workflow_start_time = FakeTime(0.0)
+    node.get_clock = lambda: types.SimpleNamespace(now=lambda: FakeTime(1.0))
+    node.state = DockingState.DOCKING
+    node.is_connected = False
+    node.charge_contact_active = False
+    node.robot_pose = types.SimpleNamespace(
+        position=types.SimpleNamespace(x=0.0, y=0.0),
+        orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+    )
+    node.dock_retry_count = 0
+    node.dock_retry_lane_offset_m = 0.0
+    node.dock_max_retries = 4
+    node.dock_total_timeout_sec = 150.0
+    node.dock_retry_lateral_step_m = 0.04
+    node.dock_retry_max_lateral_offset_m = 0.08
+    node.dock_edge_yaw_since = None
+    node.dock_back_collision_since = None
+    node._stop_robot = lambda: None
+    node._transition_to = lambda state: setattr(node, 'state', state)
+    node.get_logger = lambda: types.SimpleNamespace(
+        info=lambda *_args: None,
+        warn=lambda *_args: None,
+        error=lambda *_args: None,
+    )
+
+    assert node._request_retry('miss_1') is True
+    assert node.state == DockingState.RETRY_CLEAR
+    assert node.docking_attempt_id == 7
+    assert node.dock_retry_count == 1
+    assert node.dock_retry_target_lane_m == pytest_approx(0.04)
+    assert node.dock_retry_shift_delta_m == pytest_approx(0.04)
+
+    node.state = DockingState.DOCKING
+    node.dock_retry_lane_offset_m = 0.04
+    assert node._request_retry('miss_2') is True
+    assert node.dock_retry_count == 2
+    assert node.dock_retry_target_lane_m == pytest_approx(-0.04)
+    assert node.dock_retry_shift_delta_m == pytest_approx(-0.08)

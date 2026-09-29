@@ -542,7 +542,9 @@ class NavigationTaskManager:
             t0 = time.time()
             docking_started = False
             stale_terminal_logged = False
-            while time.time() - t0 < 60.0:
+            final_dock_timeout = max(60.0, float(getattr(
+                server, 'home_dock_final_timeout', 180.0)))
+            while time.time() - t0 < final_dock_timeout:
                 if expected_attempt_id is not None:
                     docking_status = get_attempt_status(expected_attempt_id)
                     if docking_status is None:
@@ -569,8 +571,13 @@ class NavigationTaskManager:
                         return self.TaskResult.SUCCEEDED
                     elif docking_status == "FAILED":
                         logger.error(
-                            "Docking attempt %s failed after go-home pose alignment.",
+                            "Docking attempt %s failed after bounded local retries.",
                             expected_attempt_id)
+                        mark_untrusted = getattr(server, '_mark_pose_untrusted', None)
+                        if callable(mark_untrusted):
+                            mark_untrusted(
+                                'go-home docking failed after local retry sequence; '
+                                'wheel slip or charger-edge contact may have corrupted odometry')
                         return self.TaskResult.FAILED
                 else:
                     docking_status = server.docking_client.get_status()
@@ -587,11 +594,21 @@ class NavigationTaskManager:
                                 "this attempt enters DOCKING.", docking_status)
                             stale_terminal_logged = True
                     elif docking_status == "FAILED" and docking_started:
-                        logger.error("Docking failed after go-home pose alignment.")
+                        logger.error("Docking failed after bounded local retries.")
+                        mark_untrusted = getattr(server, '_mark_pose_untrusted', None)
+                        if callable(mark_untrusted):
+                            mark_untrusted(
+                                'go-home docking failed after local retry sequence; '
+                                'wheel slip or charger-edge contact may have corrupted odometry')
                         return self.TaskResult.FAILED
                 time.sleep(0.1)
 
-            logger.error("Docking did not reach CHARGING within timeout.")
+            logger.error(
+                "Docking did not reach CHARGING within %.1fs.", final_dock_timeout)
+            mark_untrusted = getattr(server, '_mark_pose_untrusted', None)
+            if callable(mark_untrusted):
+                mark_untrusted(
+                    'go-home docking timed out; local odometry may be unreliable after contact attempts')
             return self.TaskResult.FAILED
         finally:
             self._go_home_local_dock_ready = False

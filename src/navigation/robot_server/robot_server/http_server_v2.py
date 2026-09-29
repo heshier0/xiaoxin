@@ -27,7 +27,7 @@ from robot_server.http_server import NavigationServer, RobotState, logger
 from robot_server.localization_health import evaluate_amcl_freshness
 
 
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260929-r5-post-dock-anchor"
+NAV_V2_BUILD_ID = "xiaoxin-nav-v2-reset-20260929-r6-novision-dock-retry"
 
 
 def _env_float(name, default):
