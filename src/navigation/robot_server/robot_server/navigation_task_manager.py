@@ -473,6 +473,7 @@ class NavigationTaskManager:
 
     def _complete_go_home_docking(self, pose):
         server = self.server
+        local_frame_held = False
         try:
             nav_result = self._prepare_home_docking_pose(pose)
             if nav_result == self.TaskResult.CANCELED:
@@ -485,6 +486,11 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             server._set_state(self.RobotState.DOCKING)
+            begin_local = getattr(server, '_begin_docking_localization', None)
+            if callable(begin_local):
+                if not begin_local():
+                    return self.TaskResult.FAILED
+                local_frame_held = True
             server._set_docking_collision_bypass(True, "go_home_dock_backin")
             if not server.docking_client.start_docking():
                 logger.error("Failed to start ArUco docking; check calibration_confirmed.")
@@ -526,6 +532,8 @@ class NavigationTaskManager:
             logger.error("ArUco docking did not reach CHARGING within timeout.")
             return self.TaskResult.FAILED
         finally:
+            if local_frame_held:
+                server._end_docking_localization()
             server._set_docking_collision_bypass(False, "go_home_finished")
 
     def _prepare_queue_waypoints(self, queue_request):
