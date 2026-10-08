@@ -15,6 +15,15 @@
 #include <algorithm>
 #include <optional>
 #include <sstream>
+#include <array>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <cmath>
 #include <thread>
@@ -348,6 +357,14 @@ RobotNode::RobotNode() : Node("robot_controller") {
 	bed_wetting_pub_ = this->create_publisher<std_msgs::msg::String>(
         "bed_wetting_info",
         rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
+    // ---- STM32 关机上报（0xFD 0x00A0 起 3 regs；关机前【一次性】推送）----
+    // 3588 与 STM32 同步掉电：收到即 append+fdatasync 落盘，topic 仅实时补充。
+    // 真机务必把 shutdown_log_path 配到持久目录（/tmp 掉电即失）。
+    shutdown_info_pub_ = this->create_publisher<std_msgs::msg::String>(
+        "shutdown_info",
+        rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
+    shutdown_log_path_ = declare_parameter<std::string>(
+        "shutdown_log_path", "/home/user/robot_xiaoxin_ws/shutdown_info.log");
 
     // 创建UDP传输
     // Default to loopback for local testing (override via ROS params for real robot hardware).
@@ -826,6 +843,11 @@ RobotNode::RobotNode() : Node("robot_controller") {
             local_ip_.c_str(), local_port_,
             remote_ip_.c_str(), remote_port_);
 
+    // 回读上次关机上报（跨重启追查掉电原因），并打印本功能订阅信息
+    log_last_shutdown_record_();
+    RCLCPP_INFO(get_logger(),
+            "关机上报: 监听 0xFD [0x00A0,0x00A3)；落盘 %s；topic /shutdown_info",
+            shutdown_log_path_.c_str());
 }
 
 RobotNode::~RobotNode() {
@@ -1637,6 +1659,16 @@ void RobotNode::on_udp_packet(const std::vector<uint8_t>& pkt) {
                     //battery_->on_modbus_read(reg_addr, device_id, raw_value);
                     battery_->deal_upload_value(raw_value);
                 }
+            } else if (reg_addr == SHUTDOWN_REPORT_BASE) {
+                // STM32 关机前一次性推送 3 regs。
+                // 本回调已在 thread_pool 工作线程中执行，直接 write+fdatasync 即可，不堵 UDP 接收。
+                if (raw_value.size() < static_cast<size_t>(SHUTDOWN_REPORT_REGS)) {
+                    RCLCPP_WARN(this->get_logger(),
+                        "关机上报块不完整 reg=0x%04X qty=%zu（需 %d），丢弃",
+                        reg_addr, raw_value.size(), SHUTDOWN_REPORT_REGS);
+                    return;
+                }
+                handle_shutdown_report_(raw_value);
             } else {
                 // 其他数据（告警、电池等）
                 RCLCPP_DEBUG(this->get_logger(), "%s", format_register_values_hex(raw_value, "ALARM").c_str());
@@ -2056,4 +2088,97 @@ void RobotNode::on_unix_socket_data(const std::vector<uint8_t>& data, const sock
     } else {
         RCLCPP_WARN(this->get_logger(), "Received empty message from Unix socket");
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// STM32 关机上报（0xFD 0x00A0 起 3 regs；关机前一次性推送，非周期状态）
+//   on_udp_packet 的解析已跑在 thread_pool 工作线程上，故这里直接
+//   append 落盘(fdatasync) + 发 topic，不再单独起 worker 线程。
+//   文本格式（与 7dof 新项目一致）: "A0:0002 A1:0000 A2:0000"
+// ---------------------------------------------------------------------------
+namespace {
+// 逐级创建父目录（老工程未启用 C++17，不能用 std::filesystem；EEXIST 视为正常）
+void ensure_parent_dir(const std::string& path)
+{
+    size_t pos = 0;
+    while ((pos = path.find('/', pos + 1)) != std::string::npos) {
+        if (pos > 1) {
+            ::mkdir(path.substr(0, pos).c_str(), 0755);  // errno==EEXIST 可忽略
+        }
+    }
+}
+}  // namespace
+
+void RobotNode::handle_shutdown_report_(const std::vector<int16_t>& raw_value)
+{
+    auto to_u16 = [](int16_t v) { return static_cast<uint16_t>(v); };
+
+    char text[48];
+    std::snprintf(text, sizeof(text), "A0:%04X A1:%04X A2:%04X",
+                  to_u16(raw_value[0]), to_u16(raw_value[1]), to_u16(raw_value[2]));
+
+    // ① 先落盘（掉电追查主通道）：本地时间戳 + 寄存器原文，O_APPEND 一行一条
+    ensure_parent_dir(shutdown_log_path_);
+
+    const auto now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tmv{};
+    localtime_r(&now_t, &tmv);
+    char ts[24];
+    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+
+    std::string line;
+    {
+        std::ostringstream oss;
+        oss << '[' << ts << "] STM32 关机上报: " << text << '\n';
+        line = oss.str();
+    }
+
+    const int fd = ::open(shutdown_log_path_.c_str(),
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        const ssize_t written = ::write(fd, line.data(), line.size());
+        ::fdatasync(fd);
+        ::close(fd);
+        if (written != static_cast<ssize_t>(line.size())) {
+            RCLCPP_ERROR(this->get_logger(),
+                         "关机上报落盘写入不完整 %s（%zd/%zu）",
+                         shutdown_log_path_.c_str(), written, line.size());
+        }
+    } else {
+        RCLCPP_ERROR(this->get_logger(), "关机上报落盘失败 open(%s): %s",
+                     shutdown_log_path_.c_str(), std::strerror(errno));
+    }
+
+    // ② 再发 topic（纯文本，echo/grep 可读；订阅方正则 A0:([0-9A-F]{4}) 即可解析）
+    std_msgs::msg::String msg;
+    msg.data = text;
+    shutdown_info_pub_->publish(msg);
+
+    RCLCPP_WARN(this->get_logger(),
+                "收到 STM32 关机上报: %s（A0=掉电重启次数=%u；A1/A2 含义待固件定义）",
+                text, static_cast<unsigned>(to_u16(raw_value[0])));
+}
+
+void RobotNode::log_last_shutdown_record_()
+{
+    // 开机回读末行：上次掉电原因只能靠落盘文件跨重启追查
+    std::ifstream ifs(shutdown_log_path_);
+    if (!ifs.is_open()) {
+        RCLCPP_INFO(this->get_logger(), "无历史关机上报记录（%s 尚不存在）",
+                    shutdown_log_path_.c_str());
+        return;
+    }
+    std::string last;
+    for (std::string line; std::getline(ifs, line);) {
+        if (!line.empty()) {
+            last = line;
+        }
+    }
+    if (last.empty()) {
+        RCLCPP_INFO(this->get_logger(), "关机上报记录文件为空（%s）",
+                    shutdown_log_path_.c_str());
+        return;
+    }
+    RCLCPP_WARN(this->get_logger(), "上次关机上报记录: %s", last.c_str());
 }

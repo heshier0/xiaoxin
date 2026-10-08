@@ -456,4 +456,7 @@ enum UpgradeRegister {
 // 0x28A - 0x2C7 预留
 #define RIGHT_HAND_PUSH_ENABLE          0x02FF      // 右手电机定时推送数据使能
 
+/* STM32 关机上报（0xFD 通道，关机前一次性推送，非周期状态） */
+#define SHUTDOWN_REPORT_BASE   0x00A0
+#define SHUTDOWN_REPORT_REGS   3
 
