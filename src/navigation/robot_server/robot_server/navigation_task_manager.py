@@ -1,6 +1,8 @@
 import logging
 import math
 import os
+import json
+import tempfile
 import threading
 import time
 
@@ -97,6 +99,21 @@ class NavigationTaskManager:
         self._lifecycle_lock = threading.RLock()
         self._last_queue_summary = None
         self._last_queue_summary_lock = threading.Lock()
+        state_path = getattr(server, "state_dir_path", None)
+        self._task_result_path = (
+            os.path.join(state_path, "navigation_task_result.json")
+            if state_path else None)
+        self._task_result_lock = threading.Lock()
+        self._task_result = self._load_task_result()
+        if self._task_result and self._task_result.get("status") == "RUNNING":
+            self._task_result.update({
+                "status": "INTERRUPTED",
+                "reason_code": "PROCESS_RESTARTED",
+                "reason": "Robot service restarted before the task reached a terminal state.",
+                "finished_at": time.time(),
+                "acknowledged": False,
+            })
+            self._persist_task_result(self._task_result)
 
     def __getattr__(self, name):
         return getattr(self.server, name)
@@ -112,20 +129,27 @@ class NavigationTaskManager:
             self.RobotState.LEAVING_CHARGER,
         ):
             return False
-        return state in (self.RobotState.IDLE, self.RobotState.CHARGING)
+        allowed_states = (self.RobotState.IDLE, self.RobotState.CHARGING)
+        error_state = getattr(self.RobotState, "ERROR", None)
+        if error_state is not None:
+            allowed_states += (error_state,)
+        if state not in allowed_states:
+            return False
+        with self._task_result_lock:
+            return not self._task_result or self._task_result.get("acknowledged", True)
 
-    def start_single(self, pose):
-        return self._start_task('SINGLE', pose)
+    def start_single(self, pose, task_context=None):
+        return self._start_task('SINGLE', pose, task_context)
 
     def start_waypoints(self, queue_request):
         return self._start_task('WAYPOINTS', queue_request)
 
-    def start_go_home(self, pose):
-        if not self._claim_task():
+    def start_go_home(self, pose, task_context=None):
+        if not self._claim_task(task_context):
             return False
         self.nav_thread = threading.Thread(
             target=self.run_go_home_task,
-            args=(pose,),
+            args=(pose, task_context),
             name="GoHomeTask",
         )
         self.nav_thread.start()
@@ -156,10 +180,23 @@ class NavigationTaskManager:
             self.server._stop_bag_record()
             self._stop_direct_cmd()
 
-    def _claim_task(self):
+    def _claim_task(self, task_context=None):
         with self._lifecycle_lock:
             if self.active.is_set():
                 return False
+            with self._task_result_lock:
+                if self._task_result and not self._task_result.get("acknowledged", True):
+                    return False
+                self._task_result = dict(task_context or {})
+                self._task_result.update({
+                    "status": "RUNNING",
+                    "started_at": time.time(),
+                    "finished_at": None,
+                    "reason_code": None,
+                    "reason": None,
+                    "acknowledged": not bool((task_context or {}).get("task_id")),
+                })
+                self._persist_task_result(self._task_result)
             self._cancel_requested.clear()
             self.active.set()
             self.server._set_state(self.RobotState.NAVIGATING)
@@ -178,18 +215,18 @@ class NavigationTaskManager:
             return None
         return result
 
-    def _start_task(self, mode, data):
-        if not self._claim_task():
+    def _start_task(self, mode, data, task_context=None):
+        if not self._claim_task(task_context):
             return False
         self.nav_thread = threading.Thread(
             target=self.run_navigation_task,
-            args=(mode, data),
+            args=(mode, data, task_context),
             name=f"NavigationTask-{mode.lower()}",
         )
         self.nav_thread.start()
         return True
 
-    def run_navigation_task(self, mode, data):
+    def run_navigation_task(self, mode, data, task_context=None):
         server = self.server
         RobotState = self.RobotState
         TaskResult = self.TaskResult
@@ -418,40 +455,106 @@ class NavigationTaskManager:
                             summary['status'] = 'succeeded'
                         self._set_last_queue_summary(summary)
                 server._record_navigation_finished(nav_result, mode=mode)
+                self._finish_task_result(nav_result, mode, task_context)
                 server._stop_bag_record()
                 server._sync_idle_or_charging_state()
                 self._cancel_requested.clear()
                 self.active.clear()
 
-    def run_go_home_task(self, pose: dict):
+    def run_go_home_task(self, pose: dict, task_context=None):
         server = self.server
-
+        result = self.TaskResult.FAILED
         self.active.set()
         try:
             if self._cancel_requested.is_set():
+                result = self.TaskResult.CANCELED
                 return
             server._start_bag_record(task_label="go_home")
             if not server._ensure_undocked():
                 server._set_state(self.RobotState.IDLE)
                 return
             if self._cancel_requested.is_set():
+                result = self.TaskResult.CANCELED
                 return
-
             result = self._complete_go_home_docking(pose)
-            if result == self.TaskResult.CANCELED:
-                return
-            if result != self.TaskResult.SUCCEEDED:
+            if result != self.TaskResult.SUCCEEDED and result != self.TaskResult.CANCELED:
                 server._set_state(self.RobotState.IDLE)
         except Exception as e:
             logger.exception("GoHome task error: %s", e)
             server._set_state(self.RobotState.IDLE)
         finally:
             with self._lifecycle_lock:
+                if self._cancel_requested.is_set():
+                    result = self.TaskResult.CANCELED
+                self._finish_task_result(result, "GO_HOME", task_context)
+                server._record_navigation_finished(result, mode="GO_HOME")
                 server._stop_bag_record()
                 if server._get_internal_state_value() != self.RobotState.CHARGING.value:
                     server._sync_idle_or_charging_state()
                 self._cancel_requested.clear()
                 self.active.clear()
+
+    def _load_task_result(self):
+        if not self._task_result_path:
+            return None
+        try:
+            with open(self._task_result_path, "r", encoding="utf-8") as result_file:
+                data = json.load(result_file)
+            return data if isinstance(data, dict) else None
+        except FileNotFoundError:
+            return None
+        except (OSError, json.JSONDecodeError) as error:
+            logger.error("Unable to load persisted navigation task result: %s", error)
+            return None
+
+    def _persist_task_result(self, result):
+        if not self._task_result_path:
+            return
+        directory = os.path.dirname(self._task_result_path)
+        os.makedirs(directory, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=".navigation_task_result_", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as result_file:
+                json.dump(result, result_file, ensure_ascii=False)
+                result_file.flush()
+                os.fsync(result_file.fileno())
+            os.replace(temp_path, self._task_result_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    def _finish_task_result(self, result, mode, task_context=None):
+        result_name = result.name if hasattr(result, "name") else str(result)
+        status = {"SUCCEEDED": "SUCCEEDED", "CANCELED": "CANCELED"}.get(
+            result_name, "FAILED")
+        with self._task_result_lock:
+            record = dict(self._task_result or {})
+            if task_context:
+                record.update(task_context)
+            record.update({
+                "status": status,
+                "reason_code": None if status == "SUCCEEDED" else (
+                    "TASK_CANCELED" if status == "CANCELED" else "NAVIGATION_FAILED"),
+                "reason": None if status == "SUCCEEDED" else (
+                    "Task was canceled." if status == "CANCELED" else
+                    f"{mode} task finished with result {result_name}."),
+                "finished_at": time.time(),
+                "acknowledged": not bool(record.get("task_id")),
+            })
+            self._task_result = record
+            self._persist_task_result(record)
+
+    def get_task_result(self):
+        with self._task_result_lock:
+            return dict(self._task_result) if self._task_result else None
+
+    def acknowledge_task_result(self, attempt_id):
+        with self._task_result_lock:
+            if not self._task_result or self._task_result.get("attempt_id") != attempt_id:
+                return False
+            self._task_result["acknowledged"] = True
+            self._persist_task_result(self._task_result)
+            return True
 
     def _notify_charge_confirmed_localization(self, home_pose):
         """Notify localization that a mechanically confirmed dock pose exists.

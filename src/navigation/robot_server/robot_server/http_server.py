@@ -504,6 +504,7 @@ class NavigationServer:
         self.host = host
         self.port = port
         self.debug = debug
+        self.state_dir_path = _STATE
         self.app = Flask(__name__)
         CORS(self.app)
         
@@ -4718,6 +4719,7 @@ class NavigationServer:
         self.app.add_url_rule('/go_home', view_func=self._handle_go_home, methods=['POST'])
         # 状态查询
         self.app.add_url_rule('/nav_state', view_func=self._handle_get_nav_state, methods=['GET'])
+        self.app.add_url_rule('/ack_task_result', view_func=self._handle_ack_task_result, methods=['POST'])
         self.app.add_url_rule('/slam_state', view_func=self._handle_get_slam_state, methods=['GET'])
         self.app.add_url_rule('/depth_obstacle_status', view_func=self._handle_get_depth_obstacle_status, methods=['GET'])
         self.app.add_url_rule('/current_pose', view_func=self._handle_get_current_pose, methods=['GET'])
@@ -4888,6 +4890,7 @@ class NavigationServer:
                 'cmd_vel_active': motion['cmd_vel_active'],
                 'authoritative': True,
             },
+            'task_result': self.task_manager.get_task_result(),
             'docking_status': docking_status,
             'charge_signal_active': self._is_charge_signal_active(),
             'motion': motion,
@@ -4895,6 +4898,15 @@ class NavigationServer:
             'localization_drift': self._localization_drift_status_snapshot(),
             'last_queue_summary': self._get_last_queue_summary(),
         }), 200
+    def _handle_ack_task_result(self):
+        data = request.get_json(silent=True) or {}
+        attempt_id = data.get('attempt_id')
+        if not attempt_id:
+            return jsonify({'status': 'error', 'error': 'attempt_id is required'}), 400
+        if not self.task_manager.acknowledge_task_result(str(attempt_id)):
+            return jsonify({'status': 'error', 'error': 'task result not found'}), 404
+        return jsonify({'status': 'success'}), 200
+
 
     def _depth_obstacle_status_payload(self):
         status, status_age = self._depth_status_snapshot()
@@ -5009,7 +5021,13 @@ class NavigationServer:
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
         
-        if not self.task_manager.start_single(pose):
+        task_context = {
+            'task_id': data.get('task_id'),
+            'task_point_index': data.get('task_point_index'),
+            'attempt_id': data.get('attempt_id'),
+            'task_kind': 'NAVIGATION',
+        }
+        if not self.task_manager.start_single(pose, task_context):
             return jsonify({'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success', 'accepted': True})
     
@@ -5061,7 +5079,13 @@ class NavigationServer:
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
 
-        if not self.task_manager.start_go_home(pose):
+        task_context = {
+            'task_id': data.get('task_id'),
+            'task_point_index': data.get('task_point_index'),
+            'attempt_id': data.get('attempt_id'),
+            'task_kind': 'RETURN_HOME',
+        }
+        if not self.task_manager.start_go_home(pose, task_context):
             return jsonify({'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success', 'accepted': True})
 
