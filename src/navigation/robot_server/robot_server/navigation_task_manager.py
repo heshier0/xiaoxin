@@ -106,6 +106,7 @@ class NavigationTaskManager:
         self._task_result_lock = threading.Lock()
         self._navigation_detail = {}
         self._watchdog_failure_reason = None
+        self._navigation_goal_unconfirmed = False
         self._task_result = self._load_task_result()
         if self._task_result and self._task_result.get("status") == "RUNNING":
             self._task_result.update({
@@ -229,7 +230,6 @@ class NavigationTaskManager:
         started = time.monotonic()
         last_progress = started
         last_remaining = None
-        last_pose = None
         threshold = max(5.0, float(os.environ.get("XIAOXIN_NAV_STALL_TIMEOUT_SEC", "35")))
         warn_at = min(10.0, threshold / 2.0)
         hard_limit = max(120.0, float(os.environ.get("XIAOXIN_NAV_MAX_GOAL_SEC", "1200")))
@@ -248,30 +248,6 @@ class NavigationTaskManager:
                     remaining = None
             except (ValueError, TypeError):
                 remaining = None
-            try:
-                pose = self.navigator.getCurrentPose()
-                pose_xy = (float(pose[0]), float(pose[1]))
-            except (ValueError, TypeError, IndexError, AttributeError):
-                pose_xy = None
-            progress = False
-            if remaining is not None:
-                if last_remaining is None:
-                    last_remaining = remaining
-                elif last_remaining - remaining >= 0.10:
-                    progress = True
-                    last_remaining = remaining
-                elif remaining > last_remaining + 0.5:
-                    # Replanning may increase the remaining distance.
-                    last_remaining = remaining
-            if pose_xy is not None:
-                if last_pose is None:
-                    last_pose = pose_xy
-                elif math.hypot(pose_xy[0] - last_pose[0], pose_xy[1] - last_pose[1]) >= 0.15:
-                    # Physical displacement alone is not path progress.
-                    # Use it only when feedback is unavailable.
-                    if remaining is None:
-                        progress = True
-                    last_pose = pose_xy
             if progress:
                 last_progress = now
                 warned = False
