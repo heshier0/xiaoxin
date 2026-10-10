@@ -104,6 +104,9 @@ class NavigationTaskManager:
             os.path.join(state_path, "navigation_task_result.json")
             if state_path else None)
         self._task_result_lock = threading.Lock()
+        self._navigation_detail = {}
+        self._watchdog_failure_reason = None
+        self._navigation_goal_unconfirmed = False
         self._task_result = self._load_task_result()
         if self._task_result and self._task_result.get("status") == "RUNNING":
             self._task_result.update({
@@ -119,7 +122,7 @@ class NavigationTaskManager:
         return getattr(self.server, name)
 
     def request_allowed(self):
-        if self.active.is_set():
+        if self.active.is_set() or getattr(self, "_navigation_goal_unconfirmed", False):
             return False
         state = self.server._get_state()
         if state in (
@@ -168,6 +171,8 @@ class NavigationTaskManager:
                 self.server._stop_bag_record()
                 self._stop_direct_cmd()
                 self._cancel_requested.clear()
+                if self.navigator.isTaskComplete():
+                    self._navigation_goal_unconfirmed = False
                 self.server._sync_idle_or_charging_state()
                 return
 
@@ -182,7 +187,7 @@ class NavigationTaskManager:
 
     def _claim_task(self, task_context=None):
         with self._lifecycle_lock:
-            if self.active.is_set():
+            if self.active.is_set() or getattr(self, "_navigation_goal_unconfirmed", False):
                 return False
             with self._task_result_lock:
                 if self._task_result and not self._task_result.get("acknowledged", True):
@@ -198,9 +203,81 @@ class NavigationTaskManager:
                 })
                 self._persist_task_result(self._task_result)
             self._cancel_requested.clear()
+            self._watchdog_failure_reason = None
+            self._navigation_detail = {}
             self.active.set()
             self.server._set_state(self.RobotState.NAVIGATING)
             return True
+
+    def get_navigation_detail(self):
+        """Lightweight runtime diagnostics; no separate supervisor thread."""
+        with self._task_result_lock:
+            return dict(getattr(self, "_navigation_detail", {}) or {})
+
+    def _update_navigation_detail(self, **values):
+        with self._task_result_lock:
+            detail = dict(getattr(self, "_navigation_detail", {}) or {})
+            detail.update(values)
+            self._navigation_detail = detail
+
+    def _wait_single_nav_with_watchdog(self, context):
+        """Observe action progress without replacing Nav2's recovery behavior.
+
+        Cancel only after sustained lack of progress. Never treat absent
+        feedback as proof of progress; always leave a bounded fallback.
+        """
+        import math
+        started = time.monotonic()
+        last_progress = started
+        last_remaining = None
+        threshold = max(5.0, float(os.environ.get("XIAOXIN_NAV_STALL_TIMEOUT_SEC", "35")))
+        warn_at = min(10.0, threshold / 2.0)
+        hard_limit = max(120.0, float(os.environ.get("XIAOXIN_NAV_MAX_GOAL_SEC", "1200")))
+        warned = False
+        while not self.navigator.isTaskComplete():
+            if self._cancel_requested.is_set() or self._get_state() == self.RobotState.CANCELLING:
+                return None
+            if not self._recover_from_pose_drift(context):
+                return self.TaskResult.FAILED
+            now = time.monotonic()
+            feedback = self.navigator.getFeedback()
+            remaining = getattr(feedback, "distance_remaining", None) if feedback else None
+            try:
+                remaining = float(remaining)
+                if not math.isfinite(remaining) or remaining < 0:
+                    remaining = None
+            except (ValueError, TypeError):
+                remaining = None
+            if progress:
+                last_progress = now
+                warned = False
+            stalled = now - last_progress
+            reason = "NO_PROGRESS" if stalled >= warn_at else None
+            self._update_navigation_detail(reason=reason, stalled_seconds=round(stalled, 1),
+                                           distance_remaining=remaining)
+            if reason and not warned:
+                logger.warning("NAV_STALL_WARNING context=%s stalled=%.1fs remaining=%s",
+                               context, stalled, remaining)
+                warned = True
+            if stalled >= threshold or now - started >= hard_limit:
+                code = "NO_PROGRESS" if stalled >= threshold else "GOAL_TIMEOUT"
+                logger.error("NAV_STALL_TIMEOUT context=%s code=%s stalled=%.1fs remaining=%s",
+                             context, code, stalled, remaining)
+                self._update_navigation_detail(reason=code, stalled_seconds=round(stalled, 1),
+                                               distance_remaining=remaining)
+                self.navigator.cancelTask()
+                cancel_deadline = time.monotonic() + 5.0
+                while time.monotonic() < cancel_deadline:
+                    if self.navigator.isTaskComplete():
+                        self._watchdog_failure_reason = code
+                        return self.TaskResult.FAILED
+                    time.sleep(0.1)
+                self._navigation_goal_unconfirmed = True
+                logger.error("NAV_CANCEL_UNCONFIRMED: refusing to accept further navigation goals")
+                self._watchdog_failure_reason = "CANCEL_UNCONFIRMED"
+                return self.TaskResult.FAILED
+            time.sleep(0.5)
+        return self.navigator.getResult()
 
     def _dispatch_nav2_action(self, action):
         """Return None when cancel won the race, otherwise the action result."""
@@ -273,15 +350,7 @@ class NavigationTaskManager:
 
             if mode == 'SINGLE':
                 def _wait_nav_result():
-                    while not server.navigator.isTaskComplete():
-                        if server._get_state() == self.RobotState.CANCELLING:
-                            return None
-                        if not server._recover_from_pose_drift("single_navigation_runtime"):
-                            return self.TaskResult.FAILED
-                        if server._get_state() == self.RobotState.CANCELLING:
-                            return None
-                        time.sleep(0.5)
-                    return server.navigator.getResult()
+                    return self._wait_single_nav_with_watchdog("single_navigation_runtime")
 
                 nav_result = self.TaskResult.FAILED
                 max_attempts = 2
@@ -314,7 +383,8 @@ class NavigationTaskManager:
                     nav_result = ret
                     if nav_result == self.TaskResult.SUCCEEDED:
                         break
-                    if nav_result == self.TaskResult.FAILED and attempt < max_attempts:
+                    if (nav_result == self.TaskResult.FAILED and attempt < max_attempts
+                            and not self._watchdog_failure_reason):
                         logger.warning(
                             "Single navigation failed after drift recovery (attempt %d/%d), retrying current goal.",
                             attempt, max_attempts)
@@ -534,7 +604,7 @@ class NavigationTaskManager:
             record.update({
                 "status": status,
                 "reason_code": None if status == "SUCCEEDED" else (
-                    "TASK_CANCELED" if status == "CANCELED" else "NAVIGATION_FAILED"),
+                    "TASK_CANCELED" if status == "CANCELED" else (self._watchdog_failure_reason or "NAVIGATION_FAILED")),
                 "reason": None if status == "SUCCEEDED" else (
                     "Task was canceled." if status == "CANCELED" else
                     f"{mode} task finished with result {result_name}."),

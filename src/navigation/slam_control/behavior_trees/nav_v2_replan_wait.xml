@@ -4,12 +4,12 @@
     routed around before the controller reaches it.
   - Controller recovery clears LOCAL controller state only; global obstacle
     evidence is preserved.
-  - If no route exists, wait and retry.  No blind backup/spin is performed by
+  - If no route exists, wait and retry a bounded number of times.  No blind backup/spin is performed by
     this tree; docking is handled separately by the docking workflow.
 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode number_of_retries="1000" name="NavigateReplanWait">
+    <RecoveryNode number_of_retries="10" name="NavigateReplanWait">
       <PipelineSequence name="NavigateWithContinuousReplanning">
         <RateController hz="1.0">
           <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
