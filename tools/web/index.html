@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>机器人地图编辑器</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside class="panel">
+    <div class="panel-scroll">
+      <div class="brand"><h1>地图编辑器</h1><span>Web 控制台</span></div>
+
+      <section class="card">
+        <h2>机器人连接</h2>
+        <label>机器人 IP<input id="robot-host" inputmode="decimal" placeholder="192.168.42.1"></label>
+        <div class="field-grid"><label>HTTP 端口<input id="api-port" value="2333"></label><label>ROS 端口<input id="ros-port" value="9091"></label></div>
+        <button class="primary" id="connect">连接实时地图</button>
+        <div class="button-grid"><button id="topic-map">地图</button><button id="topic-costmap">全局代价地图</button></div>
+      </section>
+
+      <details class="card" open>
+        <summary>地图与编辑</summary>
+        <input id="map-folder" type="file" webkitdirectory directory multiple hidden>
+        <button id="open-map-folder">一次选择地图目录</button>
+        <button id="sync-map">同步机器人地图到本机</button>
+        <button id="change-map">切换机器人地图（同名 YAML）</button>
+        <div class="button-grid"><button id="save-pgm">下载 PGM</button><button id="save-yaml">下载 YAML</button></div>
+        <div class="button-grid"><button id="edit-mode">像素编辑：关</button><button id="undo">撤销</button></div>
+        <div class="field-grid"><label>工具<select id="brush"><option value="draw">绘制（黑）</option><option value="erase">擦除（白）</option></select></label><label>笔刷大小<input id="brush-size" type="number" min="1" max="50" value="5"></label></div>
+      </details>
+
+      <details class="card" open>
+        <summary>工位点位</summary>
+        <input id="points-file" type="file" accept=".json,application/json">
+        <ol id="points"></ol>
+        <div class="button-grid"><button id="rename">改名</button><button class="danger" id="delete">删除</button></div>
+        <div class="button-grid"><button id="save-points">下载 JSON</button><button id="teach">示教当前位置</button></div>
+      </details>
+
+      <section class="status card">
+        <strong id="connection-status">未连接</strong>
+        <span id="pose-status">坐标: --</span>
+        <span id="laser-status">激光: --</span>
+        <span id="depth-status">Depth: --</span>
+        <span id="battery-status">电量: --</span>
+        <span id="nav-status">状态: --</span>
+        <p>红点：实时激光。左键拖动地图或点位；右键拖动采样坐标和朝向。</p>
+      </section>
+    </div>
+
+    <details class="card controls" open>
+      <summary>机器人操作</summary>
+      <div class="button-grid"><button id="set-pose">重定位</button><button id="check">检查所有点位</button></div>
+      <div class="button-grid"><button class="primary" id="navigate">单点导航</button><button class="primary" id="queue">队列导航</button></div>
+      <div class="button-grid"><button id="home">返航充电</button><button class="danger" id="cancel">取消导航</button></div>
+      <div class="button-grid"><button id="start-mapping">建图模式</button><button id="update-mapping">局部更新</button></div>
+      <button id="save-map">保存机器人地图</button>
+    </details>
+  </aside>
+
+  <main>
+    <header><button id="fit">适应窗口</button><button id="zoom-in">＋</button><button id="zoom-out">－</button><span id="map-status">选择 YAML + PGM，或连接机器人实时地图</span></header>
+    <canvas id="map" aria-label="地图画布"></canvas>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,2336 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# ===================== 必须在 import pygame 之前设置 =====================
+# 关键：禁用 X11 显示，避免 headless 环境下 xcb_connection_has_error()
+import os
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_AUDIODRIVER", "alsa")
+
+from flask import Flask, request, jsonify
+import requests
+import json
+import time
+
+import uuid
+import threading
+import signal
+import sys
+from pathlib import Path
+from PIL import Image
+import logging
+from flask import send_from_directory
+from werkzeug.utils import secure_filename
+import subprocess
+
+from std_msgs.msg import String
+from geometry_msgs.msg import Vector3
+from robot_control_node.msg import HeadState
+import fcntl
+
+import pygame  # <--- 用于播放音频（全局只 init 一次）
+import tempfile
+
+# 尝试添加 ROS2 的 Python 包路径，systemd 环境下可能需要
+ros_python_path = "/opt/ros/humble/lib/python3.10/site-packages"
+if ros_python_path not in sys.path:
+    sys.path.insert(0, ros_python_path)
+
+# ===================== 尝试导入 ROS2 相关模块 =====================
+ROS2_AVAILABLE = False
+try:
+    import rclpy
+    from rclpy.node import Node
+    from sensor_msgs.msg import BatteryState, CompressedImage
+
+    ROS2_AVAILABLE = True
+except ImportError:
+    logging.warning("ROS2 未安装或不可用，电池监控和拍照功能将被禁用")
+
+# ===================== 新增导入 =====================
+import paho.mqtt.client as mqtt
+import queue
+
+# ===================== 初始化 =====================
+app = Flask(__name__)
+
+# ===================== 日志配置（按日期轮转） =====================
+import os
+from datetime import datetime
+
+class DailyFileHandler(logging.FileHandler):
+    """自定义日志处理器：每次写日志时检查日期，跨天自动切换文件"""
+    def __init__(self, log_dir):
+        self.log_dir = log_dir
+        os.makedirs(log_dir, exist_ok=True)
+        super().__init__(self._get_today_file(), encoding='utf-8')
+
+    def _get_today_file(self):
+        date = datetime.now().strftime("%Y%m%d")
+        return os.path.join(self.log_dir, f"tauri_ros_service_{date}.log")
+
+    def emit(self, record):
+        current_file = self._get_today_file()
+        if current_file != self.baseFilename:
+            self.baseFilename = current_file
+            if self.stream:
+                self.stream.close()
+            self.stream = self._open()
+        super().emit(record)
+
+LOG_DIR = Path("/home/user/robot_log")
+os.makedirs(LOG_DIR, exist_ok=True)
+
+handler = DailyFileHandler(LOG_DIR)
+handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[handler]
+)
+logger = logging.getLogger("robot_pgm_service")
+
+# ===================== 配置常量 =====================
+UPGRADED_DIR = Path("/home/user/upgraded")
+
+ROBOT_NAV_URL = "http://localhost:2333/navigate_to_pose"
+ROBOT_NAV_STATE_URL = "http://localhost:2333/nav_state"
+ROBOT_CANCEL_NAV_URL = "http://localhost:2333/cancel_navigation"
+ROBOT_DEPTH_STATUS_URL = "http://localhost:2333//depth_obstacle_status"
+ROBOT_GO_HOME_URL = "http://localhost:2333/go_home"
+ROBOT_ACK_TASK_RESULT_URL = "http://localhost:2333/ack_task_result"
+PGM_TARGET_DIR = Path("/home/user/robot_xiaoxin_ws/maps")
+SERVER_HOST = "0.0.0.0"
+SERVER_PORT = 4333
+NAV_STATE_QUERY_INTERVAL = 5
+ROBOT_STAY_TIME = 20
+UPLOAD_MAP_INFO_URL = "https://yanglao2025.woosiyuan.com/robot/uploadRobotMapInfo"
+JAVA_TASK_URL = "https://yanglao2025.woosiyuan.com/robot/setClientTask"
+JAVA_SEND_PHOTO_URL = "https://yanglao2025.woosiyuan.com/robot/getClientPhoto"
+
+JAVA_INSPECTION_PHOTO_URL = "https://yanglao2025.woosiyuan.com/robot/inspectionPhoto"
+
+ROBOT_JSON_PATH = Path("/home/user/robot.json")
+
+UPDATE_TASK_STATE_URL = "https://yanglao2025.woosiyuan.com/system/updateTaskState"
+TASK_STATUS_FAILED = 4
+BED_WETTING_URL = "https://yanglao2025.woosiyuan.com/robot/clientBedWetInfo"
+
+# ===================== 日志上传配置 =====================
+LOG_UPLOAD_URL = "https://yanglao2025.woosiyuan.com/robot/uploadRobotLog"
+LOG_DIR = Path("/home/user/robot_log")
+
+current_task_event = threading.Event()
+upload_photo_event = threading.Event()
+
+# ===================== MQTT 配置 =====================
+MQTT_BROKER = '47.96.115.201'
+MQTT_PORT = 1884
+MQTT_USER = 'wsy'
+MQTT_PASSWORD = 'wsy20!('
+MQTT_CLIENT_ID = 'robot_client_' + str(int(time.time()))
+
+# ===================== 头部运动配置常量 =====================
+HEAD_MOVE_DELAY = 6
+HEAD_POSITION_TOPIC = '/head_position'
+HEAD_MOVE_RETRY_TIMES = 1
+HEAD_MOVE_RETRY_INTERVAL = 0.5
+
+TASK_DISPATCH_LOCK = threading.Lock()
+
+# ===================== 音频播放配置 =====================
+AUDIO_PLAY_TIMEOUT = 30  # 单次音频最大播放时长（秒），防止坏文件死循环
+
+# ===================== 全局变量配置类 =====================
+class GlobalConfig:
+    v_total_travel = 0
+    h_total_travel = 0
+    LOW_BATTERY_COUNT = 0
+    global_charge_state = -1
+    last_return_home_timestamp = 0
+
+
+# ===================== pygame.mixer 全局初始化/销毁 =====================
+_mixer_initialized = False
+_mixer_init_lock = threading.Lock()
+
+mqtt_task_queue = queue.Queue()
+
+def init_global_mixer():
+    """
+    全局只调用一次 pygame.mixer.init()
+    在 __main__ 启动时调用，所有音频播放线程共享同一个 mixer
+    """
+    global _mixer_initialized
+    with _mixer_init_lock:
+        if _mixer_initialized:
+            return True
+        try:
+            pygame.mixer.init(frequency=22050, size=-16, channels=2, buffer=4096)
+            _mixer_initialized = True
+            logger.info("✅ [Global] pygame.mixer 全局初始化成功")
+            return True
+        except Exception as e:
+            logger.error(f"❌ [Global] pygame.mixer 初始化失败: {e}")
+            return False
+
+
+def quit_global_mixer():
+    """
+    全局只调用一次 pygame.mixer.quit()
+    在程序退出时（signal_handler / finally）调用
+    """
+    global _mixer_initialized
+    with _mixer_init_lock:
+        if not _mixer_initialized:
+            return
+        try:
+            # 先停掉正在播放的音乐
+            try:
+                pygame.mixer.music.stop()
+            except:
+                pass
+            pygame.mixer.quit()
+            _mixer_initialized = False
+            logger.info("🛑 [Global] pygame.mixer 已全局销毁")
+        except Exception as e:
+            logger.error(f"❌ [Global] pygame.mixer 销毁异常: {e}")
+
+
+# ===================== 音频播放锁（防止并发抢占 mixer） =====================
+_audio_play_lock = threading.Lock()
+
+
+# ============================================================
+
+ros_python_path = "/opt/ros/humble/lib/python3.10/site-packages"
+if ros_python_path not in sys.path:
+    sys.path.insert(0, ros_python_path)
+
+
+def safe_read_robot_json():
+    if not ROBOT_JSON_PATH.exists():
+        raise RuntimeError("robot.json does not exist")
+
+    with open(ROBOT_JSON_PATH, "r", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        return json.load(f)
+
+
+def safe_update_robot_json(patch: dict):
+    if not ROBOT_JSON_PATH.exists():
+        raise RuntimeError("robot.json does not exist, abort update")
+
+    with open(ROBOT_JSON_PATH, "r+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+
+        try:
+            data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("robot.json root must be dict")
+        except (json.JSONDecodeError, ValueError) as e:
+            raise RuntimeError(f"robot.json corrupted, abort update: {e}")
+
+        data.update(patch)
+
+        f.seek(0)
+        f.truncate()
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+
+# ===================== Head State 消息结构 =====================
+class HeadStateSubscriber:
+    def __init__(self):
+        self.data_received = False
+        self.node = None
+        self.subscription = None
+
+    def subscribe_once(self):
+        if not ROS2_AVAILABLE:
+            return False
+        try:
+            self.node = rclpy.create_node('head_state_temp_reader')
+            # 在 subscribe_once() 中
+            self.subscription = self.node.create_subscription(
+                HeadState,
+                '/head_state',
+                self._callback,
+                1
+            )
+            self.data_received = False
+
+            end_time = time.time() + 5.0
+            while not self.data_received and time.time() < end_time:
+                rclpy.spin_once(self.node, timeout_sec=0.1)
+            return self.data_received
+        except Exception as e:
+            logger.error(f"❌ 读取 /head_state 失败: {e}")
+            return False
+        finally:
+            self.cleanup()
+
+    def _callback(self, msg):
+        logger.info(msg)
+        try:
+            v_total = msg.v_total_travel
+            h_total = msg.h_total_travel
+            GlobalConfig.v_total_travel = v_total // 2
+            GlobalConfig.h_total_travel = h_total // 2
+
+            logger.info(
+                f"✅ 成功读取 HeadState: "
+                f"v_total_travel={v_total}, h_total_travel={h_total} "
+                f"→ 缓存值: V={GlobalConfig.v_total_travel}, H={GlobalConfig.h_total_travel}"
+            )
+            self.data_received = True
+        except Exception as e:
+            logger.error(f"❌ 解析 HeadState 消息失败: {e}")
+            self.data_received = False
+
+    def cleanup(self):
+        if self.subscription:
+            self.node.destroy_subscription(self.subscription)
+        if self.node:
+            self.node.destroy_node()
+
+
+# ===================== Alarm State 处理函数 =====================
+def execute_eye_window_script():
+    try:
+        logger.info("🔴 检测到急停信号，开始执行Eye窗口调整脚本...")
+        result = subprocess.run(
+            ["bash", "-c", "sleep 3 && xrandr --output  HDMI-1 --mode 1280x800 --pos 0x0 --primary "
+                           "&& DEV_ID=$(xinput list | grep 'TouchScreen' | head -2 | awk '{print $5}' | cut -d= -f2 | sed -n '2p') "
+                           "&& xinput map-to-output $DEV_ID HDMI-1"
+                           "&& xrandr --output HDMI-2 --mode 1024x600 --pos 1280x0 && wmctrl -r 'Eye' -e 0,1280,50,1024,600"],
+            capture_output=True,
+            text=True,
+            timeout=10
+        )
+        if result.returncode == 0:
+            logger.info("✅ Eye窗口调整脚本执行成功")
+        else:
+            logger.error(f"❌ Eye窗口调整脚本执行失败，错误输出：{result.stderr}")
+    except subprocess.TimeoutExpired:
+        logger.error("❌ Eye窗口调整脚本执行超时（10秒）")
+    except Exception as e:
+        logger.error(f"❌ 执行Eye窗口脚本时发生异常：{str(e)}")
+
+
+def update_robot_json_charge_status(charge_value):
+    try:
+        logger.info(f"🔌 检测到充电状态信号，更新robot.json的charge_status为{charge_value}")
+        safe_update_robot_json({
+            "charge_status": charge_value
+        })
+    except Exception as e:
+        logger.error(f"❌ 更新robot.json充电状态失败：{str(e)}")
+
+
+# ===================== Alarm State 订阅器 =====================
+class AlarmStateSubscriber(Node):
+    def __init__(self):
+        super().__init__('alarm_state_subscriber')
+        self.subscription = self.create_subscription(
+            String,
+            '/alarm_state',
+            self.listener_callback,
+            10
+        )
+        logger.info("🚨 已订阅 /alarm_state 话题")
+
+    def listener_callback(self, msg):
+        try:
+            payload = msg.data.strip()
+            if not payload:
+                logger.warning("⚠️ 收到空的 alarm_state 消息")
+                return
+
+            alarm_data = json.loads(payload)
+            logger.info(f"📥 收到报警状态数据: {json.dumps(alarm_data, ensure_ascii=False, indent=2)}")
+
+            urgent_stop = alarm_data.get("urgent_stop", {})
+            if urgent_stop.get("value") == 1:
+                threading.Thread(target=execute_eye_window_script, daemon=True).start()
+
+            charge_state = alarm_data.get("charge_state", {})
+            charge_value = charge_state.get("value")
+
+            logger.info(f"📥 充电状态值 :{charge_value} ")
+            GlobalConfig.global_charge_state = charge_value
+            logger.info(f"📥 充电状态值 :{GlobalConfig.global_charge_state} ")
+
+            if charge_value == 0 or charge_value == 1 or charge_value == -1:
+                logger.info(f"📥 执行充电状态值写入")
+                threading.Thread(target=update_robot_json_charge_status, args=(charge_value,), daemon=True).start()
+
+        except json.JSONDecodeError as e:
+            logger.error(f"❌ 接收到的 alarm_state 不是合法JSON: {payload}, 错误: {e}")
+        except Exception as e:
+            logger.error(f"❌ 处理 alarm_state 消息异常: {e}")
+
+
+# ===================== 头部运动控制函数 =====================
+def publish_head_position(x: int, y: int, z: float = 0.0) -> bool:
+    if not ROS2_AVAILABLE:
+        logger.warning("⚠️ ROS2 不可用，无法发布头部位置指令")
+        return False
+
+    if not isinstance(x, int) or not isinstance(y, int):
+        logger.error(f"❌ 头部位置参数类型错误 - x:{type(x)}, y:{type(y)}，必须为整数")
+        return False
+
+    for retry in range(HEAD_MOVE_RETRY_TIMES):
+        try:
+            node = rclpy.create_node(f'head_position_publisher_temp_{int(time.time())}')
+            publisher = node.create_publisher(Vector3, HEAD_POSITION_TOPIC, 10)
+            time.sleep(2)
+
+            msg = Vector3()
+            msg.x = round(float(x), 1)
+            msg.y = round(float(y), 1)
+            msg.z = 0.0
+
+            publisher.publish(msg)
+            time.sleep(2)
+
+            logger.info(f"📤 已发布头部位置指令到 {HEAD_POSITION_TOPIC} (重试次数: {retry})")
+            node.destroy_node()
+            return True
+
+        except Exception as e:
+            logger.error(f"❌ 发布头部位置指令失败 (重试次数: {retry}): {e}")
+            if retry < HEAD_MOVE_RETRY_TIMES - 1:
+                time.sleep(HEAD_MOVE_RETRY_INTERVAL)
+            continue
+
+    return False
+
+
+# ===================== 工具函数 =====================
+def get_robot_id():
+    try:
+        if not ROBOT_JSON_PATH.exists():
+            logger.error("robot.json file not found at /home/user/robot.json")
+            return None
+        with open(ROBOT_JSON_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            robot_id = data.get("robot_id")
+            if not robot_id:
+                logger.error("robot_id not found in robot.json")
+                return None
+            return str(robot_id)
+    except Exception as e:
+        logger.error(f"Failed to read robot_id from {ROBOT_JSON_PATH}: {e}")
+        return None
+
+
+def upload_map_info(json_file_path: Path, robot_id: str):
+    try:
+        with open(json_file_path, "rb") as f:
+            # files = {"files": (json_file_path.name, f, "application/json")}
+            files = {"files": (json_file_path.name, f)}
+            data = {"robotId": robot_id}
+            response = requests.post(UPLOAD_MAP_INFO_URL, files=files, data=data, timeout=30)
+            if response.status_code == 200:
+                logger.info(f"✅ Successfully uploaded {json_file_path.name}")
+                return True
+            else:
+                logger.error(
+                    f"❌ Upload failed for {json_file_path.name}, "
+                    f"status: {response.status_code}, response: {response.text}"
+                )
+                return False
+    except Exception as e:
+        logger.error(f"❌ Exception during upload of {json_file_path.name}: {e}")
+        return False
+
+
+def convert_pgm_to_png(pgm_path: Path) -> str:
+    try:
+        with Image.open(pgm_path) as img:
+            if img.mode != 'L':
+                img = img.convert('L')
+            png_path = pgm_path.with_suffix('.png')
+            img.save(png_path, 'PNG')
+            return png_path.name
+    except Exception as e:
+        raise RuntimeError(f"Convert failed for {pgm_path}: {e}")
+
+
+# ===================== 获取回航点 (tag_0) =====================
+def get_home_pose_from_json(json_file_name: str):
+    if not json_file_name:
+        logger.error("❌ jsonFileName 为空，无法获取回航点")
+        return None
+
+    json_path = PGM_TARGET_DIR / json_file_name
+
+    if not json_path.exists():
+        logger.error(f"❌ 回航配置文件不存在: {json_path}")
+        return None
+
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            points = data.get("points", [])
+            for pt in points:
+                if pt.get("tag") == "tag_0":
+                    return {
+                        "x": float(pt.get("x", 0)),
+                        "y": float(pt.get("y", 0)),
+                        "theta": float(pt.get("theta", 0))
+                    }
+        logger.warning(f"⚠️ 未在 {json_file_name} 中找到 tag_0 点")
+        return None
+    except Exception as e:
+        logger.error(f"❌ 解析回航点失败 ({json_path}): {e}")
+        return None
+
+# ===================== 回航充电 =====================
+def go_home_for_charging(json_file_name: str, task_id=None):
+    global current_task_event
+
+    logger.info("🔋 触发回航充电流程（因低电量或任务完成）...")
+
+    try:
+        cancel_resp = requests.post(ROBOT_CANCEL_NAV_URL, json={}, timeout=10)
+        if cancel_resp.status_code == 200:
+            result = cancel_resp.json()
+            if result.get("status") == "success":
+                logger.info("✅ 已成功向底层发送取消导航指令（机器人应已停止）")
+            else:
+                logger.error("❌ 向底层发送取消导航指令失败）")
+        else:
+            logger.warning(f"⚠️ 底层取消导航返回非200: {cancel_resp.status_code} - {cancel_resp.text}")
+    except Exception as e:
+        logger.error(f"❌ 调用底层取消导航失败: {e}")
+
+    # 2️⃣ 设置任务取消标志，确保 dispatch_robot_tasks 线程退出
+    if not current_task_event.is_set():
+        current_task_event.set()
+        logger.info("🛑 已设置全局任务取消标志，阻止后续任务点执行")
+
+    # 3️⃣ 获取回航点
+    home_pose = get_home_pose_from_json(json_file_name)
+    if not home_pose:
+        logger.error("❌ 无法获取回航点（tag_0），跳过回航")
+        return False
+
+    # 4️⃣ 下发回航指令（带重试机制）
+    max_retries = 5  # 总共尝试3次
+    retry_interval = 120  # 每次间隔2分钟（120秒）
+    success = False
+
+    attempt_id = uuid.uuid4().hex
+    for attempt in range(1, max_retries + 1):
+        try:
+            logger.info(f"🔄 第 {attempt}/{max_retries} 次尝试下发回航指令")
+            go_home_data = {
+                "pose": home_pose,
+                "task_id": str(task_id) if task_id else None,
+                "attempt_id": attempt_id,
+                "task_kind": "RETURN_HOME",
+            }
+            resp = requests.post(ROBOT_GO_HOME_URL, json=go_home_data, timeout=30)
+
+            if resp.status_code == 200:
+                result = resp.json()
+                if result.get("status") == "success":
+                    logger.info(f"✅ 已成功下发回航充电指令: {home_pose}")
+                    success = True
+                    break  # 显式跳出循环
+                else:
+                    logger.error(f"❌ 下发回航充电指令失败，响应状态: {result}")
+            else:
+                logger.error(f"❌ 回航指令失败: {resp.status_code} - {resp.text}")
+
+        except requests.exceptions.Timeout:
+            logger.error(f"❌ 第 {attempt} 次回航请求超时（30秒）")
+        except requests.exceptions.ConnectionError as e:
+            logger.error(f"❌ 第 {attempt} 次回航请求连接失败: {e}")
+        except Exception as e:
+            logger.error(f"❌ 第 {attempt} 次回航请求异常: {e}")
+
+        # 如果不是最后一次尝试，等待后重试
+        if attempt < max_retries:
+            logger.info(f"⏳ {retry_interval} 秒后进行第 {attempt + 1} 次重试...")
+            time.sleep(retry_interval)
+
+    if not success:
+        logger.error(f"❌ 经过 {max_retries} 次尝试后，回航指令仍失败，放弃回航")
+        if task_id:
+            update_task_state(task_id, TASK_STATUS_FAILED, {
+                "reason_code": "RETURN_HOME_REQUEST_FAILED",
+                "reason": "Unable to start the return-home task.",
+            })
+        return False
+    if not task_id:
+        return True
+
+    task_result = wait_robot_arrive(attempt_id, max_wait_time=1200)
+    if task_result is None:
+        task_result = {
+            "status": "FAILED",
+            "reason_code": "RETURN_HOME_TIMEOUT",
+            "reason": "Timed out waiting for the return-home result.",
+        }
+    status = task_result.get("status")
+    state = 2 if status == "SUCCEEDED" else (3 if status == "CANCELED" else TASK_STATUS_FAILED)
+    updated = update_task_state(task_id, state, task_result if state == TASK_STATUS_FAILED else None)
+    if updated:
+        try:
+            requests.post(ROBOT_ACK_TASK_RESULT_URL,
+                          json={"attempt_id": attempt_id}, timeout=10)
+        except requests.RequestException as error:
+            logger.error(f"确认返航结果失败 (attempt_id={attempt_id}): {error}")
+    return status == "SUCCEEDED"
+
+# ===================== 持久化 ROS2 图像订阅器 =====================
+class ImageSubscriber:
+    def __init__(self):
+        self.latest_image_data = None
+        self.lock = threading.Lock()
+        self.node = None
+        self.executor = None
+        self.thread = None
+        self.running = False
+        self.first_image_received = False  # 新增：标记是否收到首帧
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._run_with_reconnect, daemon=True)
+        self.thread.start()
+
+    def _run_with_reconnect(self):
+        while self.running:
+            try:
+                if not ROS2_AVAILABLE:
+                    logger.warning("⚠️ ROS2 不可用，跳过图像订阅")
+                    time.sleep(10)
+                    continue
+
+                self.node = rclpy.create_node('persistent_image_subscriber')
+
+                # === 新增：显式设置 QoS 为 BEST_EFFORT，解决 QoS 不匹配警告 ===
+                qos_profile = rclpy.qos.QoSProfile(
+                    reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT,
+                    history=rclpy.qos.HistoryPolicy.KEEP_LAST,
+                    depth=1,
+                )
+                # ============================================================
+
+                self.subscription = self.node.create_subscription(
+                    CompressedImage,
+                    '/camera_upper/camera_upper/color/image_raw/compressed',
+                    self._image_callback,
+                    qos_profile
+                )
+                self.executor = rclpy.executors.SingleThreadedExecutor()
+                self.executor.add_node(self.node)
+                logger.info("📸 持久化 ROS2 图像订阅器已启动")
+
+                self.first_image_received = False
+                self.executor.spin()
+
+            except Exception as e:
+                logger.error(f"❌ ROS2 图像订阅器异常: {e}")
+            finally:
+                try:
+                    if self.executor:
+                        self.executor.shutdown()
+                    if self.node:
+                        self.node.destroy_node()
+                except Exception as ex:
+                    logger.error(f"清理图像订阅器节点时出错: {ex}")
+                self.node = None
+                self.executor = None
+                if self.running:
+                    logger.info("⏳ 10秒后重试 ROS2 图像订阅...")
+                    time.sleep(10)
+
+    def _image_callback(self, msg):
+        with self.lock:
+            self.latest_image_data = msg.data
+
+        # 收到第一帧时，自动触发测试抓图
+        if not self.first_image_received:
+            self.first_image_received = True
+            logger.info("✅ 首帧图像已接收！正在执行自动测试抓图...")
+            threading.Thread(target=self._test_capture, args=(msg.data,), daemon=True).start()
+
+    def _test_capture(self, image_data):
+        """自动测试抓图：保存到 /tmp/ros_test_photo.jpg"""
+        try:
+            test_path = Path("/tmp/ros_test_photo.jpg")
+            with open(test_path, 'wb') as f:
+                f.write(image_data)
+            if test_path.exists() and test_path.stat().st_size > 0:
+                logger.info(f"✅ 自动测试抓图成功！已保存至 {test_path}")
+            else:
+                logger.error("❌ 自动测试抓图失败：文件为空或未生成")
+        except Exception as e:
+            logger.error(f"❌ 自动测试抓图异常: {e}")
+
+    def get_latest_image(self, timeout_sec=15):
+        start = time.time()
+        while time.time() - start < timeout_sec:
+            with self.lock:
+                if self.latest_image_data is not None:
+                    return self.latest_image_data
+            time.sleep(0.2)
+        return None
+
+    def stop(self):
+        self.running = False
+        if self.executor:
+            self.executor.shutdown()
+        if self.node:
+            self.node.destroy_node()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=2)
+
+
+# 全局图像订阅器实例
+ros_image_subscriber = None
+
+
+# ===================== 拍照并上传 =====================
+def take_and_upload_photo(action_id: int, robot_id: str):
+    try:
+        photo_dir = Path("/tmp/robot_photos")
+        photo_dir.mkdir(exist_ok=True)
+        photo_path = photo_dir / f"photo_{int(time.time())}_{action_id}.jpg"
+
+        logger.info(f"📸 开始抓取最新 ROS2 图像 (actionId={action_id})")
+
+        if ros_image_subscriber is None:
+            logger.error("❌ ROS2 图像订阅器未运行")
+            return False
+
+        image_data = ros_image_subscriber.get_latest_image(timeout_sec=15)
+
+        if image_data is None:
+            logger.error(f"❌ 抓图超时或无图像数据 (actionId={action_id})")
+            return False
+
+        with open(photo_path, 'wb') as f:
+            f.write(image_data)
+
+        time.sleep(2)
+
+        if not photo_path.exists() or photo_path.stat().st_size == 0:
+            logger.error(f"❌ 生成的照片为空 (actionId={action_id})")
+            return False
+
+        with open(photo_path, "rb") as f:
+            files = {"files": (photo_path.name, f, "image/jpeg")}
+            data = {
+                "robotId": robot_id,
+                "actionId": str(action_id)
+            }
+            response = requests.post(JAVA_SEND_PHOTO_URL, files=files, data=data, timeout=30)
+            if response.status_code == 200:
+                logger.info(f"✅ 照片上传成功 (actionId={action_id})")
+                photo_path.unlink(missing_ok=True)
+                return True
+            else:
+                logger.error(f"❌ 照片上传失败 (actionId={action_id}), status={response.status_code}, {response.text}")
+                return False
+
+    except Exception as e:
+        logger.error(f"❌ 拍照上传异常 (actionId={action_id}): {e}")
+        return False
+
+
+# 巡检过程中随机拍照 start
+# ===================== 巡检过程中随机拍照并上传 =====================
+def take_inspection_photo(task_id: int, robot_id: str):
+    try:
+        photo_dir = Path("/tmp/robot_photos")
+        photo_dir.mkdir(exist_ok=True)
+        photo_path = photo_dir / f"photo_{int(time.time())}.jpg"
+
+        logger.info(f"📸 开始抓取最新 ROS2 图像 (actionId={task_id})")
+
+        if ros_image_subscriber is None:
+            logger.error("❌ ROS2 图像订阅器未运行")
+            return False
+
+        image_data = ros_image_subscriber.get_latest_image(timeout_sec=15)
+
+        if image_data is None:
+            logger.error(f"❌ 抓图超时或无图像数据 (actionId={task_id})")
+            return False
+
+        with open(photo_path, 'wb') as f:
+            f.write(image_data)
+
+        time.sleep(2)
+
+        if not photo_path.exists() or photo_path.stat().st_size == 0:
+            logger.error(f"❌ 生成的照片为空 (actionId={task_id})")
+            return False
+
+        resp = requests.get("http://localhost:2333/current_pose", timeout=10)
+        if resp.status_code == 200:
+            result = resp.json()
+            if result.get("status") == "success":
+                 logger.info("✅ 已成功向底层发送指令成功!")
+            else:
+                logger.error(f"❌  已成功向底层发送指令失败:{result}!")
+        else:
+            logger.warning(f"⚠️ 底层取消导航返回非200: {resp.status_code} - {resp.text}")
+
+        with open(photo_path, "rb") as f:
+            files = {"files": (photo_path.name, f, "image/jpeg")}
+            data = {
+                "robotId": robot_id,
+                "taskId": str(task_id),
+                "location": json.dumps(resp.json().get("pose"))
+            }
+            response = requests.post(JAVA_INSPECTION_PHOTO_URL, files=files, data=data, timeout=30)
+            if response.status_code == 200:
+                logger.info(f"✅ 照片上传成功 (actionId={task_id})")
+                photo_path.unlink(missing_ok=True)
+                return True
+            else:
+                logger.error(f"❌ 照片上传失败 (taskId={task_id}), status={response.status_code}, {response.text}")
+                return False
+
+    except Exception as e:
+        logger.error(f"❌ 拍照上传异常 (taskId={task_id}): {e}")
+        return False
+
+
+def periodic_upload_worker(task_id: str, robot_id: str):
+    logger.info(f"📸 [后台线程] 启动周期性抓图上传 (Task ID: {task_id})")
+
+    # 只要事件是 set 状态，就一直循环
+    while upload_photo_event.is_set():
+        try:
+            success = take_inspection_photo(task_id=task_id, robot_id=robot_id)
+
+            if success:
+                logger.info(f"✅ [后台线程] 周期性抓图上传成功 (Task ID: {task_id})")
+            else:
+                logger.warning(f"⚠️ [后台线程] 周期性抓图上传失败或无图像数据")
+
+        except Exception as e:
+            logger.error(f"❌ [后台线程] 抓图上传发生异常: {e}")
+
+        # 2. 等待10秒
+        # 使用 wait 而不是 sleep，这样如果任务突然结束（事件被 clear），线程能更快响应退出
+        # 这里把10秒拆成10次1秒的循环，是为了能更灵敏地检测到停止信号
+        # 抓图间隔
+        for _ in range(5):
+            if not upload_photo_event.is_set():
+                break
+            time.sleep(1)
+
+    logger.info(f"🛑 [后台线程] 停止周期性抓图上传 (Task ID: {task_id})")
+
+
+#---------巡检过程中随机拍照----  end ----
+
+
+# ===================== 音频播放（全局 mixer，不销毁） =====================
+def play_audio_from_url(url):
+    """
+    下载音频并使用全局 pygame.mixer 播放
+    - mixer 在程序启动时已全局 init，此处不再 init/quit
+    - 使用播放锁防止多个语音消息并发抢占
+    - 带超时保护，防止坏文件导致死循环
+    """
+    if not url:
+        logger.error("❌ 播放失败：音频 URL 为空")
+        return
+
+    # 如果全局 mixer 没初始化成功（比如没装音频驱动），直接跳过
+    if not _mixer_initialized:
+        logger.error("❌ pygame.mixer 未初始化，无法播放音频")
+        return
+
+    # 同一时间只允许一个线程播放，其余排队等待
+    if not _audio_play_lock.acquire(blocking=False):
+        logger.warning("⚠️ 已有音频正在播放，跳过本次语音任务")
+        return
+
+    temp_filename = None
+    try:
+        logger.info(f"🔊 开始处理音频播放任务: {url}")
+
+        # 1. 下载音频到临时文件
+        with requests.get(url, stream=True, timeout=10) as r:
+            r.raise_for_status()
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp_file:
+                for chunk in r.iter_content(chunk_size=8192):
+                    tmp_file.write(chunk)
+                temp_filename = tmp_file.name
+
+        logger.info(f"✅ 音频下载完成: {temp_filename}，开始播放...")
+
+        # 2. 使用全局 mixer 播放（不再 init/quit）
+        pygame.mixer.music.load(temp_filename)
+        pygame.mixer.music.play()
+
+        # 3. 等待播放结束（带超时保护）
+        start_time = time.time()
+        while pygame.mixer.music.get_busy():
+            if time.time() - start_time > AUDIO_PLAY_TIMEOUT:
+                logger.warning(f"⏰ 音频播放超时（{AUDIO_PLAY_TIMEOUT}秒），强制停止")
+                pygame.mixer.music.stop()
+                break
+            time.sleep(0.5)
+
+        logger.info("✅ 音频播放结束")
+
+    except Exception as e:
+        logger.error(f"❌ 播放音频时发生异常: {e}")
+    finally:
+        # 4. 清理临时文件
+        if temp_filename and os.path.exists(temp_filename):
+            try:
+                os.remove(temp_filename)
+            except Exception as e:
+                logger.warning(f"⚠️ 清理临时音频文件失败: {e}")
+
+        # 5. 释放播放锁（⚠️ 不 quit mixer！全局共享）
+        _audio_play_lock.release()
+
+
+# ===================== 任务执行核心 =====================
+def dispatch_robot_tasks(task_points, taskId):
+    global current_task_event
+    global TASK_DISPATCH_LOCK
+
+
+    if not TASK_DISPATCH_LOCK.acquire(blocking=False):
+        logger.warning("⚠️ 有其他任务正在调度，拒绝并发执行，返回 409")
+        return
+
+    current_task_event.clear()  # 重置取消标志
+
+    logger.info(f"🚀 任务来了:--------> {task_points} ")
+
+    if not task_points:
+        logger.info("ℹ️ 无任务点，跳过调度")
+        return
+    try:
+        # ==================== 前置检查：等待机器人就绪 ====================
+        nav_state_url = ROBOT_NAV_STATE_URL
+        depth_status_url = ROBOT_DEPTH_STATUS_URL
+        check_interval = 30  # 每30秒请求一次
+        max_attempts = 12    # 最多请求12次
+
+        logger.info("🔍 开始前置检查：等待机器人就绪（nav_state + depth_obstacle_status）...")
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
+            logger.info(f"🔄 前置检查第 {attempt}/{max_attempts} 次请求...")
+
+            # 检查是否被取消
+            if current_task_event.is_set():
+                logger.info("🛑 前置检查期间任务被取消，退出")
+                return
+
+            # 并行请求两个接口
+            nav_ok = False
+            depth_ok = False
+
+            try:
+                nav_resp = requests.get(nav_state_url, timeout=10)
+                if nav_resp.status_code == 200:
+                    nav_data = nav_resp.json()
+                    is_busy = nav_data.get("is_busy", True)
+                    robot_state = nav_data.get("state")
+                    pending = nav_data.get("task_result") or {}
+                    if pending and pending.get("status") != "RUNNING" and not pending.get("acknowledged", True):
+                        report_pending_task_result(nav_data)
+                        nav_data = query_robot_nav_state() or nav_data
+                        robot_state = nav_data.get("state")
+                    nav_task_active = nav_data.get("nav_task_active", False)
+                    if robot_state in ("IDLE", "CHARGING", "ERROR") and not nav_task_active:
+                        nav_ok = True
+                        logger.info(f"✅ nav_state 检查通过: is_busy=False")
+                    else:
+                        logger.info(f"⏳ nav_state 未就绪: is_busy={is_busy}")
+                else:
+                    logger.info(f"⏳ nav_state 返回非200: {nav_resp}")
+            except Exception as e:
+                logger.info(f"⏳ nav_state 请求异常: {e}")
+
+            try:
+                depth_resp = requests.get(depth_status_url, timeout=10)
+                if depth_resp.status_code == 200:
+                    depth_data = depth_resp.json()
+                    status = depth_data.get("status", "")
+                    if status == "success":
+                        depth_ok = True
+                        logger.info(f"✅ depth_obstacle_status 检查通过: status=success")
+                    else:
+                        logger.info(f"⏳ depth_obstacle_status 未就绪: status={depth_data}")
+                else:
+                    logger.info(f"⏳ depth_obstacle_status 返回非200: {depth_resp}")
+            except Exception as e:
+                logger.info(f"⏳ depth_obstacle_status 请求异常: {e}")
+
+            # 两个条件都满足才继续
+            # if nav_ok and depth_ok:
+            if nav_ok :
+                logger.info("✅ 前置检查通过，两个接口均就绪，开始执行任务")
+                break
+
+            # 还有剩余次数，等待后重试
+            if attempt < max_attempts:
+                logger.info(f"⏳ 条件未全部满足，{check_interval} 秒后重试...")
+                # 使用 sleep 并定期检查取消标志
+                for _ in range(check_interval):
+                    if current_task_event.is_set():
+                        logger.info("🛑 前置检查等待期间任务被取消，退出")
+                        return
+                    time.sleep(1)
+        else:
+            # 达到最大尝试次数仍未满足条件
+            logger.error(f"❌ 前置检查失败：已请求 {max_attempts} 次，机器人仍未就绪，清除本次任务")
+            if taskId:
+                update_task_state(taskId, TASK_STATUS_FAILED, {"reason_code": "ROBOT_NOT_READY", "reason": "Robot did not enter an executable state before the readiness timeout."})
+            return
+
+        # ==================== 前置检查结束，继续正常任务流程 ====================
+
+        robot_id = get_robot_id()
+        if not robot_id:
+            logger.error("❌ 无法获取 robot_id，无法执行任务")
+            return
+
+        logger.info(f"🚀 开始调度 {len(task_points)} 个任务点")
+
+        if taskId:
+            update_task_state(taskId, 1)
+        else:
+            logger.warning("⚠️ 未找到 taskId，无法更新任务状态")
+
+        #---------随机拍照------------
+        logger.info("🚀 任务开始，启动后台周期性抓图...")
+        upload_photo_event.set()  # 设置标志位
+        photo_thread = threading.Thread(target=periodic_upload_worker, args=(taskId, robot_id), daemon=True)
+        photo_thread.start()
+        #--------------随机拍照 end---------------
+
+        for idx, point in enumerate(task_points, start=1):
+            # 🔴 检查是否被取消
+            if current_task_event.is_set():
+                logger.info("🛑 任务已被用户取消，停止执行后续点位")
+                if taskId:
+                    update_task_state(taskId, 3)  # 假设 3 表示“已取消”
+                return
+
+            logger.info(
+                f"🚀 ------------{idx}-----{len(task_points)} --------任务是什么 {point}-----------------------------")
+            pose = {
+                "x": point.get("x"),
+                "y": point.get("y"),
+                "theta": point.get("theta")
+            }
+            attempt_id = uuid.uuid4().hex
+            nav_data = {
+                "pose": pose,
+                "task_id": str(taskId) if taskId else None,
+                "task_point_index": idx,
+                "attempt_id": attempt_id,
+                "task_kind": "NAVIGATION",
+            }
+            point_name = point.get("pointName", f"point_{idx}")
+            logger.info(f"\n===== 执行第 {idx} 个任务点: {point_name} =====")
+            logger.info(f"📡 下发导航指令: {json.dumps(pose, indent=2)}")
+
+            try:
+                response = requests.post(ROBOT_NAV_URL, json=nav_data, timeout=30)
+                result = response.json() if response.status_code == 200 else {}
+                if response.status_code != 200 or result.get("status") != "success":
+                    failure = {
+                        "reason_code": result.get("error_code", "NAVIGATION_REQUEST_REJECTED"),
+                        "reason": result.get("error", response.text or "Navigation request rejected."),
+                        "task_point_index": idx,
+                    }
+                    logger.error(f"导航点下发失败: {failure}")
+                    if taskId:
+                        update_task_state(taskId, TASK_STATUS_FAILED, failure)
+                    return
+            except requests.RequestException as error:
+                try:
+                    requests.post(ROBOT_CANCEL_NAV_URL, json={}, timeout=10)
+                    canceled_result = wait_robot_arrive(attempt_id, max_wait_time=30)
+                    if canceled_result is not None:
+                        requests.post(ROBOT_ACK_TASK_RESULT_URL,
+                                      json={"attempt_id": attempt_id}, timeout=10)
+                except requests.RequestException as cancel_error:
+                    logger.warning(f"导航请求异常后取消失败: {cancel_error}")
+                failure = {
+                    "reason_code": "NAVIGATION_SERVICE_UNAVAILABLE",
+                    "reason": str(error),
+                    "task_point_index": idx,
+                }
+                if taskId:
+                    update_task_state(taskId, TASK_STATUS_FAILED, failure)
+                return
+
+            time.sleep(5)
+            task_result = wait_robot_arrive(attempt_id)
+            if task_result is None:
+                try:
+                    requests.post(ROBOT_CANCEL_NAV_URL, json={}, timeout=10)
+                    canceled_result = wait_robot_arrive(attempt_id, max_wait_time=30)
+                    if canceled_result is not None:
+                        requests.post(ROBOT_ACK_TASK_RESULT_URL,
+                                      json={"attempt_id": attempt_id}, timeout=10)
+                except requests.RequestException as error:
+                    logger.error(f"导航超时后取消失败 (attempt_id={attempt_id}): {error}")
+                failure = {
+                    "reason_code": "NAVIGATION_TIMEOUT",
+                    "reason": "Timed out waiting for the correlated navigation result.",
+                    "task_point_index": idx,
+                }
+                if taskId:
+                    update_task_state(taskId, TASK_STATUS_FAILED, failure)
+                return
+
+            if task_result.get("status") != "SUCCEEDED":
+                state_code = 3 if task_result.get("status") == "CANCELED" else TASK_STATUS_FAILED
+                if taskId:
+                    update_task_state(taskId, state_code, task_result if state_code == TASK_STATUS_FAILED else None)
+                requests.post(ROBOT_ACK_TASK_RESULT_URL, json={"attempt_id": attempt_id}, timeout=10)
+                return
+
+            try:
+                ack_response = requests.post(ROBOT_ACK_TASK_RESULT_URL,
+                                             json={"attempt_id": attempt_id}, timeout=10)
+                if ack_response.status_code != 200:
+                    logger.error(f"导航成功结果确认失败: attempt_id={attempt_id}")
+                    return
+            except requests.RequestException as error:
+                logger.error(f"导航成功结果确认异常: {error}")
+                return
+
+            exe_actions = point.get("exeAction", [])
+            for action_item in exe_actions:
+                # 🔴 再次检查取消（动作执行前）
+                if current_task_event.is_set():
+                    logger.info("🛑 任务在动作执行前被取消")
+                    if taskId:
+                        update_task_state(taskId, 3)
+                    return
+
+                action = action_item.get("action")
+                action_id = action_item.get("actionId")
+
+                # 拍照前看看要不要执行一下头部动作
+
+                move_x = action_item.get("x")
+                move_y = action_item.get("y")
+
+                if action == 1:
+                    if move_x is not None and move_y is not None:
+                        try:
+                            # 转换为整数（确保参数类型正确）
+                            move_x_int = int(move_x)
+                            move_y_int = int(move_y)
+                            logger.info(f"🦾 准备执行头部运动: x={move_x_int}, y={move_y_int}")
+
+                            # 发布头部位置指令
+                            publish_success = publish_head_position(move_x_int, move_y_int)
+
+                            if publish_success:
+                                logger.info(f"⌛ 等待 {HEAD_MOVE_DELAY} 秒让头部完成运动...")
+                                time.sleep(HEAD_MOVE_DELAY)
+                                logger.info("✅ 头部运动完成")
+                            else:
+                                logger.error("❌ 头部运动指令发布失败，跳过头部运动")
+
+                        except ValueError as e:
+                            logger.error(f"❌ 头部位置参数转换失败 - x:{move_x}, y:{move_y}: {e}")
+                        except Exception as e:
+                            logger.error(f"❌ 执行头部运动时发生异常: {e}")
+
+                    logger.info(f"📸 执行动作 [拍照并上传] (actionId={action_id})")
+                    time.sleep(1)
+                    take_and_upload_photo(action_id, robot_id)
+                    # 头部回正
+                    logger.info(f"📸 执行动作头部回正")
+
+                    v_center = GlobalConfig.v_total_travel
+                    h_center = GlobalConfig.h_total_travel
+
+                    if v_center == 0 and h_center == 0:
+                        logger.warning("⚠️ 全局行程变量为0，使用默认兜底值进行头部回正")
+                        v_center, h_center = 41200, 19440  # 或者你原本的默认逻辑
+
+                    publish_head_position(h_center, v_center)
+                elif action in (2, 3, 4, 5):
+                    logger.info(f"⏸️ 执行动作 [停留]")
+                    time.sleep(1)
+                else:
+                    logger.warning(f"⚠️ 未知 action 类型: {action}")
+
+            logger.info(f"✅ 第 {idx} 个任务点完成\n")
+
+        logger.info("🎉 所有任务点执行完毕")
+
+        if taskId:
+            update_task_state(taskId, 2)
+        else:
+            logger.warning("⚠️ 未找到 taskId，无法更新任务状态")
+
+    finally:
+        logger.info("🛑 停止后台周期性抓图...")
+        upload_photo_event.clear()
+        time.sleep(0.5)
+
+        logger.info("🛑 任务结束（或取消），停止后台周期性抓图...")
+        time.sleep(0.5)
+        TASK_DISPATCH_LOCK.release()
+        logger.info("🔓 任务调度锁已释放")
+
+    try:
+        with open(ROBOT_JSON_PATH, "r", encoding="utf-8") as f:
+            robot_data = json.load(f)
+            json_file_name = robot_data.get("jsonFileName")
+            if json_file_name:
+                logger.info("🔋 任务完成，启动回航充电流程...")
+                go_home_for_charging(json_file_name, task_id=taskId)
+                logger.info("⏳ 等待机器人回航充电（300秒）...")
+                time.sleep(60)
+            else:
+                logger.warning("⚠️ robot.json 中缺少 jsonFileName，跳过回航")
+
+    except Exception as e:
+        logger.error(f"❌ 读取 robot.json 失败，无法回航: {e}")
+
+
+# ===================== 更新任务状态 =====================
+def update_task_state(task_id: str, state: int, failure=None):
+    if not task_id:
+        logger.warning("⚠️ task_id 为空，跳过状态更新")
+        return False
+
+    try:
+        payload = {"taskId": task_id, "taskStatus": state}
+        if failure:
+            payload.update({
+                "failureCode": failure.get("reason_code"),
+                "failureReason": failure.get("reason"),
+                "taskPointIndex": failure.get("task_point_index"),
+            })
+        response = requests.post(
+            UPDATE_TASK_STATE_URL,
+            json=payload,
+            timeout=30
+        )
+        if response.status_code == 200:
+            logger.info(f"✅ 任务状态已更新: taskId={task_id}")
+            return True
+        else:
+            logger.error(f"❌ 更新任务状态失败 (taskId={task_id}): {response.status_code} - {response.text}")
+            return False
+    except Exception as e:
+        logger.error(f"❌ 更新任务状态异常 (taskId={task_id}): {e}")
+        return False
+
+
+# ===================== 机器人状态查询 =====================
+def query_robot_nav_state():
+    try:
+        response = requests.get(ROBOT_NAV_STATE_URL, timeout=10)
+        if response.status_code == 200:
+            nav_state = response.json()
+            logger.info(f"nav_state is {nav_state}")
+            is_busy = nav_state.get("is_busy", True)
+            state_desc = nav_state.get("state", "")
+            logger.info(f"📊 机器人导航状态：state={state_desc}，is_busy={is_busy}")
+            return nav_state
+        else:
+            logger.error(f"❌ 机器人状态查询失败，状态码：{response.status_code}")
+            return None
+    except Exception as e:
+        logger.error(f"❌ 机器人状态查询异常：{str(e)}")
+        return None
+
+
+def wait_robot_arrive(attempt_id, max_wait_time=600):
+    started_at = time.time()
+    terminal_states = {"SUCCEEDED", "FAILED", "CANCELED", "INTERRUPTED"}
+    while time.time() - started_at <= max_wait_time:
+        nav_state = query_robot_nav_state()
+        if nav_state is not None:
+            result = nav_state.get("task_result") or {}
+            if (result.get("attempt_id") == attempt_id and
+                    result.get("status") in terminal_states):
+                return result
+        time.sleep(NAV_STATE_QUERY_INTERVAL)
+    logger.error(f"等待导航终态超时 (attempt_id={attempt_id})")
+
+
+    return None
+# ===================== Java 任务转发 =====================
+def report_pending_task_result(nav_state=None):
+    nav_state = nav_state or query_robot_nav_state()
+    result = (nav_state or {}).get("task_result") or {}
+    if (not result or result.get("status") == "RUNNING" or
+            result.get("acknowledged", True)):
+        return False
+
+    status_map = {"SUCCEEDED": 2, "CANCELED": 3, "FAILED": TASK_STATUS_FAILED,
+                  "INTERRUPTED": TASK_STATUS_FAILED}
+    status = status_map.get(result.get("status"))
+    if status is None:
+        return False
+    task_id = result.get("task_id")
+    if task_id and not update_task_state(task_id, status, result if status == TASK_STATUS_FAILED else None):
+        return False
+
+    attempt_id = result.get("attempt_id")
+    try:
+        response = requests.post(ROBOT_ACK_TASK_RESULT_URL,
+                                 json={"attempt_id": attempt_id}, timeout=10)
+        return response.status_code == 200
+    except Exception as error:
+        logger.error(f"确认导航结果失败 (attempt_id={attempt_id}): {error}")
+        return False
+
+
+def retry_pending_task_results():
+    for _ in range(24):
+        nav_state = query_robot_nav_state()
+        result = (nav_state or {}).get("task_result") or {}
+        if result and result.get("status") != "RUNNING" and not result.get("acknowledged", True):
+            if report_pending_task_result(nav_state):
+                return
+        time.sleep(5)
+    logger.warning("仍有机器人任务结果未能向服务端补报")
+
+def send_client_task(client_data):
+    try:
+        java_response = requests.post(
+            JAVA_TASK_URL,
+            json=client_data,
+            timeout=30
+        )
+        logger.info(f"✅ 数据转发至Java接口成功，响应状态码：{java_response.status_code}")
+        java_response_data = java_response.json()
+        logger.info(f"📥 Java接口返回数据：\n{json.dumps(java_response_data, ensure_ascii=False, indent=2)}")
+        return java_response_data
+    except requests.exceptions.Timeout:
+        error_msg = "数据转发至Java接口超时（超过30秒）"
+        logger.error(f"❌ {error_msg}")
+        return {'success': False, 'message': 'Timeout', "code": 301}
+    except Exception as e:
+        error_msg = f"数据转发至Java接口失败或解析返回数据异常：{str(e)}"
+        logger.error(f"❌ {error_msg}")
+        return {'success': False, 'message': str(e), "code": 301}
+
+
+# ===================== Flask 接口 =====================
+
+@app.route('/convertPgmToPng', methods=['POST'])
+def convert_pgm_to_png_endpoint():
+    if not PGM_TARGET_DIR.exists():
+        return jsonify({
+            "code": -1,
+            "msg": "Directory not found",
+            "path": str(PGM_TARGET_DIR)
+        }), 404
+
+    if not PGM_TARGET_DIR.is_dir():
+        return jsonify({
+            "code": -1,
+            "msg": "Path is not a directory",
+            "path": str(PGM_TARGET_DIR)
+        }), 400
+
+    pgm_files = [
+        f for f in PGM_TARGET_DIR.iterdir()
+        if f.is_file() and f.suffix.lower() == '.pgm'
+    ]
+
+    if not pgm_files:
+        return jsonify({
+            "code": 0,
+            "msg": "No .pgm files found.",
+            "data": {
+                "converted_files": [],
+                "uploaded_jsons": [],
+                "total": 0,
+                "errors": []
+            }
+        })
+
+    logger.info(f"Found {len(pgm_files)} .pgm files. Starting conversion...")
+
+    robot_id = get_robot_id()
+    if not robot_id:
+        return jsonify({
+            "code": -1,
+            "msg": "robot_id not available. Check /home/user/robot.json",
+            "data": None
+        }), 500
+
+    converted_files = []
+    uploaded_jsons = []
+    errors = []
+
+    for pgm_file in pgm_files:
+        try:
+            png_name = convert_pgm_to_png(pgm_file)
+            converted_files.append(png_name)
+            logger.info(f"Converted: {pgm_file.name} → {png_name}")
+        except Exception as e:
+            error_msg = str(e)
+            errors.append({"file": pgm_file.name, "error": error_msg})
+            logger.error(f"Failed to convert {pgm_file.name}: {error_msg}")
+            continue
+
+        # 上传json
+        json_file = pgm_file.with_suffix('.json')
+        if not json_file.exists():
+            logger.warning(f"No corresponding .json file found for {pgm_file.name}")
+            continue
+
+        if upload_map_info(json_file, robot_id):
+            uploaded_jsons.append(json_file.name)
+        else:
+            errors.append({"file": json_file.name, "error": "Upload failed"})
+
+        #上传pgm
+        pgm_wj = pgm_file.with_suffix('.pgm')
+        if not pgm_wj.exists():
+            logger.warning(f"No corresponding .json file found for {pgm_wj.name}")
+            continue
+
+        if upload_map_info(pgm_wj, robot_id):
+            uploaded_jsons.append(pgm_wj.name)
+        else:
+            errors.append({"file": pgm_wj.name, "error": "Upload failed"})
+
+        #上传yaml
+        yaml_wj = pgm_file.with_suffix('.yaml')
+        if not yaml_wj.exists():
+            logger.warning(f"No corresponding .json file found for {yaml_wj.name}")
+            continue
+
+        if upload_map_info(yaml_wj, robot_id):
+            uploaded_jsons.append(yaml_wj.name)
+        else:
+            errors.append({"file": yaml_wj.name, "error": "Upload failed"})
+
+
+    result = {
+        "code": 200,
+        "msg": "Conversion and upload completed",
+        "data": {
+            "total_files": len(pgm_files),
+            "converted_count": len(converted_files),
+            "converted_files": converted_files,
+            "uploaded_jsons": uploaded_jsons,
+            "errors": errors
+        }
+    }
+
+    logger.info(
+        f"Process finished: {len(converted_files)} converted, "
+        f"{len(uploaded_jsons)} uploaded, {len(errors)} errors."
+    )
+    return jsonify(result)
+
+@app.route('/<path:filename>')
+def download_upgraded_file(filename):
+    safe_filename = secure_filename(filename)
+    if safe_filename != filename:
+        logger.warning(f"⚠️ 拒绝不安全的文件名请求: {filename}")
+        return jsonify({"code": -1, "msg": "Invalid filename"}), 400
+
+    file_path = UPGRADED_DIR / filename
+    if not file_path.is_file():
+        logger.error(f"❌ 请求的文件不存在或不是普通文件: {file_path}")
+        return jsonify({"code": -1, "msg": "File not found"}), 404
+
+    try:
+        return send_from_directory(UPGRADED_DIR, filename, as_attachment=True)
+    except Exception as e:
+        logger.error(f"❌ 发送文件失败 {filename}: {e}")
+        return jsonify({"code": -1, "msg": "Internal error"}), 500
+
+@app.route("/exeRobotTask", methods=["POST"])
+def exe_robot_task():
+    try:
+        client_data = request.get_json()
+        if not client_data:
+            return jsonify({"code": -1, "msg": "未接收到有效JSON数据"})
+
+        logger.info(f"✅ 接收客户端任务:\n{json.dumps(client_data, ensure_ascii=False, indent=2)}")
+
+        java_resp = send_client_task(client_data)
+
+        if not isinstance(java_resp, dict):
+            return jsonify({"code": -1, "msg": "Java 服务返回格式错误"})
+
+        if java_resp.get("code") != 200 or not java_resp.get("success"):
+            return jsonify({"code": -1, "msg": "Java 服务处理失败", "data": java_resp})
+
+        task_info = java_resp.get("data", {})
+        logger.info(f"✅ 接收服务端任务:\n{json.dumps(task_info, ensure_ascii=False, indent=2)}")
+
+        if not task_info:
+            return jsonify({"code": 0, "msg": "任务信息不存在!"})
+
+        json_file_name = task_info.get("jsonFileName")
+        if json_file_name:
+            try:
+                safe_update_robot_json({
+                    "jsonFileName": json_file_name
+                })
+            except Exception as e:
+                logger.error(f"❌ 写入 jsonFileName 失败: {e}")
+                return jsonify({"code": -1, "msg": f"写入 jsonFileName 失败: {e}"})
+        else:
+            logger.warning("⚠️ Java 返回的任务数据中未包含 jsonFileName，回航功能可能受限")
+
+        task_points = task_info.get("taskMxList", [])
+        taskId = task_info.get("taskId", "")
+
+        if not task_points:
+            return jsonify({"code": 0, "msg": "无任务点需要执行"})
+
+        threading.Thread(target=dispatch_robot_tasks, args=(task_points, taskId), daemon=True).start()
+
+        return jsonify({
+            "code": 0,
+            "msg": "任务已接收并开始执行",
+            "data": {"task_count": len(task_points)}
+        })
+
+    except Exception as e:
+        error_msg = f"任务处理异常: {str(e)}"
+        logger.error(f"❌ {error_msg}")
+        return jsonify({"code": -1, "msg": error_msg})
+
+@app.route("/stm32Upgrade", methods=["POST"])
+def send_stm32_upgrade():
+    try:
+        client_data = request.get_json()
+        if not client_data:
+            return jsonify({"code": -1, "msg": "未接收到有效JSON数据"})
+
+        logger.info(f"✅ 接收 STM32 升级请求:\n{json.dumps(client_data, ensure_ascii=False, indent=2)}")
+
+        file_name = client_data.get("fileName")
+        file_ver = client_data.get("fileVer")
+
+        if not file_name or not isinstance(file_name, str) or not file_name.strip():
+            return jsonify({"code": -1, "msg": "缺少有效的 fileName"})
+        if not file_ver or not isinstance(file_ver, str):
+            return jsonify({"code": -1, "msg": "缺少有效的 fileVer"})
+
+        upgrade_request = {
+            "version": file_ver,
+            "file": file_name,
+            "url": "/home/user/upgraded/"
+        }
+
+        if ROS2_AVAILABLE:
+            try:
+                node = rclpy.create_node('upgrade_publisher_temp')
+                publisher = node.create_publisher(String, '/upgrade_request', 10)
+                time.sleep(1)
+
+                msg = String()
+                msg.data = json.dumps(upgrade_request, ensure_ascii=False)
+                publisher.publish(msg)
+                time.sleep(1)
+                node.destroy_node()
+                logger.info(f"📤 已发布升级请求到 /upgrade_request: {msg.data}")
+            except Exception as e:
+                logger.error(f"❌ 发布 ROS2 升级请求失败: {e}")
+                return jsonify({"code": -1, "msg": f"ROS2 发布失败: {str(e)}"})
+        else:
+            logger.warning("⚠️ ROS2 不可用，无法发布升级请求")
+            return jsonify({"code": -1, "msg": "ROS2 未启用，无法发送升级请求"})
+
+        return jsonify({
+            "code": 0,
+            "msg": "升级请求已成功转发至 ROS2",
+            "data": upgrade_request
+        })
+
+    except Exception as e:
+        error_msg = f"STM32 升级处理异常: {str(e)}"
+        logger.error(f"❌ {error_msg}")
+        return jsonify({"code": -1, "msg": error_msg})
+
+@app.route("/optAedDev", methods=["POST"])
+def optAedDev():
+    try:
+        client_data = request.get_json()
+        if not client_data:
+            return jsonify({"code": -1, "msg": "未接收到有效JSON数据"})
+
+        logger.info(f"✅ 接收 操作aed 机仓指令:\n{json.dumps(client_data, ensure_ascii=False, indent=2)}")
+
+        # 提取指令（支持 cmd 或 data 字段，兼容不同传参方式）
+        cmd = client_data.get("cmd")
+        if not cmd or not isinstance(cmd, str):
+            return jsonify({"code": -1, "msg": "指令有误，必须提供有效的 cmd 字段（如 open/close）"})
+
+        # 验证指令合法性（仅允许 open/close，可根据需要扩展）
+        valid_cmds = {"open", "close"}
+        if cmd.lower() not in valid_cmds:
+            return jsonify({
+                "code": -1,
+                "msg": f"不支持的指令，仅允许：{', '.join(valid_cmds)}"
+            })
+        cmd = cmd.lower()  # 统一转为小写
+
+        # 构造与ROS2命令行完全一致的消息格式
+        # 格式：{"data": "open"} 或 {"data": "close"}
+        aed_payload = {
+            'data': cmd
+        }
+
+        if ROS2_AVAILABLE:
+            try:
+                # 创建临时 publisher（轻量、一次性）
+                node = rclpy.create_node('aed_cmd_temp')
+                publisher = node.create_publisher(String, '/aed_cmd', 10)
+
+                # 等待publisher建立连接
+                time.sleep(1)
+
+                msg = String()
+                msg.data = cmd
+                logger.info(f"---------------------------> {msg.data}")
+                publisher.publish(msg)
+                time.sleep(1)
+
+                logger.info(f"📤 已发布AED请求到 /aed_cmd: {msg.data} (指令: {cmd})")
+
+                # 清理资源
+                node.destroy_node()
+            except Exception as e:
+                logger.error(f"❌ 发布 ROS2 AED请求失败: {e}")
+                return jsonify({"code": -1, "msg": f"ROS2 发布失败: {str(e)}"})
+        else:
+            logger.warning("⚠️ ROS2 不可用，无法发布AED请求")
+            return jsonify({"code": -1, "msg": "ROS2 未启用，无法发送AED请求"})
+
+        return jsonify({
+            "code": 0,
+            "msg": f"AED请求已成功转发至 ROS2（指令：{cmd}）",
+            "data": aed_payload
+        })
+
+    except Exception as e:
+        error_msg = f"AED 处理异常: {str(e)}"
+        logger.error(f"❌ {error_msg}")
+        return jsonify({"code": -1, "msg": error_msg})
+
+@app.route("/cancel_navigation", methods=["POST"])
+def cancel_navigation():
+    global current_task_event
+
+    # 第一步：通知底层导航系统立即停止机器人
+    try:
+        resp = requests.post(ROBOT_CANCEL_NAV_URL, json={}, timeout=10)
+        if resp.status_code == 200:
+            result = resp.json()
+            if result.get("status") == "success":
+                logger.info("✅ 已成功向底层导航模块发送取消指令（机器人应已停止移动）")
+            else:
+                logger.warning(f"⚠️ 底层取消导航返回非success状态: {result}")
+        else:
+            logger.warning(f"⚠️ 底层取消导航返回非200状态码: {resp.status_code} - {resp.text}")
+    except Exception as e:
+        logger.error(f"❌ 调用底层取消导航接口失败: {e}")
+
+    # 第二步：设置任务取消标志，防止后续任务点继续执行
+    if not current_task_event.is_set():
+        current_task_event.set()
+        logger.info("🛑 已设置任务取消标志，后续任务点将不再执行")
+        return jsonify({
+            "code": 0,
+            "msg": "任务取消成功：机器人已停止，后续任务点已取消"
+        })
+    else:
+        logger.info("ℹ️ 任务取消标志已处于激活状态，无需重复操作")
+        return jsonify({
+            "code": 0,
+            "msg": "任务已在取消状态"
+        })
+
+
+# ===================== ROS2 Battery Monitor =====================
+
+JSON_FILE_PATH = "/home/user/robot.json"
+BATTERY_KEYS = {"status", "percentage", "voltage", "battery", "update_time", "charge_status"}
+
+
+class BatteryMonitor(Node):
+    def __init__(self):
+        super().__init__('battery_monitor_node')
+        self.json_path = JSON_FILE_PATH
+        self.last_percentage = -1.0
+
+        self.subscriber = self.create_subscription(
+            BatteryState,
+            "/battery_state",
+            self.battery_callback,
+            10
+        )
+        logger.info("🔋 ROS2 电池监控节点已启动，订阅 /battery_state 话题")
+
+    def _now_str(self):
+        from datetime import datetime
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _load_json_safely(self):
+        try:
+            robot_data = safe_read_robot_json()
+            return robot_data
+        except (json.JSONDecodeError, PermissionError, OSError) as e:
+            logger.error(f"读取 {self.json_path} 失败: {e}")
+            return {}
+
+    def _save_battery_only(self, battery_data):
+        safe_update_robot_json(battery_data)
+
+    def battery_callback(self, msg):
+        try:
+          #  logger.info(f"电量信息: {msg}")
+            percentage = round(msg.percentage, 0) if msg.percentage is not None else 0
+            voltage = round(msg.voltage, 2) if msg.voltage is not None else 0
+            current = round(msg.current, 2) if msg.current is not None else 0
+
+            # 2. 【核心逻辑】读取 robot.json 获取上一次的电量
+            time.sleep(1)  # 暂停 1 秒
+            last_voltage = None
+
+            try:
+                robot_data = safe_read_robot_json()
+                last_voltage = float(robot_data.get("voltage")) if "voltage" in robot_data else None
+            except Exception as e:
+                logger.warning(f"⚠️ 读取历史电量失败，将视为首次运行: {e}")
+
+            # 3. 对比并确定 charge_status (逻辑保持不变)
+            if last_voltage is not None:
+                if voltage > last_voltage:
+                    logger.info(f"⚡ 电量上升: {last_voltage}% -> {voltage}% | charge_status=1 (充电中)")
+                elif voltage < last_voltage:
+                    logger.debug(f"🔋 电量下降: {last_voltage}% -> {voltage}% | charge_status=0 (放电中)")
+                else:
+                    pass
+
+                 #   logger.info(f"ℹ️ charge_status 默认为不变")
+
+            # 更新 JSON 中的基础电池数据
+            battery_data = {
+                "status": "已连接",
+                "percentage": str(percentage),
+                "voltage": str(voltage),
+                "battery": str(current),
+                "update_time": self._now_str(),
+            }
+            self._save_battery_only(battery_data)
+
+            # logger.info(f"⚠️ 当前电量 ({percentage}%)！")
+
+            # 获取当前全局充电状态
+            current_charge_value = GlobalConfig.global_charge_state
+            # logger.info(f"⚠️ 当前充电状态为 ({current_charge_value})！")
+
+            # ===================== 核心区域开始 =====================
+
+            # 1. 超时检测逻辑 (放在最前面，独立于低电量判断，优先检查)
+            current_time = time.time()
+            time_since_last_return = current_time - GlobalConfig.last_return_home_timestamp
+
+            # 如果超过 180 (3分钟) 且 仍然没有进入充电状态(0)，并且确实已经发起过返航
+            if time_since_last_return > 180 and current_charge_value != 0 and GlobalConfig.last_return_home_timestamp != 0:
+                logger.warning(
+                    f"⚠️ 返航超时检测：已过去 {int(time_since_last_return)} 秒，仍未充电，重置计数器准备重试！")
+                GlobalConfig.LOW_BATTERY_COUNT = 0  # 重置计数，为下一次触发做准备
+                GlobalConfig.last_return_home_timestamp = 0  # 重置时间戳
+
+            # 2. 低电量判断与计数
+            if percentage < 10 and current_charge_value != 0 and percentage > 0:
+                GlobalConfig.LOW_BATTERY_COUNT += 1
+
+                # 3. 触发返航 (只在计数器刚好变成 1 时执行)
+                if GlobalConfig.LOW_BATTERY_COUNT == 1:
+                    logger.warning(f"⚠️ 电量低于10% ({percentage}%)，首次尝试回航充电！")
+
+                    json_file_name = None
+                    if ROBOT_JSON_PATH.exists():
+                        try:
+                            robot_data = safe_read_robot_json()
+                            json_file_name = robot_data.get("jsonFileName")
+                        except Exception as e:
+                            logger.error(f"读取 robot.json 失败: {e}")
+
+                    if json_file_name:
+                        # ✅ 记录返航发起的时间戳，用于后续的超时检测
+                        GlobalConfig.last_return_home_timestamp = current_time
+                        threading.Thread(
+                            target=go_home_for_charging,
+                            args=(json_file_name,),
+                            daemon=True
+                        ).start()
+                    else:
+                        logger.error("❌ robot.json 中无 jsonFileName，无法回航")
+            # ===================== 核心区域结束 =====================
+
+        except Exception as e:
+            logger.error(f"解析电池消息失败: {e}")
+            fallback = {
+                "status": "解析错误",
+                "percentage": "0",
+                "voltage": "0",
+                "battery": "0",
+                "update_time": self._now_str()
+            }
+            self._save_battery_only(fallback)
+
+# 尿床监控
+# ===================== ROS2 Bed Wetting Info Subscriber =====================
+class BedWettingSubscriber(Node):
+    def __init__(self):
+        super().__init__('bed_wetting_subscriber')
+        self.subscription = self.create_subscription(
+            String,
+            '/bed_wetting_info',
+            self.listener_callback,
+            10
+        )
+        logger.info("🛏️ 已订阅 /bed_wetting_info 话题")
+
+    def listener_callback(self, msg):
+        try:
+            payload = msg.data.strip()
+            logger.info(f"🔌 收到尿床的数据: {payload}")
+            if not payload:
+                logger.warning("⚠️ 收到空的 bed_wetting_info 消息")
+                return
+
+            data = json.loads(payload)
+            robot_id = get_robot_id()
+            if not robot_id:
+                logger.error("❌ 无法获取 robot_id，跳过上传尿湿数据")
+                return
+
+            data["robotId"] = robot_id
+
+            # 异步上传（避免阻塞 ROS2 回调线程）
+            threading.Thread(target=self._upload_bed_wet_data, args=(data,), daemon=True).start()
+
+        except json.JSONDecodeError as e:
+            logger.error(f"❌ 接收到的 bed_wetting_info 不是合法 JSON: {payload}, error: {e}")
+        except Exception as e:
+            logger.error(f"❌ 处理 bed_wetting_info 消息异常: {e}")
+
+    def _upload_bed_wet_data(self, data):
+        try:
+            response = requests.post(BED_WETTING_URL, json=data, timeout=15)
+            if response.status_code == 200:
+                logger.info(f"✅ 尿湿数据上传成功: {data}")
+            else:
+                logger.error(f"❌ 尿湿数据上传失败 (status={response.status_code}): {response.text}")
+        except Exception as e:
+            logger.error(f"❌ 尿湿数据上传异常: {e}")
+
+def start_ros2_bet_wet_monitor():
+    if not ROS2_AVAILABLE:
+        logger.warning("跳过启动 ROS2 尿床监控（依赖缺失）")
+        return
+
+    try:
+        monitor = BedWettingSubscriber()
+        logger.info("🔋 ROS2 尿床线程已启动")
+        rclpy.spin(monitor)
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        logger.error(f"ROS2 尿床线程已退出: {e}")
+    finally:
+        monitor.destroy_node()
+
+# ---------------------电池----------------------------------
+def start_ros2_battery_monitor():
+    if not ROS2_AVAILABLE:
+        logger.warning("跳过启动 ROS2 电池监控（依赖缺失）")
+        return
+
+    try:
+        monitor = BatteryMonitor()
+        logger.info("🔋 ROS2 电池监控线程已启动")
+        rclpy.spin(monitor)
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        logger.error(f"ROS2 电池监控线程异常退出: {e}")
+    finally:
+        monitor.destroy_node()
+
+# ===================== MQTT 客户端 =====================
+
+def on_mqtt_connect(client, userdata, flags, rc):
+    if rc == 0:
+        robot_id = get_robot_id()
+        if robot_id:
+            topic = f"{robot_id}_task"
+            client.subscribe(topic)
+            logger.info(f"🔌 MQTT 连接成功，订阅主题: {topic}")
+
+            voice_topic = f"{robot_id}_voice"
+            client.subscribe(voice_topic)
+            logger.info(f"🔊 MQTT 连接成功，订阅语音主题: {voice_topic}")
+
+            # 新增：订阅日志上传主题
+            log_topic = f"{robot_id}_log"
+            client.subscribe(log_topic)
+            logger.info(f"📤 MQTT 连接成功，订阅日志上传主题: {log_topic}")
+
+        else:
+            logger.error("❌ 无法获取 robot_id，MQTT 无法订阅任务主题")
+    else:
+        logger.error(f"❌ MQTT 连接失败，返回码: {rc}")
+
+def on_mqtt_message(client, userdata, msg):
+    """
+    MQTT 消息回调函数
+    """
+    try:
+        payload = msg.payload.decode('utf-8')
+        logger.info(f"📥 收到 MQTT 任务消息: {payload}")
+
+        # 语音消息单独处理，不经过任务队列
+        if msg.topic.endswith("_voice"):
+            try:
+                data = json.loads(payload)
+                voice_url = data.get("voice")
+                if voice_url:
+                    threading.Thread(target=play_audio_from_url, args=(voice_url,), daemon=True).start()
+                else:
+                    logger.warning("⚠️ 语音消息中未找到 'voice' 字段")
+            except json.JSONDecodeError:
+                logger.error("❌ 语音消息 JSON 解析失败")
+            return  # 语音消息处理完就返回，不入队
+
+        # 新增：日志上传主题单独处理
+        if msg.topic.endswith("_log"):
+            try:
+                data = json.loads(payload)
+                # 默认上传今天的日志（不删除）
+                logger.info(f"📤 收到日志上传指令，上传今天的日志")
+                threading.Thread(target=upload_today_log, daemon=True).start()
+                return  # 日志上传指令处理完就返回，不入队
+            except json.JSONDecodeError:
+                logger.error("❌ 日志上传指令 JSON 解析失败")
+                return
+
+        # 非语音消息才放入任务队列
+        mqtt_task_queue.put(payload)
+
+    except Exception as e:
+        logger.error(f"❌ MQTT 消息入队异常: {e}")
+
+# 同步当天日志
+def upload_today_log():
+    """
+    上传今天的日志文件到服务器，上传后不删除
+    """
+    try:
+        today_str = time.strftime("%Y%m%d", time.localtime(time.time()))
+        logger.info(f"-----------log---------->{today_str}")
+
+        # 检查日志目录是否存在
+        if not LOG_DIR.exists():
+            logger.info(f"ℹ️ 日志目录不存在，跳过上传: {LOG_DIR}")
+            return False
+
+        # 直接构造今天的日志文件名
+        today_log_file = LOG_DIR / f"tauri_ros_service_{today_str}.log"
+
+        # 检查今天的日志文件是否存在
+        if not today_log_file.exists():
+            logger.info(f"ℹ️ 今天的日志文件不存在: {today_log_file.name}")
+            return False
+
+        # 检查文件是否为空
+        if today_log_file.stat().st_size == 0:
+            logger.warning(f"⚠️ 今天的日志文件为空，跳过上传: {today_log_file.name}")
+            return False
+
+        # 获取 robot_id
+        robot_id = get_robot_id()
+        if not robot_id:
+            logger.error("❌ 无法获取 robot_id，跳过日志上传")
+            return False
+
+        logger.info(f"📤 开始上传今天的日志文件: {today_log_file.name} (大小: {today_log_file.stat().st_size} 字节)")
+
+        # 上传日志文件
+        with open(today_log_file, "rb") as f:
+            files = {"files": (today_log_file.name, f, "text/plain")}
+            data = {"robotId": robot_id}
+            response = requests.post(LOG_UPLOAD_URL, files=files, data=data, timeout=300)
+
+        if response.status_code == 200:
+            result = response.json()
+            if result.get("code") == 200 or result.get("success"):
+                logger.info(f"✅ 今天的日志上传成功: {today_log_file.name}（本地文件保留）")
+                return True
+            else:
+                logger.error(f"❌ 今天的日志上传失败: {today_log_file.name}, 响应: {result}")
+                return False
+        else:
+            logger.error(f"❌ 今天的日志上传失败: {today_log_file.name}, 状态码: {response.status_code}, 响应: {response.text}")
+            return False
+
+    except Exception as e:
+        logger.error(f"❌ 上传今天的日志异常: {e}")
+        return False
+
+def mqtt_task_dispatcher():
+    """
+    后台调度线程：负责从队列中取出消息并分发执行。
+    """
+    logger.info("mqtt 的定时任务开始启用!")
+    while True:
+        try:
+            payload = mqtt_task_queue.get()
+            task_data = json.loads(payload)
+
+            # --- 消息分拣逻辑 ---
+            task_points = task_data.get("taskMxList", [])
+            json_file_name = task_data.get("jsonFileName")  # 提取 jsonFileName
+
+            # 情况 A：包含导航点，执行导航任务
+            if task_points:
+                logger.info(f"🚀 从队列取出新导航任务，启动独立线程执行...")
+                threading.Thread(target=dispatch_robot_tasks, args=(task_points, task_data.get("taskId", '')),
+                                 daemon=True).start()
+
+            # --- 新增：情况 C：包含 jsonFileName，更新本地配置 ---
+            elif json_file_name:
+                safe_update_robot_json({"jsonFileName": json_file_name})
+                logger.info(f"💾 (MQTT) 成功写入 jsonFileName: {json_file_name}")
+
+            # 情况 D：无法识别的任务
+            else:
+                logger.warning(f"⚠️ 收到无法识别的 MQTT 任务: {payload}")
+
+        except Exception as e:
+            logger.error(f"❌ 任务调度执行异常: {e}")
+        finally:
+            mqtt_task_queue.task_done()
+
+def start_mqtt_client_with_reconnect():
+    def run_mqtt():
+        while True:
+            robot_id = get_robot_id()
+            if not robot_id:
+                logger.warning("⚠️ 无 robot_id，跳过本次 MQTT 连接尝试")
+                time.sleep(10)
+                continue
+
+            client = mqtt.Client(client_id=MQTT_CLIENT_ID)
+            client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+            client.on_connect = on_mqtt_connect
+            client.on_message = on_mqtt_message
+
+            try:
+                logger.info(f"📡 尝试连接 MQTT 服务器 {MQTT_BROKER}:{MQTT_PORT} ...")
+                client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
+                logger.info("✅ MQTT 连接成功，进入消息循环")
+                client.loop_forever()
+            except Exception as e:
+                logger.error(f"❌ MQTT 连接失败: {e}，10 秒后重试...")
+                client.disconnect()
+                time.sleep(10)
+            finally:
+                client.disconnect()
+
+    mqtt_thread = threading.Thread(target=run_mqtt, daemon=True)
+    mqtt_thread.start()
+    return mqtt_thread
+
+# ===================== 主程序 =====================
+ros_battery_thread = None
+mqtt_thread = None
+ros_image_subscriber = None
+ros_bed_wetting_subscriber = None
+
+def signal_handler(sig, frame):
+    """收到退出信号时，清理所有资源"""
+    logger.info("🛑 收到中断信号，正在关闭服务...")
+
+    # 停止图像订阅器
+    global ros_image_subscriber
+    if ros_image_subscriber:
+        ros_image_subscriber.stop()
+
+    # 🔊 销毁全局 pygame.mixer
+    quit_global_mixer()
+
+    # 关闭 ROS2
+    if ROS2_AVAILABLE:
+        rclpy.shutdown()
+
+    logger.info("🛑 服务已关闭")
+    sys.exit(0)
+
+# ===================== 轮询读取头部状态 =====================
+def poll_head_state(max_attempts=10, interval_sec=60):
+    logger.info(f"⏳ 开始轮询 /head_state（最多 {max_attempts} 次，间隔 {interval_sec}s）...")
+    for attempt in range(1, max_attempts + 1):
+        logger.info(f"📡 第 {attempt} 次尝试读取 /head_state...")
+        reader = HeadStateSubscriber()
+        if reader.subscribe_once():
+            logger.info("✅ 成功获取头部状态，轮询结束。")
+            return
+        if attempt < max_attempts:
+            logger.info(f"⚠️ 第 {attempt} 次失败，{interval_sec} 秒后重试...")
+            time.sleep(interval_sec)
+    logger.warning("❌ 轮询失败，使用默认行程值 (0, 0)")
+
+# ===================== 日志上传函数 =====================
+def upload_yesterday_log():
+    """
+    扫描日志文件夹内的所有日志文件（排除今天的），逐个上传到服务器
+    日志文件名格式：tauri_ros_service_YYYYMMDD.log
+    """
+    try:
+        # 获取今天的日期字符串，用于排除今天的日志
+        today_str = time.strftime("%Y%m%d", time.localtime(time.time()))
+
+        logger.info(f"-----------log---------->{today_str}")
+
+        # 检查日志目录是否存在
+        if not LOG_DIR.exists():
+            logger.info(f"ℹ️ 日志目录不存在，跳过上传: {LOG_DIR}")
+            return False
+
+        # 扫描目录下所有 .log 文件
+        log_files = list(LOG_DIR.glob("tauri_ros_service_*.log"))
+
+        if not log_files:
+            logger.info(f"ℹ️ 日志目录中没有找到日志文件: {LOG_DIR}")
+            return False
+
+        # 过滤掉今天的日志文件
+        log_files_to_upload = [
+            f for f in log_files
+            if today_str not in f.name
+        ]
+
+        if not log_files_to_upload:
+            logger.info(f"ℹ️ 没有需要上传的历史日志文件（今天的日志不处理）")
+            return False
+
+        # 获取 robot_id
+        robot_id = get_robot_id()
+        if not robot_id:
+            logger.error("❌ 无法获取 robot_id，跳过日志上传")
+            return False
+
+        logger.info(f"📤 发现 {len(log_files_to_upload)} 个历史日志文件需要上传")
+
+        upload_success_count = 0
+        upload_fail_count = 0
+
+        # 逐个上传日志文件
+        for log_file in log_files_to_upload:
+            try:
+                # 检查文件是否为空
+                if log_file.stat().st_size == 0:
+                    logger.warning(f"⚠️ 日志文件为空，跳过上传并删除: {log_file}")
+                    try:
+                        log_file.unlink()
+                        logger.info(f"🗑️ 已删除空日志文件: {log_file.name}")
+                    except Exception as e:
+                        logger.warning(f"⚠️ 删除空日志文件失败: {e}")
+                    continue
+
+                logger.info(f"📤 开始上传日志文件: {log_file.name} (大小: {log_file.stat().st_size} 字节)")
+
+                # 上传日志文件
+                with open(log_file, "rb") as f:
+                    files = {"files": (log_file.name, f, "text/plain")}
+                    data = {"robotId": robot_id}
+                    response = requests.post(LOG_UPLOAD_URL, files=files, data=data, timeout=300)
+
+                if response.status_code == 200:
+                    result = response.json()
+                    if result.get("code") == 200 or result.get("success"):
+                        logger.info(f"✅ 日志上传成功: {log_file.name}")
+                        # 上传成功后删除日志文件
+                        try:
+                            log_file.unlink()
+                            logger.info(f"🗑️ 已删除本地日志文件: {log_file.name}")
+                        except Exception as e:
+                            logger.warning(f"⚠️ 删除日志文件失败: {e}")
+                        upload_success_count += 1
+                    else:
+                        logger.error(f"❌ 日志上传失败: {log_file.name}, 响应: {result}")
+                        upload_fail_count += 1
+                else:
+                    logger.error(
+                        f"❌ 日志上传失败: {log_file.name}, 状态码: {response.status_code}, 响应: {response.text}")
+                    upload_fail_count += 1
+
+            except Exception as e:
+                logger.error(f"❌ 上传日志文件 {log_file.name} 异常: {e}")
+                upload_fail_count += 1
+
+        # 汇总上传结果
+        logger.info(f"📊 日志上传完成：成功 {upload_success_count} 个，失败 {upload_fail_count} 个")
+
+        # 如果全部上传成功返回 True，否则返回 False
+        return upload_fail_count == 0 and upload_success_count > 0
+
+    except Exception as e:
+        logger.error(f"❌ 上传历史日志异常: {e}")
+        return False
+
+
+#发送 {"cmd": "upload_log"} → 上传今天的日志
+if __name__ == "__main__":
+
+    if not ROBOT_JSON_PATH.exists():
+        logger.critical("❌ robot.json 不存在，服务拒绝启动")
+        sys.exit(1)
+
+    time.sleep(30)
+
+    # 上传前一天的日志
+    log_upload_thread = threading.Thread(target=upload_yesterday_log,daemon=True,name="log-upload-thread")
+    log_upload_thread.start()
+    logger.info("🚀 日志上传线程已启动")
+
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+    # ✅ 全局只初始化一次 rclpy
+    if ROS2_AVAILABLE:
+        rclpy.init()
+        logger.info("✅ rclpy 已全局初始化（仅一次）")
+
+
+        # --- 新增：延迟并轮询读取头部状态 ---
+        def delayed_poll():
+            time.sleep(30)
+            poll_head_state(max_attempts=10, interval_sec=60)
+
+        poll_thread = threading.Thread(target=delayed_poll, daemon=True)
+        poll_thread.start()
+        logger.info("🚀 已启动头部状态轮询线程")
+
+    # ========== 🔊 全局初始化 pygame.mixer（仅一次） ==========
+    init_global_mixer()
+
+    # 启动电池监控
+    ros_battery_monitor = None
+    ros_battery_executor = None
+
+    if ROS2_AVAILABLE:
+        try:
+            ros_battery_monitor = BatteryMonitor()
+            ros_battery_executor = rclpy.executors.SingleThreadedExecutor()
+            ros_battery_executor.add_node(ros_battery_monitor)
+            ros_battery_thread = threading.Thread(
+                target=ros_battery_executor.spin,
+                daemon=True
+            )
+            ros_battery_thread.start()
+            logger.info("🔋 ROS2 电池监控已启动（独立 executor）")
+            time.sleep(5)
+        except Exception as e:
+            logger.error(f"❌ 启动电池监控失败: {e}")
+
+    # 启动持久化图像订阅器
+    if ROS2_AVAILABLE:
+        ros_image_subscriber = ImageSubscriber()
+        ros_image_subscriber.start()
+        time.sleep(3)
+    else:
+        logger.info("📸 ROS2 图像订阅器未启用（ROS2 不可用）")
+
+    # 启动尿湿信息订阅器
+    if ROS2_AVAILABLE:
+        try:
+            ros_bed_wetting_subscriber = BedWettingSubscriber()
+            bed_wetting_executor = rclpy.executors.SingleThreadedExecutor()
+            bed_wetting_executor.add_node(ros_bed_wetting_subscriber)
+            bed_wetting_thread = threading.Thread(
+                target=bed_wetting_executor.spin,
+                daemon=True
+            )
+            bed_wetting_thread.start()
+            logger.info("🛏️ ROS2 尿湿信息订阅器已启动（独立 executor）")
+            time.sleep(5)
+        except Exception as e:
+            logger.error(f"❌ 启动尿湿订阅器失败: {e}")
+
+    # 启动 Alarm State 订阅器
+    if ROS2_AVAILABLE:
+        try:
+            alarm_state_subscriber = AlarmStateSubscriber()
+            alarm_state_executor = rclpy.executors.SingleThreadedExecutor()
+            alarm_state_executor.add_node(alarm_state_subscriber)
+            alarm_state_thread = threading.Thread(
+                target=alarm_state_executor.spin,
+                daemon=True
+            )
+            alarm_state_thread.start()
+            logger.info("🚨 ROS2 Alarm State 订阅器已启动（独立 executor）")
+            time.sleep(5)
+        except Exception as e:
+            logger.error(f"❌ 启动 Alarm State 订阅器失败: {e}")
+
+    logger.info("⏳ 等待 ROS 2 网络发现机制建立连接 (5 秒)...")
+    time.sleep(5)
+
+    # 启动 MQTT
+    mqtt_thread = start_mqtt_client_with_reconnect()
+
+    # 创建一个后台线程来运行任务调度器，使其与主程序并行工作
+    mqtt_dispatcher_thread = threading.Thread(target=mqtt_task_dispatcher, daemon=True)
+    mqtt_dispatcher_thread.start()
+    result_recovery_thread = threading.Thread(target=retry_pending_task_results, daemon=True)
+    result_recovery_thread.start()
+
+    logger.info("=" * 50)
+    logger.info("🚀 机器人 + PGM 转换 + 地图上传 + 电池监控 + MQTT 任务 服务启动成功！")
+    logger.info(f"📡 服务地址：http://{SERVER_HOST}:{SERVER_PORT}")
+    logger.info(f"🔗 机器人接口：POST /exeRobotTask")
+    logger.info(f"🔗 PGM 转换 & 上传接口：GET /convertPgmToPng")
+    logger.info(f"📁 PGM 目录：{PGM_TARGET_DIR}")
+    logger.info(f"🤖 robot.json 路径：{ROBOT_JSON_PATH}")
+    if ROS2_AVAILABLE:
+        logger.info("🔋 电池监控：已启用（监听 /battery_state），仅更新电池字段")
+        logger.info("📸 图像订阅：已启用（持久化订阅压缩图像）")
+    else:
+        logger.info("⚠️ 电池监控和图像订阅：未启用（ROS2 不可用）")
+    logger.info(f"🔊 音频播放：pygame.mixer 全局模式（已初始化，不销毁）")
+    logger.info("=" * 50)
+
+    try:
+        app.run(host=SERVER_HOST, port=SERVER_PORT, debug=False, use_reloader=False)
+    finally:
+        if ros_image_subscriber:
+            ros_image_subscriber.stop()
+        # 🔊 确保退出时销毁全局 mixer
+        quit_global_mixer()
+        if ROS2_AVAILABLE:
+            rclpy.shutdown()
+
+        logger.info("🛑 服务已关闭")

@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>机器人手部控制测试</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: #0b1120;
+      color: #e5e7eb;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; }
+    main { max-width: 980px; margin: auto; }
+    h1 { margin: 0 0 6px; font-size: 28px; }
+    h2 { margin: 0 0 16px; font-size: 18px; }
+    p { margin: 0 0 20px; color: #94a3b8; }
+    section {
+      margin: 16px 0;
+      padding: 20px;
+      border: 1px solid #25304a;
+      border-radius: 14px;
+      background: #111827;
+      box-shadow: 0 10px 30px #0004;
+    }
+    .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+    .connection { grid-template-columns: 1fr auto; align-items: end; }
+    label { display: grid; gap: 7px; color: #cbd5e1; font-size: 14px; }
+    input, select, button {
+      min-height: 42px;
+      border: 1px solid #34415e;
+      border-radius: 8px;
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 9px 11px;
+      font: inherit;
+    }
+    input:focus, select:focus, button:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+    button { cursor: pointer; font-weight: 650; transition: .15s ease; }
+    button:hover:not(:disabled) { border-color: #38bdf8; transform: translateY(-1px); }
+    button:disabled { cursor: not-allowed; opacity: .42; }
+    .primary { background: #0369a1; border-color: #0ea5e9; }
+    .danger { background: #991b1b; border-color: #ef4444; }
+    .status { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 14px; }
+    .status::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: #ef4444; }
+    .status.connected::before { background: #22c55e; box-shadow: 0 0 10px #22c55e; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    .actions button { min-width: 110px; }
+    .joints { display: grid; gap: 10px; }
+    .joint {
+      display: grid;
+      grid-template-columns: 92px 1fr 76px;
+      align-items: center;
+      gap: 12px;
+    }
+    .joint label { display: block; }
+    .joint input[type="range"] { width: 100%; padding: 0; border: 0; accent-color: #38bdf8; }
+    .joint output { text-align: right; color: #7dd3fc; font-variant-numeric: tabular-nums; }
+    .hint { margin-top: 12px; font-size: 13px; color: #94a3b8; }
+    pre {
+      min-height: 160px;
+      max-height: 320px;
+      overflow: auto;
+      margin: 0;
+      padding: 14px;
+      border-radius: 8px;
+      background: #020617;
+      color: #a7f3d0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 12px;
+    }
+    @media (max-width: 720px) {
+      body { padding: 12px; }
+      .grid, .connection { grid-template-columns: 1fr 1fr; }
+      .connection label { grid-column: 1 / -1; }
+      .joint { grid-template-columns: 76px 1fr 64px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>机器人手部控制测试</h1>
+  <p>通过 rosbridge 发布 HandAction JSON 指令。调整滑块不会自动发送。</p>
+
+  <section>
+    <h2>连接</h2>
+    <div class="grid connection">
+      <label>rosbridge WebSocket
+        <input id="url" type="url" spellcheck="false">
+      </label>
+      <button id="connect" class="primary">连接</button>
+    </div>
+    <div id="status" class="status">未连接</div>
+  </section>
+
+  <section>
+    <h2>基本设置</h2>
+    <div class="grid">
+      <label>手
+        <select id="hand">
+          <option value="0">左手</option>
+          <option value="1">右手</option>
+        </select>
+      </label>
+      <label>速度
+        <input id="speed" type="number" min="1" max="3000" value="2500">
+      </label>
+      <label>Pose 持续时间（秒）
+        <input id="duration" type="number" min="0.05" max="30" step="0.05" value="0.7">
+      </label>
+    </div>
+    <div class="actions">
+      <button class="motion" data-preset="open" disabled>张开 open</button>
+      <button class="motion" data-preset="fist" disabled>握拳 fist</button>
+      <button class="motion" data-preset="ok" disabled>OK 手势</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>挥手</h2>
+    <div class="grid">
+      <label>摆动轴
+        <select id="wave-axis">
+          <option value="up">up</option>
+          <option value="down" selected>down</option>
+        </select>
+      </label>
+      <label>位置幅度
+        <input id="wave-position" type="number" min="0" max="400" value="200">
+      </label>
+      <label>周期（秒）
+        <input id="period" type="number" min="0.1" max="30" step="0.1" value="0.8">
+      </label>
+      <label>次数
+        <input id="cycles" type="number" min="1" max="255" value="2">
+      </label>
+    </div>
+    <div class="actions">
+      <button id="wave" class="motion primary" disabled>开始 wave</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>8 关节舵机位置</h2>
+    <div class="joints">
+      <div class="joint"><label for="joint-0">小指</label><input id="joint-0" class="joint-slider" type="range" step="1"><output for="joint-0">0</output></div>
+      <div class="joint"><label for="joint-1">无名指</label><input id="joint-1" class="joint-slider" type="range" step="1"><output for="joint-1">0</output></div>
+      <div class="joint"><label for="joint-2">中指</label><input id="joint-2" class="joint-slider" type="range" step="1"><output for="joint-2">0</output></div>
+      <div class="joint"><label for="joint-3">食指</label><input id="joint-3" class="joint-slider" type="range" step="1"><output for="joint-3">0</output></div>
+      <div class="joint"><label for="joint-4">拇指</label><input id="joint-4" class="joint-slider" type="range" step="1"><output for="joint-4">0</output></div>
+      <div class="joint"><label for="joint-5">掌弯</label><input id="joint-5" class="joint-slider" type="range" step="1"><output for="joint-5">0</output></div>
+      <div class="joint"><label for="joint-6">腕上下</label><input id="joint-6" class="joint-slider" type="range" step="1"><output for="joint-6">0</output></div>
+      <div class="joint"><label for="joint-7">腕侧摆</label><input id="joint-7" class="joint-slider" type="range" step="1"><output for="joint-7">0</output></div>
+    </div>
+    <div class="hint">范围来自 hand_action_server.cpp；服务端仍会再次执行限位保护。</div>
+    <div class="actions">
+      <button id="pose" class="motion primary" disabled>发送 Pose</button>
+      <button id="reset">恢复张开位置</button>
+      <button id="cancel" class="motion danger" disabled>停止当前手</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>通信日志</h2>
+    <pre id="log" aria-live="polite"></pre>
+  </section>
+</main>
+
+<script>
+  "use strict";
+
+  const GOAL = "/hand_action_cmd/goal";
+  const FEEDBACK = "/hand_action_cmd/feedback";
+  const RESULT = "/hand_action_cmd/result";
+  const limits = {
+    0: [[700,2000,700],[700,2800,700],[700,3400,700],[700,3000,700],[700,2200,700],[700,1500,700],[1600,2400,2000],[1600,2400,2000]],
+    1: [[2400,3400,3400],[700,2800,700],[700,3400,700],[1100,3400,3400],[1900,3400,3400],[700,1500,700],[1600,2400,2000],[1600,2400,2000]],
+  };
+
+  const byId = id => document.getElementById(id);
+  const sliders = [...document.querySelectorAll(".joint-slider")];
+  const motionButtons = [...document.querySelectorAll(".motion")];
+  const status = byId("status");
+  const logBox = byId("log");
+  let socket = null;
+
+  byId("url").value = `ws://${location.hostname || "localhost"}:9090`;
+
+  function log(kind, value) {
+    const time = new Date().toLocaleTimeString();
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    logBox.textContent += `[${time}] ${kind} ${text}\n`;
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  function setConnected(connected) {
+    status.textContent = connected ? "已连接" : "未连接";
+    status.classList.toggle("connected", connected);
+    motionButtons.forEach(button => button.disabled = !connected);
+    byId("connect").textContent = connected ? "断开" : "连接";
+  }
+
+  function sendFrame(frame) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      log("错误", "rosbridge 未连接");
+      return false;
+    }
+    socket.send(JSON.stringify(frame));
+    return true;
+  }
+
+  function connect() {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.close();
+      return;
+    }
+
+    let url;
+    try {
+      url = new URL(byId("url").value.trim());
+      if (url.protocol !== "ws:" && url.protocol !== "wss:") throw new Error("仅支持 ws:// 或 wss://");
+    } catch (error) {
+      log("错误", `无效地址：${error.message}`);
+      return;
+    }
+
+    byId("connect").disabled = true;
+    socket = new WebSocket(url);
+    socket.addEventListener("open", () => {
+      byId("connect").disabled = false;
+      setConnected(true);
+      log("连接", url.href);
+      sendFrame({op: "advertise", topic: GOAL, type: "std_msgs/msg/String"});
+      for (const topic of [FEEDBACK, RESULT]) {
+        sendFrame({op: "subscribe", topic, type: "std_msgs/msg/String"});
+      }
+    });
+    socket.addEventListener("message", event => {
+      try {
+        const frame = JSON.parse(event.data);
+        if (frame.op !== "publish" || !frame.msg) return;
+        let data = frame.msg.data;
+        try { data = JSON.parse(data); } catch (_) { /* Keep non-JSON data readable. */ }
+        log(frame.topic, data);
+      } catch (error) {
+        log("解析错误", error.message);
+      }
+    });
+    socket.addEventListener("error", () => log("错误", "WebSocket 连接失败"));
+    socket.addEventListener("close", () => {
+      byId("connect").disabled = false;
+      setConnected(false);
+      log("连接", "已断开");
+      socket = null;
+    });
+  }
+
+  function commonGoal(name) {
+    return {
+      hand_side: Number(byId("hand").value),
+      name,
+      speed: Number(byId("speed").value),
+    };
+  }
+
+  function publish(command) {
+    if (sendFrame({op: "publish", topic: GOAL, msg: {data: JSON.stringify(command)}})) {
+      log("发送", command);
+    }
+  }
+
+  function resetSliders() {
+    const handLimits = limits[byId("hand").value];
+    sliders.forEach((slider, index) => {
+      const [min, max, open] = handLimits[index];
+      slider.min = min;
+      slider.max = max;
+      slider.value = open;
+      slider.nextElementSibling.value = open;
+    });
+  }
+
+  byId("connect").addEventListener("click", connect);
+  byId("hand").addEventListener("change", resetSliders);
+  byId("reset").addEventListener("click", resetSliders);
+  sliders.forEach(slider => slider.addEventListener("input", () => {
+    slider.nextElementSibling.value = slider.value;
+  }));
+  document.querySelectorAll("[data-preset]").forEach(button => {
+    button.addEventListener("click", () => publish(commonGoal(button.dataset.preset)));
+  });
+  byId("wave-axis").addEventListener("change", () => {
+    const amplitude = byId("wave-position");
+    amplitude.max = 400;
+    amplitude.value = Math.min(Number(amplitude.value), Number(amplitude.max));
+  });
+  byId("wave").addEventListener("click", () => publish({
+    ...commonGoal("wave"),
+    wave_axis: byId("wave-axis").value,
+    wave_position: Number(byId("wave-position").value),
+    period_sec: Number(byId("period").value),
+    cycles: Number(byId("cycles").value),
+  }));
+  byId("pose").addEventListener("click", () => {
+    const speed = Number(byId("speed").value);
+    publish({
+      ...commonGoal("pose"),
+      pose_positions: sliders.map(slider => Number(slider.value)),
+      pose_speeds: sliders.map(() => speed),
+      duration_sec: Number(byId("duration").value),
+    });
+  });
+  byId("cancel").addEventListener("click", () => publish({
+    cancel: true,
+    hand_side: Number(byId("hand").value),
+  }));
+
+  resetSliders();
+  setConnected(false);
+</script>
+</body>
+</html>
