@@ -33,6 +33,11 @@ trap 'prune || true' EXIT
 ros2 topic list -t > "$RUN/topics.txt" || true
 # Topics absent on a specific deployed build are harmless: rosbag subscribes
 # when they appear. Verify exact cmd_vel topic names on each robot.
+# A background monitor enforces the total quota while recording.
+# It only deletes old completed runs, never the current one.
+(while sleep 60; do prune || true; done) &
+MONITOR_PID=$!
+trap 'kill "$MONITOR_PID" 2>/dev/null || true; prune || true' EXIT
 ros2 bag record -s mcap --max-bag-size "$((SEGMENT_MB * 1024 * 1024))" \
   -o "$RUN/rosbag" \
   /scan /amcl_pose /odom /tf /tf_static /map /plan \
