@@ -121,7 +121,7 @@ class NavigationTaskManager:
         return getattr(self.server, name)
 
     def request_allowed(self):
-        if self.active.is_set():
+        if self.active.is_set() or getattr(self, "_navigation_goal_unconfirmed", False):
             return False
         state = self.server._get_state()
         if state in (
@@ -170,6 +170,8 @@ class NavigationTaskManager:
                 self.server._stop_bag_record()
                 self._stop_direct_cmd()
                 self._cancel_requested.clear()
+                if self.navigator.isTaskComplete():
+                    self._navigation_goal_unconfirmed = False
                 self.server._sync_idle_or_charging_state()
                 return
 
@@ -184,7 +186,7 @@ class NavigationTaskManager:
 
     def _claim_task(self, task_context=None):
         with self._lifecycle_lock:
-            if self.active.is_set():
+            if self.active.is_set() or getattr(self, "_navigation_goal_unconfirmed", False):
                 return False
             with self._task_result_lock:
                 if self._task_result and not self._task_result.get("acknowledged", True):
@@ -294,7 +296,8 @@ class NavigationTaskManager:
                         self._watchdog_failure_reason = code
                         return self.TaskResult.FAILED
                     time.sleep(0.1)
-                logger.error("NAV_CANCEL_UNCONFIRMED: refusing to release active goal")
+                self._navigation_goal_unconfirmed = True
+                logger.error("NAV_CANCEL_UNCONFIRMED: refusing to accept further navigation goals")
                 self._watchdog_failure_reason = "CANCEL_UNCONFIRMED"
                 return self.TaskResult.FAILED
             time.sleep(0.5)
@@ -404,7 +407,8 @@ class NavigationTaskManager:
                     nav_result = ret
                     if nav_result == self.TaskResult.SUCCEEDED:
                         break
-                    if nav_result == self.TaskResult.FAILED and attempt < max_attempts:
+                    if (nav_result == self.TaskResult.FAILED and attempt < max_attempts
+                            and not self._watchdog_failure_reason):
                         logger.warning(
                             "Single navigation failed after drift recovery (attempt %d/%d), retrying current goal.",
                             attempt, max_attempts)
