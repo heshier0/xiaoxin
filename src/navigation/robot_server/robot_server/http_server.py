@@ -4891,6 +4891,7 @@ class NavigationServer:
                 'authoritative': True,
             },
             'task_result': self.task_manager.get_task_result(),
+            'navigation_detail': self.task_manager.get_navigation_detail(),
             'docking_status': docking_status,
             'charge_signal_active': self._is_charge_signal_active(),
             'motion': motion,
