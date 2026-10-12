@@ -180,6 +180,22 @@ class NavigationTaskManager:
             self.server._stop_bag_record()
             self._stop_direct_cmd()
 
+    def emergency_stop(self):
+        with self._task_result_lock:
+            if not self._task_result or self._task_result.get("status") != "RUNNING":
+                return False
+            self._task_result.update({
+                "status": "INTERRUPTED",
+                "reason_code": "EMERGENCY_STOP",
+                "reason": "Emergency stop was pressed during navigation.",
+                "finished_at": time.time(),
+                "acknowledged": not bool(self._task_result.get("task_id")),
+            })
+            self._persist_task_result(self._task_result)
+        logger.error("急停中断导航任务：%s", self._task_result.get("attempt_id"))
+        threading.Thread(target=self.cancel, name="EmergencyStopCancel", daemon=True).start()
+        return True
+
     def _claim_task(self, task_context=None):
         with self._lifecycle_lock:
             if self.active.is_set():
@@ -464,6 +480,7 @@ class NavigationTaskManager:
     def run_go_home_task(self, pose: dict, task_context=None):
         server = self.server
         result = self.TaskResult.FAILED
+        self._go_home_failure = None
         self.active.set()
         try:
             if self._cancel_requested.is_set():
@@ -471,6 +488,8 @@ class NavigationTaskManager:
                 return
             server._start_bag_record(task_label="go_home")
             if not server._ensure_undocked():
+                self._go_home_failure = (
+                    "LEAVE_CHARGER_FAILED", "Robot could not leave the charger.")
                 server._set_state(self.RobotState.IDLE)
                 return
             if self._cancel_requested.is_set():
@@ -481,6 +500,7 @@ class NavigationTaskManager:
                 server._set_state(self.RobotState.IDLE)
         except Exception as e:
             logger.exception("GoHome task error: %s", e)
+            self._go_home_failure = ("RETURN_HOME_EXCEPTION", str(e))
             server._set_state(self.RobotState.IDLE)
         finally:
             with self._lifecycle_lock:
@@ -528,15 +548,21 @@ class NavigationTaskManager:
         status = {"SUCCEEDED": "SUCCEEDED", "CANCELED": "CANCELED"}.get(
             result_name, "FAILED")
         with self._task_result_lock:
+            if self._task_result and self._task_result.get("reason_code") == "EMERGENCY_STOP":
+                return
             record = dict(self._task_result or {})
             if task_context:
                 record.update(task_context)
+            failure = (getattr(self, "_go_home_failure", None)
+                       if mode == "GO_HOME" and status == "FAILED" else None)
             record.update({
                 "status": status,
                 "reason_code": None if status == "SUCCEEDED" else (
-                    "TASK_CANCELED" if status == "CANCELED" else "NAVIGATION_FAILED"),
+                    "TASK_CANCELED" if status == "CANCELED" else
+                    failure[0] if failure else "NAVIGATION_FAILED"),
                 "reason": None if status == "SUCCEEDED" else (
                     "Task was canceled." if status == "CANCELED" else
+                    failure[1] if failure else
                     f"{mode} task finished with result {result_name}."),
                 "finished_at": time.time(),
                 "acknowledged": not bool(record.get("task_id")),
@@ -583,24 +609,36 @@ class NavigationTaskManager:
                 return nav_result
             if nav_result != self.TaskResult.SUCCEEDED:
                 logger.error("Go-home navigation failed: %s", nav_result)
+                self._go_home_failure = (
+                    "RETURN_HOME_NAVIGATION_FAILED",
+                    "Robot did not reach the docking approach pose.")
                 return nav_result
             if not server.docking_client:
                 logger.error("Docking client is unavailable after go-home navigation.")
+                self._go_home_failure = (
+                    "DOCKING_CLIENT_UNAVAILABLE", "Docking controller is unavailable.")
                 return self.TaskResult.FAILED
 
             server._set_state(self.RobotState.DOCKING)
             begin_local = getattr(server, '_begin_docking_localization', None)
             if callable(begin_local):
                 if not begin_local():
+                    self._go_home_failure = (
+                        "DOCKING_LOCALIZATION_FAILED",
+                        "Docking localization could not start.")
                     return self.TaskResult.FAILED
                 local_frame_held = True
             server._set_docking_collision_bypass(True, "go_home_dock_backin")
             if not server.docking_client.start_docking():
                 logger.error("Failed to start ArUco docking; check calibration_confirmed.")
+                self._go_home_failure = (
+                    "DOCKING_START_FAILED",
+                    "Docking controller rejected the start request.")
                 return self.TaskResult.FAILED
 
             t0 = time.time()
             docking_started = False
+            last_docking_status = None
             stale_charging_logged = False
             active_states = {
                 "SEARCH_ARUCO", "VISUAL_APPROACH", "ODOM_APPROACH",
@@ -615,6 +653,7 @@ class NavigationTaskManager:
                 docking_status = server.docking_client.get_status()
                 if docking_status in active_states:
                     docking_started = True
+                    last_docking_status = docking_status
                 elif docking_status == "CHARGING" and docking_started:
                     if server._is_charge_signal_active():
                         server._set_state(self.RobotState.CHARGING)
@@ -628,11 +667,22 @@ class NavigationTaskManager:
                     stale_charging_logged = True
                 if docking_status == "FAILED" and docking_started:
                     logger.error("Docking failed after go-home pose alignment.")
+                    if last_docking_status == "SEARCH_ARUCO":
+                        self._go_home_failure = (
+                            "DOCK_ARUCO_SEARCH_TIMEOUT",
+                            "Charging dock marker was not found before the search timeout.")
+                    else:
+                        self._go_home_failure = (
+                            "DOCKING_FAILED",
+                            f"Docking failed during {last_docking_status or 'UNKNOWN'}.")
                     return self.TaskResult.FAILED
                 time.sleep(0.1)
 
             server.docking_client.cancel_docking()
             logger.error("ArUco docking did not reach CHARGING within timeout.")
+            self._go_home_failure = (
+                "DOCKING_TIMEOUT",
+                "Docking did not confirm charging before the timeout.")
             return self.TaskResult.FAILED
         finally:
             if local_frame_held:

@@ -516,6 +516,11 @@ def go_home_for_charging(json_file_name: str, task_id=None):
     home_pose = get_home_pose_from_json(json_file_name)
     if not home_pose:
         logger.error("❌ 无法获取回航点（tag_0），跳过回航")
+        if task_id:
+            update_task_state(task_id, TASK_STATUS_FAILED, {
+                "reason_code": "RETURN_HOME_POSE_MISSING",
+                "reason": "Charging dock pose tag_0 is missing from the task map.",
+            })
         return False
 
     # 4️⃣ 下发回航指令（带重试机制）
@@ -577,8 +582,8 @@ def go_home_for_charging(json_file_name: str, task_id=None):
             "reason": "Timed out waiting for the return-home result.",
         }
     status = task_result.get("status")
-    state = 2 if status == "SUCCEEDED" else (3 if status == "CANCELED" else TASK_STATUS_FAILED)
-    updated = update_task_state(task_id, state, task_result if state == TASK_STATUS_FAILED else None)
+    state = 2 if status == "SUCCEEDED" else (3 if status in ("CANCELED", "INTERRUPTED") else TASK_STATUS_FAILED)
+    updated = update_task_state(task_id, state, task_result if state != 2 else None)
     if updated:
         try:
             requests.post(ROBOT_ACK_TASK_RESULT_URL,
@@ -731,12 +736,12 @@ def take_and_upload_photo(action_id: int, robot_id: str):
                 "actionId": str(action_id)
             }
             response = requests.post(JAVA_SEND_PHOTO_URL, files=files, data=data, timeout=30)
-            if response.status_code == 200:
-                logger.info(f"✅ 照片上传成功 (actionId={action_id})")
+            if cloud_response_success(response):
+                logger.info(f"✅ 照片上传成功 (actionId={action_id}), response={response.text[:500]}")
                 photo_path.unlink(missing_ok=True)
                 return True
             else:
-                logger.error(f"❌ 照片上传失败 (actionId={action_id}), status={response.status_code}, {response.text}")
+                logger.error(f"❌ 照片上传失败 (actionId={action_id}), status={response.status_code}, response={response.text[:500]}, local_file={photo_path}")
                 return False
 
     except Exception as e:
@@ -791,12 +796,12 @@ def take_inspection_photo(task_id: int, robot_id: str):
                 "location": json.dumps(resp.json().get("pose"))
             }
             response = requests.post(JAVA_INSPECTION_PHOTO_URL, files=files, data=data, timeout=30)
-            if response.status_code == 200:
-                logger.info(f"✅ 照片上传成功 (actionId={task_id})")
+            if cloud_response_success(response):
+                logger.info(f"✅ 照片上传成功 (actionId={task_id}), response={response.text[:500]}")
                 photo_path.unlink(missing_ok=True)
                 return True
             else:
-                logger.error(f"❌ 照片上传失败 (taskId={task_id}), status={response.status_code}, {response.text}")
+                logger.error(f"❌ 照片上传失败 (taskId={task_id}), status={response.status_code}, response={response.text[:500]}, local_file={photo_path}")
                 return False
 
     except Exception as e:
@@ -1034,15 +1039,16 @@ def dispatch_robot_tasks(task_points, taskId):
                 "y": point.get("y"),
                 "theta": point.get("theta")
             }
+            point_name = point.get("pointName") or f"point_{idx}"
             attempt_id = uuid.uuid4().hex
             nav_data = {
                 "pose": pose,
                 "task_id": str(taskId) if taskId else None,
                 "task_point_index": idx,
+                "task_point_name": point_name,
                 "attempt_id": attempt_id,
                 "task_kind": "NAVIGATION",
             }
-            point_name = point.get("pointName", f"point_{idx}")
             logger.info(f"\n===== 执行第 {idx} 个任务点: {point_name} =====")
             logger.info(f"📡 下发导航指令: {json.dumps(pose, indent=2)}")
 
@@ -1054,6 +1060,7 @@ def dispatch_robot_tasks(task_points, taskId):
                         "reason_code": result.get("error_code", "NAVIGATION_REQUEST_REJECTED"),
                         "reason": result.get("error", response.text or "Navigation request rejected."),
                         "task_point_index": idx,
+                        "task_point_name": point_name,
                     }
                     logger.error(f"导航点下发失败: {failure}")
                     if taskId:
@@ -1072,6 +1079,7 @@ def dispatch_robot_tasks(task_points, taskId):
                     "reason_code": "NAVIGATION_SERVICE_UNAVAILABLE",
                     "reason": str(error),
                     "task_point_index": idx,
+                    "task_point_name": point_name,
                 }
                 if taskId:
                     update_task_state(taskId, TASK_STATUS_FAILED, failure)
@@ -1092,18 +1100,23 @@ def dispatch_robot_tasks(task_points, taskId):
                     "reason_code": "NAVIGATION_TIMEOUT",
                     "reason": "Timed out waiting for the correlated navigation result.",
                     "task_point_index": idx,
+                    "task_point_name": point_name,
                 }
                 if taskId:
                     update_task_state(taskId, TASK_STATUS_FAILED, failure)
                 return
 
+            task_result["task_point_index"] = idx
+            task_result["task_point_name"] = point_name
             if task_result.get("status") != "SUCCEEDED":
-                state_code = 3 if task_result.get("status") == "CANCELED" else TASK_STATUS_FAILED
-                if taskId:
-                    update_task_state(taskId, state_code, task_result if state_code == TASK_STATUS_FAILED else None)
+                state_code = 3 if task_result.get("status") in ("CANCELED", "INTERRUPTED") else TASK_STATUS_FAILED
+                if taskId and not update_task_state(taskId, state_code, task_result):
+                    return
                 requests.post(ROBOT_ACK_TASK_RESULT_URL, json={"attempt_id": attempt_id}, timeout=10)
                 return
 
+            if taskId and not update_task_state(taskId, 1, point=task_result):
+                return
             try:
                 ack_response = requests.post(ROBOT_ACK_TASK_RESULT_URL,
                                              json={"attempt_id": attempt_id}, timeout=10)
@@ -1176,12 +1189,7 @@ def dispatch_robot_tasks(task_points, taskId):
 
             logger.info(f"✅ 第 {idx} 个任务点完成\n")
 
-        logger.info("🎉 所有任务点执行完毕")
-
-        if taskId:
-            update_task_state(taskId, 2)
-        else:
-            logger.warning("⚠️ 未找到 taskId，无法更新任务状态")
+        logger.info("🎉 所有任务点执行完毕，等待回航结果")
 
     finally:
         logger.info("🛑 停止后台周期性抓图...")
@@ -1204,35 +1212,59 @@ def dispatch_robot_tasks(task_points, taskId):
                 time.sleep(60)
             else:
                 logger.warning("⚠️ robot.json 中缺少 jsonFileName，跳过回航")
+                if taskId:
+                    update_task_state(taskId, TASK_STATUS_FAILED, {
+                        "reason_code": "RETURN_HOME_MAP_MISSING",
+                        "reason": "Task map filename is missing; return home could not start.",
+                    })
 
     except Exception as e:
         logger.error(f"❌ 读取 robot.json 失败，无法回航: {e}")
+        if taskId:
+            update_task_state(taskId, TASK_STATUS_FAILED, {
+                "reason_code": "RETURN_HOME_CONFIG_ERROR",
+                "reason": str(e),
+            })
 
 
 # ===================== 更新任务状态 =====================
-def update_task_state(task_id: str, state: int, failure=None):
+def cloud_response_success(response):
+    if response.status_code != 200:
+        return False
+    try:
+        result = response.json()
+    except ValueError:
+        return False
+    if not isinstance(result, dict) or result.get("success") is False:
+        return False
+    return str(result.get("code")) in ("0", "200") and result.get("success") is True
+
+
+def update_task_state(task_id: str, state: int, failure=None, point=None):
     if not task_id:
         logger.warning("⚠️ task_id 为空，跳过状态更新")
         return False
 
     try:
         payload = {"taskId": task_id, "taskStatus": state}
+        point = point or failure or {}
+        if point.get("task_point_index") is not None:
+            payload["taskPointIndex"] = point["task_point_index"]
+        if point.get("task_point_name"):
+            payload["pointName"] = point["task_point_name"]
         if failure:
-            payload.update({
-                "failureCode": failure.get("reason_code"),
-                "failureReason": failure.get("reason"),
-                "taskPointIndex": failure.get("task_point_index"),
-            })
+            payload["failureCode"] = failure.get("reason_code") or "NAVIGATION_FAILED"
+            payload["failureReason"] = failure.get("reason") or "Navigation did not complete."
         response = requests.post(
             UPDATE_TASK_STATE_URL,
             json=payload,
             timeout=30
         )
-        if response.status_code == 200:
-            logger.info(f"✅ 任务状态已更新: taskId={task_id}")
+        if cloud_response_success(response):
+            logger.info(f"✅ 任务状态已更新: payload={payload}, response={response.text[:500]}")
             return True
         else:
-            logger.error(f"❌ 更新任务状态失败 (taskId={task_id}): {response.status_code} - {response.text}")
+            logger.error(f"❌ 更新任务状态失败 (taskId={task_id}, taskStatus={state}): {response.status_code} - {response.text[:500]}")
             return False
     except Exception as e:
         logger.error(f"❌ 更新任务状态异常 (taskId={task_id}): {e}")
@@ -1246,9 +1278,24 @@ def query_robot_nav_state():
         if response.status_code == 200:
             nav_state = response.json()
             logger.info(f"nav_state is {nav_state}")
-            is_busy = nav_state.get("is_busy", True)
-            state_desc = nav_state.get("state", "")
-            logger.info(f"📊 机器人导航状态：state={state_desc}，is_busy={is_busy}")
+            result = nav_state.get("task_result") or {}
+            summary = {
+                "current": {
+                    "state": nav_state.get("state"),
+                    "is_busy": nav_state.get("is_busy"),
+                    "nav_task_active": nav_state.get("nav_task_active"),
+                    "docking_status": nav_state.get("docking_status"),
+                    "charge_signal_active": nav_state.get("charge_signal_active"),
+                    "navigation_phase": (nav_state.get("navigation") or {}).get("phase"),
+                },
+                "latest_task_result": {
+                    key: result.get(key) for key in (
+                        "task_id", "attempt_id", "task_kind", "status",
+                        "task_point_index", "task_point_name", "reason_code",
+                        "reason", "acknowledged")
+                } if result else None,
+            }
+            logger.info("📊 机器人状态摘要：%s", json.dumps(summary, ensure_ascii=False))
             return nav_state
         else:
             logger.error(f"❌ 机器人状态查询失败，状态码：{response.status_code}")
@@ -1282,12 +1329,16 @@ def report_pending_task_result(nav_state=None):
         return False
 
     status_map = {"SUCCEEDED": 2, "CANCELED": 3, "FAILED": TASK_STATUS_FAILED,
-                  "INTERRUPTED": TASK_STATUS_FAILED}
+                  "INTERRUPTED": 3}
     status = status_map.get(result.get("status"))
+    if status == 2 and result.get("task_kind") == "NAVIGATION":
+        status = 1
     if status is None:
         return False
     task_id = result.get("task_id")
-    if task_id and not update_task_state(task_id, status, result if status == TASK_STATUS_FAILED else None):
+    if task_id and not update_task_state(task_id, status,
+                                         result if result.get("status") != "SUCCEEDED" else None,
+                                         point=result):
         return False
 
     attempt_id = result.get("attempt_id")
@@ -1304,7 +1355,9 @@ def retry_pending_task_results():
     for _ in range(24):
         nav_state = query_robot_nav_state()
         result = (nav_state or {}).get("task_result") or {}
-        if result and result.get("status") != "RUNNING" and not result.get("acknowledged", True):
+        if not result or result.get("acknowledged", True):
+            return
+        if result.get("status") != "RUNNING":
             if report_pending_task_result(nav_state):
                 return
         time.sleep(5)
@@ -1720,12 +1773,12 @@ class BatteryMonitor(Node):
             except Exception as e:
                 logger.warning(f"⚠️ 读取历史电量失败，将视为首次运行: {e}")
 
-            # 3. 对比并确定 charge_status (逻辑保持不变)
+            # 3. 仅记录电压变化；充电状态由 /alarm_state 提供
             if last_voltage is not None:
                 if voltage > last_voltage:
-                    logger.info(f"⚡ 电量上升: {last_voltage}% -> {voltage}% | charge_status=1 (充电中)")
+                    logger.info(f"⚡ 电池电压上升: {last_voltage:.2f}V -> {voltage:.2f}V，SOC={percentage:.0f}%")
                 elif voltage < last_voltage:
-                    logger.debug(f"🔋 电量下降: {last_voltage}% -> {voltage}% | charge_status=0 (放电中)")
+                    logger.debug(f"🔋 电池电压下降: {last_voltage:.2f}V -> {voltage:.2f}V，SOC={percentage:.0f}%")
                 else:
                     pass
 

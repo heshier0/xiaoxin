@@ -2328,8 +2328,13 @@ class NavigationServer:
     def _alarm_state_callback(self, msg):
         try:
             data = json.loads(msg.data)
-            raw_value = int(data.get("charge_state", {}).get("value"))
         except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        if data.get("urgent_stop", {}).get("value") == 0:
+            self.task_manager.emergency_stop()
+        try:
+            raw_value = int(data.get("charge_state", {}).get("value"))
+        except (TypeError, ValueError):
             return
         if raw_value == -1:
             return
@@ -5024,6 +5029,7 @@ class NavigationServer:
         task_context = {
             'task_id': data.get('task_id'),
             'task_point_index': data.get('task_point_index'),
+            'task_point_name': data.get('task_point_name'),
             'attempt_id': data.get('attempt_id'),
             'task_kind': 'NAVIGATION',
         }

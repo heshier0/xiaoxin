@@ -1014,6 +1014,8 @@ def test_complete_go_home_docking_accepts_failure_only_after_active_state(monkey
         "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
     assert manager._complete_go_home_docking(home_pose) == TaskResult.FAILED
+    manager._finish_task_result(TaskResult.FAILED, "GO_HOME", {"task_id": "task-1"})
+    assert manager.get_task_result()["reason_code"] == "DOCK_ARUCO_SEARCH_TIMEOUT"
     assert manager.server.state == RobotState.DOCKING
     assert manager.server.docking_bypass is False
 

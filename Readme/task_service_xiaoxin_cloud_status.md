@@ -1,6 +1,6 @@
 # task_service、xiaoxin 与云端的状态交互
 
-本文描述当前部署代码中的任务与状态契约，覆盖 task_service（HTTP 4333）、xiaoxin `robot_server`（HTTP 2333）、状态落盘以及云端任务状态上报。
+本文描述仓库代码中的任务与状态契约，覆盖 task_service（HTTP 4333）、xiaoxin `robot_server`（HTTP 2333）、状态落盘以及云端任务状态上报。
 
 ## 组件职责
 
@@ -31,7 +31,19 @@ sequenceDiagram
 
 ## xiaoxin 的机器人运行状态
 
-`GET http://127.0.0.1:2333/nav_state` 返回当前运行快照。`state` 是机器人对外运行状态；`internal_state` 和 `task_state` 是服务器内部状态值；`is_busy` 用于表示当前是否忙于运动/导航；`nav_task_active` 表示整个导航任务线程是否仍在运行。
+`GET http://127.0.0.1:2333/nav_state` 是机器人到 task_service 的状态接口。task_service 接收完整 JSON，并在日志摘要中把 `current`（实时状态）与 `latest_task_result`（最近一次关联任务记录）分开。`state` 是当前运动/运行状态；`internal_state` 与 `task_state` 是服务器内部状态值，不能代替关联任务结果。
+
+| 字段 | task_service 中的解释 |
+|---|---|
+| `state`、`is_busy`、`nav_task_active` | 当前是否处于导航、对桩、充电或空闲；`is_busy=false` 只表示当前不忙 |
+| `docking_status`、`charge_signal_active` | 当前对桩阶段和实时充电信号；确认正在充电应同时核对充电信号 |
+| `navigation.phase` | 当前导航执行阶段；`navigation.last_result` 是导航摘要，不是业务任务终态 |
+| `task_result.task_kind`、`status` | 最近一次关联尝试的类型和结果，`NAVIGATION` 为点位，`RETURN_HOME` 为返航 |
+| `task_result.task_point_index`、`task_point_name` | 点位序号和任务请求中的 `pointName`；返航时为空，旧记录可能缺少名称 |
+| `task_result.reason_code`、`reason` | 未完成的具体原因；成功时为空 |
+| `task_result.attempt_id`、`acknowledged` | 匹配本次尝试，以及 task_service 是否已处理结果；`acknowledged=true` 不表示任务成功 |
+
+例如返航失败并停驶后，`state` 可以是 `IDLE`、`is_busy=false`，同时 `docking_status=FAILED` 且 `task_result={"task_kind":"RETURN_HOME","status":"FAILED","reason_code":"DOCK_ARUCO_SEARCH_TIMEOUT"}`。前者说明**此刻没有运动**，后者说明**最近一次返航未完成**；task_service 必须结合这些字段判断，不能把 `IDLE` 解释为任务成功。
 
 | `state` | 含义 | `is_busy` 的通常值 |
 |---|---|---:|
@@ -55,7 +67,7 @@ sequenceDiagram
 | 字段 | 含义 |
 |---|---|
 | `task_id` | 云端业务任务 ID |
-| `task_point_index` | 任务中的点位序号；返航时为 `null` |
+| `task_point_index` / `task_point_name` | 请求中的点位序号和 `pointName`；返航时为空 |
 | `attempt_id` | 每次导航/返航尝试的唯一 ID，用于避免旧结果冒充新结果 |
 | `task_kind` | `NAVIGATION` 或 `RETURN_HOME` |
 | `status` | `RUNNING`、`SUCCEEDED`、`FAILED`、`CANCELED`、`INTERRUPTED` |
@@ -69,6 +81,7 @@ sequenceDiagram
 {
   "task_id": "49dac7eed68547c7a46ba1a83c01236d",
   "task_point_index": 2,
+  "task_point_name": "tag_6",
   "attempt_id": "415ef831d705400b8270dd4f287a9f4a",
   "task_kind": "NAVIGATION",
   "status": "FAILED",
@@ -78,7 +91,7 @@ sequenceDiagram
 }
 ```
 
-当前 `reason_code` 能说明导航失败、取消或进程重启，但不能单独诊断轮子打滑、原地转圈等具体硬件根因。Nav2 失败通常记录为通用 `NAVIGATION_FAILED`；完整运动、定位和 docking 诊断仍需结合 `motion`、`localization`、`docking_status` 及 rosbag/日志。
+导航点失败可能仍是通用 `NAVIGATION_FAILED`；返航失败会按阶段记录原因，例如 `RETURN_HOME_NAVIGATION_FAILED`、`DOCK_ARUCO_SEARCH_TIMEOUT`、`DOCKING_FAILED` 或 `DOCKING_TIMEOUT`。这些原因来自机器人状态机；轮子打滑等硬件根因仍需结合运动、定位和运行日志判断。
 
 如果 xiaoxin 重启时落盘结果仍为 `RUNNING`，启动时会改记为 `INTERRUPTED`、`PROCESS_RESTARTED`，并保留为未确认结果。断电期间机器人无法即时上报，重启后才能发现并补报。
 该文件只保存最近一次任务结果；结果确认后启动新任务会覆盖旧记录，不是完整历史账本。
@@ -87,16 +100,16 @@ sequenceDiagram
 
 ## task_service 的处理规则
 
-任务点导航请求携带 `task_id`、`task_point_index`、`attempt_id` 和 `task_kind=NAVIGATION`。task_service 每 5 秒查询 `/nav_state`，等待与本次 `attempt_id` 相同的终态，最长 600 秒；到达必须以匹配到的 `SUCCEEDED` 为准。
+任务点导航请求携带 `task_id`、`task_point_index`、请求中的 `task_point_name`、`attempt_id` 和 `task_kind=NAVIGATION`。task_service 每 5 秒查询 `/nav_state`，等待与本次 `attempt_id` 相同的终态，最长 600 秒；到达必须以匹配到的 `SUCCEEDED` 为准。
 
-- `SUCCEEDED`：确认 xiaoxin 结果，再执行该点的拍照/停留等动作。
+- `SUCCEEDED`：先将点位序号和请求中的 `pointName` 作为执行中进度上报，再确认 xiaoxin 结果，随后执行该点动作。上报失败时不确认该结果，保留给恢复流程补报。
 - `FAILED` / `INTERRUPTED`：上报失败并停止后续点位。
 - `CANCELED`：按取消状态处理并确认结果。
 - 等待超时：请求取消导航，再上报 `NAVIGATION_TIMEOUT`；如果取消终态可取回，也会确认它。
 
-任务点全部完成后，task_service 先上报业务任务成功，再以同一个 `task_id`、新的 `attempt_id` 启动 `RETURN_HOME`。返航最多等待 1200 秒。返航失败会用同一个 `task_id` 再上报失败状态，因此云端可能先收到成功（2）再收到失败（4）；如果云端状态不可逆，需单独建模返航状态或确认接口允许后续状态修正。没有 `task_id` 的低电量自动返航不等待云端任务状态确认。
+任务点全部到达后，task_service 以同一个 `task_id`、新的 `attempt_id` 启动 `RETURN_HOME`；确认充电后才上报最终成功（2）。返航失败、超时或缺少回航点时上报失败（4），并带失败原因。没有 `task_id` 的低电量自动返航不等待云端任务状态确认。
 
-task_service 启动后有一个最多重试 24 次、每次间隔 5 秒的恢复线程，用于补报 xiaoxin 留下的未确认终态。若 task_service 自身重启而 xiaoxin 仍在运行，线程会等待当前结果成为终态后再补报；超过约 120 秒仍未完成则停止本轮重试，结果会继续保留在 xiaoxin 端。
+task_service 启动后会检查 xiaoxin 留下的结果；结果已确认时直接结束，未确认时最多重试 24 次、每次间隔 5 秒。若 task_service 自身重启而 xiaoxin 仍在运行，线程会等待当前结果成为终态后再补报；超过约 120 秒仍未完成则停止本轮重试，结果会继续保留在 xiaoxin 端。
 
 任务前置检查允许 `IDLE`、`CHARGING`、`ERROR` 且 `nav_task_active=false` 的状态；若发现未确认的旧终态，会先尝试补报和确认。真正下发时，xiaoxin 还会独立执行深度传感器和定位健康检查，未通过时返回错误/409。
 
@@ -108,14 +121,14 @@ task_service 启动后有一个最多重试 24 次、每次间隔 5 秒的恢复
 
 | `taskStatus` | 当前代码含义 |
 |---:|---|
-| `1` | 任务开始执行 |
-| `2` | 所有任务点完成/任务成功 |
-| `3` | 任务取消 |
-| `4` | 导航失败、超时或中断 |
+| `1` | 任务开始执行，或某个点位导航成功后的进度 |
+| `2` | 所有点位完成且返航充电成功 |
+| `3` | 任务取消或中断 |
+| `4` | 点位导航或返航失败、超时 |
 
-请求体基础字段为 `taskId`、`taskStatus`。失败时还附带 `failureCode`、`failureReason`、`taskPointIndex`。成功条件目前按 HTTP 200 判断；代码会记录云端返回的 HTTP 错误，但不解析 HTTP 200 响应体里的业务状态。
+请求体基础字段为 `taskId`、`taskStatus`。到达点位或点位失败时，附带 `taskPointIndex`、`pointName`；失败时附带 `failureCode`、`failureReason`。点位名直接取自收到的 `taskMxList[].pointName`，并存入 xiaoxin 的关联任务结果，以便重启后补报。task_service 同时检查 HTTP 状态和响应体的 `code`/`success`。
 
-**`taskStatus=4` 是当前部署代码采用的失败映射；仓库里没有云端枚举/接口契约，尚未验证云端是否正式定义了 4。**失败原因字段是否入库，也取决于云端接口是否接收这些额外字段。
+**本阶段只确认机器人到 task_service 的 `/nav_state` 字段；云端字段合同留待下一阶段确认。** 仓库里没有云端接口契约。 `taskStatus=4`、`pointName`、`failureCode` 和 `failureReason` 是否被云端持久化并展示，需用云端接口实现或实际记录验证；HTTP 成功响应只能证明请求被接收。
 
 机器人实时 `state`、`is_busy`、定位和运动快照目前由 task_service 本地查询并写入日志；此路径没有把每次 `/nav_state` 快照持续推送到云端。云端任务状态不是机器人实时状态的替代品。
 
@@ -125,7 +138,7 @@ MQTT 另订阅 `{robot_id}_task`、`{robot_id}_voice`、`{robot_id}_log`。任�
 
 ## 日志位置与排查
 
-- task_service 日志：`/home/user/robot_log/tauri_ros_service_YYYYMMDD.log`。每次导航状态查询会写入 `nav_state is {...}` 和简要的 `state/is_busy`；任务终态 JSON 中包含 `task_id`、`attempt_id`、点位与失败原因。
+- task_service 日志：`/home/user/robot_log/tauri_ros_service_YYYYMMDD.log`。每次导航状态查询会写入 `nav_state is {...}`，并分开记录 `current` 与 `latest_task_result`；任务终态 JSON 中包含 `task_id`、`attempt_id`、点位与失败原因。
 - xiaoxin 导航服务日志：systemd journal，以及 `/home/user/ros_log/log_server_*.log`、`log_nav_*.log` 等运行日志。
 - 机器人状态不是固定周期心跳。空闲且没有任务时，日志不会持续刷新状态；有任务查询、启动恢复查询或其他状态请求时才会记录。
 
