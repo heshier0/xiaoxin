@@ -359,11 +359,8 @@ namespace udp {
     }
     
     std::string UdpTransport::get_log_directory() const {
-        const char* home = std::getenv("HOME");
-        if (!home) {
-            home = "/tmp";
-        }
-        return std::string(home) + "/ros_log";
+        const char* log_dir = std::getenv("ROBOT_LOG_DIR");
+        return log_dir ? log_dir : "/home/user/robot_log";
     }
     
     std::string UdpTransport::get_timestamp() const {

@@ -39,6 +39,8 @@ cp -a "${YESENSE_INSTALL}/." "${PKGROOT}/opt/robot-xiaoxin/underlay/yesense/inst
 cp -a "${ROOT}/maps/." "${PKGROOT}/opt/robot-xiaoxin/factory/maps/"
 install -m 0755 "${ROOT}/packaging/start_robot_service.sh" \
   "${PKGROOT}/usr/lib/robot-xiaoxin/start_robot_service.sh"
+install -m 0644 "${ROOT}/src/navigation/robot_server/robot_server/daily_log.py" \
+  "${PKGROOT}/usr/lib/robot-xiaoxin/daily_log.py"
 install -m 0644 "${ROOT}/packaging/xiaoxin.service" \
   "${PKGROOT}/lib/systemd/system/xiaoxin.service"
 install -m 0644 "${ROOT}/packaging/robot-xiaoxin.env" \
@@ -107,7 +109,7 @@ if ((${#ELF_FILES[@]})); then
     sed -n 's/^shlibs:Depends=//p' | paste -sd, -)"
 fi
 
-RUNTIME_DEPS='ros-humble-ros-base, ros-humble-navigation2, ros-humble-nav2-bringup, ros-humble-robot-localization, ros-humble-realsense2-camera, ros-humble-rosbridge-suite, ros-humble-tf2-ros, ros-humble-pcl-conversions, ros-humble-rclcpp-components, python3-yaml, python3-numpy, python3-requests, python3-pil, libpcap0.8, adduser'
+RUNTIME_DEPS='ros-humble-ros-base, ros-humble-navigation2, ros-humble-nav2-bringup, ros-humble-robot-localization, ros-humble-realsense2-camera, ros-humble-rosbridge-suite, ros-humble-tf2-ros, ros-humble-pcl-conversions, ros-humble-rclcpp-components, python3-yaml, python3-numpy, python3-requests, python3-pil, libpcap0.8, adduser, acl'
 [[ -z "${SHLIB_DEPS}" ]] || RUNTIME_DEPS+=", ${SHLIB_DEPS}"
 cat > "${PKGROOT}/DEBIAN/control" <<EOF
 Package: robot-xiaoxin
@@ -130,7 +132,10 @@ fi
 for group in dialout video plugdev; do
   getent group "$group" >/dev/null && adduser robot "$group" || true
 done
-install -d -o robot -g robot -m 0750 /var/lib/robot-xiaoxin/maps /var/lib/robot-xiaoxin/state /var/log/robot-xiaoxin
+install -d -o robot -g robot -m 0750 /var/lib/robot-xiaoxin/maps /var/lib/robot-xiaoxin/state
+mkdir -p /home/user/robot_log
+setfacl -m u:robot:x /home/user
+setfacl -m u:robot:rwx /home/user/robot_log
 if [ -z "$(find /var/lib/robot-xiaoxin/maps -mindepth 1 -maxdepth 1 -print -quit)" ]; then
   cp -a /opt/robot-xiaoxin/factory/maps/. /var/lib/robot-xiaoxin/maps/
   chown -R robot:robot /var/lib/robot-xiaoxin/maps

@@ -3,6 +3,13 @@
 # intentional: chassis -> wheel/EKF -> required sensor topics -> navigation.
 set -Eeuo pipefail
 
+: "${ROBOT_LOG_DIR:=/home/user/robot_log}"
+mkdir -p "${ROBOT_LOG_DIR}"
+export ROS_LOG_DIR="$(mktemp -d "/tmp/robot-xiaoxin-ros-${UID}.XXXXXX")"
+trap 'rm -rf -- "${ROS_LOG_DIR}"' EXIT
+export ROS_NODE_PREFIX="bash -c 'case \"\$1\" in */lib/*/*) exec \"\$@\" --ros-args --disable-external-lib-logs;; *) exec \"\$@\";; esac' bash"
+exec > >(python3 "$(dirname "${BASH_SOURCE[0]}")/daily_log.py" "${ROBOT_LOG_DIR}") 2>&1
+
 echo "等待时间同步...当前系统时间: $(date '+%Y-%m-%d %H:%M:%S')"
 deadline=$((SECONDS + 30))
 while [[ ! -e /run/systemd/timesync/synchronized ]] && ((SECONDS < deadline)); do
@@ -23,7 +30,6 @@ source /opt/robot-xiaoxin/underlay/yesense/install/setup.bash
 : "${ROBOT_XIAOXIN_WS:=/var/lib/robot-xiaoxin}"
 : "${ROBOT_MAP_DIR:=${ROBOT_XIAOXIN_WS}/maps}"
 : "${ROBOT_STATE_DIR:=${ROBOT_XIAOXIN_WS}/state}"
-: "${ROBOT_LOG_DIR:=/var/log/robot-xiaoxin}"
 : "${ROBOT_HTTP_PORT:=2333}"
 : "${ROBOT_ROSBRIDGE_PORT:=9091}"
 : "${ROBOT_ROSBRIDGE_PORT_SECONDARY:=9092}"
@@ -32,8 +38,10 @@ export ROBOT_XIAOXIN_WS ROBOT_MAP_DIR ROBOT_STATE_DIR ROBOT_LOG_DIR
 mkdir -p "${ROBOT_MAP_DIR}" "${ROBOT_STATE_DIR}" "${ROBOT_LOG_DIR}"
 export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
-TIMESTAMP="$(date +%Y%m%d_%H%M)"
-LOG_DIR="${ROBOT_LOG_DIR}"
+
+launch_ros() {
+    ros2 launch --launch-prefix "${ROS_NODE_PREFIX}" "$@"
+}
 
 topic_has_sample() {
   timeout "${2:-4}" ros2 topic echo "$1" --once >/dev/null 2>&1
@@ -58,26 +66,26 @@ restart_imu_driver() {
   sleep 2
   pkill -9 -f 'yesense_std_ros2 yesense_node.launch.py|yesense_node_publisher' 2>/dev/null || true
   sleep 2
-  ros2 launch yesense_std_ros2 yesense_node.launch.py > "${LOG_DIR}/imu_${TIMESTAMP}.log" 2>&1 &
+  launch_ros yesense_std_ros2 yesense_node.launch.py &
   sleep 2
 }
 
 echo 'Starting D435i Camera node...'
-ros2 launch realsense_bringup d435i.launch.py > "${LOG_DIR}/d435i_${TIMESTAMP}.log" 2>&1 &
+launch_ros realsense_bringup d435i.launch.py &
 echo 'Starting IMU node...'
-ros2 launch yesense_std_ros2 yesense_node.launch.py > "${LOG_DIR}/imu_${TIMESTAMP}.log" 2>&1 &
+launch_ros yesense_std_ros2 yesense_node.launch.py &
 echo 'Starting rosbridge servers...'
-ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT}" > "${LOG_DIR}/bridge${ROBOT_ROSBRIDGE_PORT}_${TIMESTAMP}.log" 2>&1 &
-ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT_SECONDARY}" > "${LOG_DIR}/bridge${ROBOT_ROSBRIDGE_PORT_SECONDARY}_${TIMESTAMP}.log" 2>&1 &
+ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT}" --ros-args --disable-external-lib-logs &
+ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT_SECONDARY}" --ros-args --disable-external-lib-logs &
 echo 'Starting laser node...'
-ros2 launch slam_control laser.launch.py "serial_no:=${ROBOT_LASER_SERIAL_NO}" > "${LOG_DIR}/log_laser_${TIMESTAMP}.log" 2>&1 &
+launch_ros slam_control laser.launch.py "serial_no:=${ROBOT_LASER_SERIAL_NO}" &
 sleep 2
 
 echo 'Starting robot control (planner + chassis, publishes /foot_state)...'
-ros2 launch robot_5dof_planner robot_5dof_planner.launch.py start_robot_control:=true log_level:=info > "${LOG_DIR}/log_planner_${TIMESTAMP}.log" 2>&1 &
+launch_ros robot_5dof_planner robot_5dof_planner.launch.py start_robot_control:=true log_level:=info &
 sleep 3
 echo 'Starting wheel odometry + EKF (/foot_state -> /wheel_odom -> /odom)...'
-ros2 launch slam_control wheel_odometry_ekf.launch.py > "${LOG_DIR}/log_wheel_ekf_${TIMESTAMP}.log" 2>&1 &
+launch_ros slam_control wheel_odometry_ekf.launch.py &
 sleep 2
 
 if ! wait_for_topic_sample /imu/data_raw 12; then
@@ -90,9 +98,9 @@ wait_for_topic_sample /odom 12 || true
 echo 'Starting robot_server...'
 pkill -f '/opt/ros/humble/bin/ros2 run robot_server open_server|robot_server/open_server' 2>/dev/null || true
 sleep 0.5
-ros2 run robot_server open_server --port "${ROBOT_HTTP_PORT}" > "${LOG_DIR}/log_server_${TIMESTAMP}.log" 2>&1 &
+ros2 run robot_server open_server --port "${ROBOT_HTTP_PORT}" --ros-args --disable-external-lib-logs &
 sleep 3
 echo 'Starting navigation...'
-ros2 launch slam_control navigation.launch.py > "${LOG_DIR}/log_nav_${TIMESTAMP}.log" 2>&1 &
+launch_ros slam_control navigation.launch.py &
 
 while :; do sleep 10; done

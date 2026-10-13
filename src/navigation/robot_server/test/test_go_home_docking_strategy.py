@@ -692,6 +692,30 @@ def test_nav2_goal_and_cancel_responses_have_finite_waits():
     assert "_wait_for_future(future, timeout_sec=2.0)" in text
 
 
+def test_idle_accepts_go_home_with_unreported_result_and_preserves_it(tmp_path):
+    server = FakeServer((0.0, 0.0, 0.0))
+    server.state = RobotState.IDLE
+    server.state_dir_path = str(tmp_path)
+    manager = NavigationTaskManager(server, RobotState, TaskResult)
+    old = {
+        "task_id": "cloud-task", "attempt_id": "old-attempt",
+        "task_kind": "NAVIGATION", "status": "SUCCEEDED",
+        "acknowledged": False,
+    }
+    manager._task_result = dict(old)
+    manager._persist_task_result(old)
+
+    assert manager.request_allowed()
+    assert manager._claim_task({"task_kind": "RETURN_HOME"})
+    assert manager.get_pending_task_results() == [old]
+    assert manager.get_task_result()["status"] == "RUNNING"
+
+    restored = NavigationTaskManager(server, RobotState, TaskResult)
+    assert restored.get_pending_task_results() == [old]
+    assert restored.acknowledge_task_result("old-attempt")
+    assert restored.get_pending_task_results() == []
+
+
 def test_task_remains_busy_until_cleanup_finishes():
     manager = make_manager((0.0, 0.0, 0.0))
     cleanup_started = threading.Event()

@@ -303,6 +303,7 @@ def test_default_navigation_bag_records_amcl_and_control_diagnostics():
         "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw",
         "/scan", "/plan", "/map", "/amcl_pose", "/particle_cloud",
         "/depth_obstacles/points", "/depth_obstacle_filter/status",
+        "/local_costmap/costmap_raw", "/global_costmap/costmap_raw",
     ):
         assert required in topics
     for legacy in (
@@ -316,11 +317,12 @@ def test_default_navigation_bag_records_amcl_and_control_diagnostics():
         assert legacy not in topics
 
 
-def test_navigation_bag_requires_debug_startup_flag():
+def test_task_bag_requires_debug_but_stall_bag_is_time_limited():
     http_server = HTTP_SERVER_FILE.read_text(encoding="utf-8")
     open_server = OPEN_SERVER_FILE.read_text(encoding="utf-8")
 
-    assert "if not self.debug:\n            return" in http_server
+    assert "if not self.debug and not diagnostic:" in http_server
+    assert "threading.Timer(" in http_server
     assert "'--debug'" in open_server
     assert "debug=args.debug" in open_server
 

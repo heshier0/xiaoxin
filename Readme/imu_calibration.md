@@ -1,5 +1,7 @@
 # IMU 静态标定流程
 
+适用范围：该页的 `192.168.88.75`、`ROS_DOMAIN_ID=29`、`/home/user/robot_xiaoxin_ws` 与采样结果是历史标定现场值。当前 Debian 包脚本默认 `ROS_DOMAIN_ID=31`，部署路径为 `/opt/robot-xiaoxin`；运行命令前按目标机 unit 和实际工作区替换。当前 `ekf_odom.yaml` 的 `imu0_config` 全为 `false`，标定 IMU 并不表示 EKF 已融合它。
+
 本文记录 YESENSE IMU 的静态零偏标定流程，适用于机器人静止放置时标定 `/imu/data_raw` 的陀螺仪零偏、检查加速度重力方向，并把结果写入 `yesense_std_ros2` 驱动配置。
 
 ## 适用范围

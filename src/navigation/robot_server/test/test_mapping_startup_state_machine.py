@@ -38,3 +38,20 @@ def test_fresh_mapping_zero_node_path_is_not_fatal():
     )[1].split('transform::Rigid3d PoseGraph2D::GetLocalToGlobalTransform', 1)[0]
     assert 'CHECK_GT' not in interpolated
     assert 'node_count == 0' in interpolated
+
+
+def test_mapping_output_forwarding(capsysbinary):
+    import io
+    import threading
+
+    from robot_server.slam_process_manager import SimpleCartographerStarter
+
+    ready = threading.Event()
+    failed = threading.Event()
+    SimpleCartographerStarter._forward_output(
+        io.BytesIO(b'Adding submap to PoseGraph\n'), ready, failed)
+    assert ready.is_set() and not failed.is_set()
+    assert capsysbinary.readouterr().out == b'Adding submap to PoseGraph\n'
+
+    SimpleCartographerStarter._forward_output(io.BytesIO(b'FATAL\n'), ready, failed)
+    assert failed.is_set()

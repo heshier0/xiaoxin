@@ -1323,7 +1323,8 @@ def wait_robot_arrive(attempt_id, max_wait_time=600):
 # ===================== Java 任务转发 =====================
 def report_pending_task_result(nav_state=None):
     nav_state = nav_state or query_robot_nav_state()
-    result = (nav_state or {}).get("task_result") or {}
+    pending = (nav_state or {}).get("pending_task_results") or []
+    result = pending[0] if pending else (nav_state or {}).get("task_result") or {}
     if (not result or result.get("status") == "RUNNING" or
             result.get("acknowledged", True)):
         return False
@@ -1351,17 +1352,29 @@ def report_pending_task_result(nav_state=None):
         return False
 
 
-def retry_pending_task_results():
-    for _ in range(24):
+def retry_pending_task_results(continuous=False):
+    attempts = 0
+    while continuous or attempts < 24:
+        if continuous and TASK_DISPATCH_LOCK.locked():
+            time.sleep(5)
+            continue
         nav_state = query_robot_nav_state()
-        result = (nav_state or {}).get("task_result") or {}
+        pending = (nav_state or {}).get("pending_task_results") or []
+        result = pending[0] if pending else (nav_state or {}).get("task_result") or {}
         if not result or result.get("acknowledged", True):
-            return
-        if result.get("status") != "RUNNING":
-            if report_pending_task_result(nav_state):
+            if not continuous:
                 return
+            time.sleep(15)
+            continue
+        if result.get("status") != "RUNNING" and report_pending_task_result(nav_state):
+            attempts = 0
+            if not continuous:
+                return
+            continue
+        attempts += 1
         time.sleep(5)
     logger.warning("仍有机器人任务结果未能向服务端补报")
+
 
 def send_client_task(client_data):
     try:
@@ -2358,7 +2371,8 @@ if __name__ == "__main__":
     # 创建一个后台线程来运行任务调度器，使其与主程序并行工作
     mqtt_dispatcher_thread = threading.Thread(target=mqtt_task_dispatcher, daemon=True)
     mqtt_dispatcher_thread.start()
-    result_recovery_thread = threading.Thread(target=retry_pending_task_results, daemon=True)
+    result_recovery_thread = threading.Thread(
+        target=retry_pending_task_results, kwargs={"continuous": True}, daemon=True)
     result_recovery_thread.start()
 
     logger.info("=" * 50)

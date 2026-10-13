@@ -1,6 +1,6 @@
 # RK3588 Mali GPU 启用与查询
 
-本文适用于机器人的 RK3588 板（`user@192.168.42.1`，Ubuntu 22.04，内核 `5.10.198-rt89`）。2026-10-12 实测：内核已识别 Mali-G610，但安装用户态驱动前，OpenGL ES 使用 CPU 上的 `llvmpipe`；安装后通过 GBM 查询到 `Mali-G610`。以下命令默认在机器人板端执行；下载和传输部分在本机执行。
+本文适用于机器人的 RK3588 板（`user@192.168.42.1`，Ubuntu 22.04，内核 `5.10.198-rt89`）。2026-10-12 实测：原系统由 `llvmpipe` 软件渲染；安装 `libmali` 后可通过 GBM 调用 Mali；安装配套 Panfork Mesa 后，WebKitGTK 的渲染器为 `Mali-G610 (Panfrost)`。以下命令默认在机器人板端执行；下载和传输部分在本机执行。
 
 ## 1. 安装前检查
 
@@ -42,11 +42,11 @@ sudo apt-get install /tmp/libmali-valhall-g610-g13p0-x11-wayland-gbm_1.9-1_arm64
 
 ## 3. 配置检查
 
-此 deb 自动写入以下配置，无须手工替换系统的 Mesa 库：
+此 deb 自动写入以下文件：
 
 | 路径 | 内容或作用 |
 | --- | --- |
-| `/etc/ld.so.conf.d/00-aarch64-mali.conf` | 将 `/usr/lib/aarch64-linux-gnu/mali` 加入动态库搜索路径 |
+| `/etc/ld.so.conf.d/00-aarch64-mali.conf` | 默认将 `/usr/lib/aarch64-linux-gnu/mali` 加入全局动态库搜索路径 |
 | `/lib/firmware/mali_csffw.bin` | Mali CSF 固件 |
 | `/etc/OpenCL/vendors/mali.icd` | 指向 `libmali.so.1`；仅表示 ICD 文件已配置，不代表已验证 OpenCL 应用 |
 
@@ -60,14 +60,21 @@ ls -l /lib/firmware/mali_csffw.bin
 ldconfig -p | grep -E 'libEGL.so.1|libGLESv2.so.2|libgbm.so.1'
 ```
 
-`ldconfig -p` 中这些库的首选路径应为 `/usr/lib/aarch64-linux-gnu/mali/`。安装时已运行 `ldconfig`；如果配置文件存在但缓存尚未更新，再执行 `sudo ldconfig`。本板无需修改设备树，也无需重启。
+本板运行 X11 桌面。实测将 Mali 库设为全局首选后，新启动的 `robot` 的 WebKit 子进程报 `Could not create default EGL display: EGL_NOT_INITIALIZED`；Mali EGL 在当前 X11 会话中初始化失败。为保留桌面可用性，已注释上述配置文件中的 Mali 路径并执行 `sudo ldconfig`，使普通图形程序继续加载 Mesa。当前配置为：
+
+```text
+# X11 桌面暂用 Mesa EGL；Mali GBM 程序按需指定库路径
+# /usr/lib/aarch64-linux-gnu/mali
+```
+
+如需在同型号板上修复相同问题，注释该路径后执行 `sudo ldconfig`，再重启受影响的图形程序；不必卸载驱动或重启机器人。`ldconfig -p` 中 EGL/GLES/GBM 的首选路径此时应为 `/lib/aarch64-linux-gnu/`。需要 Mali 的 GBM 程序可单独设置 `LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/mali`。
 
 ## 4. 查询是否真正使用 GPU
 
-仅有 `/dev/mali0` 或 `libmali` 还不能证明应用在使用 GPU。机器人当前没有 X11/Wayland 图形会话，应经 GBM 创建 EGL/OpenGL ES 上下文。在机器人板端运行以下命令，使用系统自带的 Python 3，不需安装测试软件：
+仅有 `/dev/mali0` 或 `libmali` 还不能证明应用在使用 GPU。当前 X11 会话不能使用这套 Mali EGL，但 GBM 可以。在机器人板端运行以下命令，显式选择 Mali 库并通过 GBM 创建 EGL/OpenGL ES 上下文；只使用系统自带的 Python 3：
 
 ```bash
-python3 - <<'PY'
+LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/mali python3 - <<'PY'
 import ctypes
 import os
 
@@ -117,4 +124,75 @@ Vendor: ARM
 Renderer: Mali-G610
 ```
 
-若显示 `llvmpipe`，仍在使用 CPU 软件渲染。若直接对默认 EGL display 调用 `eglInitialize` 得到 `0x3001`，应先确认当前是否为无图形会话的 TTY，并使用上面的 GBM 方法验证。可用 `dmesg | grep -i 'mali.*firmware'` 检查固件是否在首次创建上下文时加载。GPU 驱动可用只表示应用具备调用它的条件；具体应用仍需使用 EGL/OpenGL ES、OpenCL 等对应接口。
+若显示 `llvmpipe`，仍在使用 CPU 软件渲染。上面的命令通过 `LD_LIBRARY_PATH` 单独验证专有 `libmali`；WebKitGTK 使用下一节的 Panfork Mesa。可用 `dmesg | grep -i 'mali.*firmware'` 检查固件是否加载。
+
+## 5. WebKitGTK 使用 Mali 渲染
+
+本板的专有 `libmali` 可通过 GBM 工作，但在当前 X11 会话中无法初始化 WebKit 所需的默认 EGL display（`EGL_NOT_INITIALIZED`）。只重启 `robot` 或切换同包的纯 X11 变体不能解决。经隔离测试，Panfork Mesa 可在当前内核上创建 Mali 上下文；实际安装后，系统自带 WebKitGTK 2.50.4 的诊断页显示 `Policy: always` 和 `GL_RENDERER: Mali-G610 (Panfrost)`。
+
+### 5.1 下载与安装
+
+软件来源：[Panfork Mesa PPA 的 Jammy arm64 包索引](https://ppa.launchpadcontent.net/jjriek/panfork-mesa/ubuntu/dists/jammy/main/binary-arm64/Packages.xz)。本次使用 Mesa 版本 `1:23.0.5-0ubuntu1~panfork~git221210.120202c6757~j3`，固件包版本 `1.0.4`。安装会替换 `libegl-mesa0`、`libgbm1`、`libgl1-mesa-dri`、`libglapi-mesa`、`libglx-mesa0`，新增 `mali-g610-firmware`，并移除 `libgl1-amber-dri`。先保存当前 Mesa 包的回退文件，再执行安装。
+
+在可访问 PPA 的本机下载，并传到板端：
+
+```bash
+repo=https://ppa.launchpadcontent.net/jjriek/panfork-mesa/ubuntu
+version=23.0.5-0ubuntu1~panfork~git221210.120202c6757~j3
+mkdir -p /tmp/panfork-plan
+for name in libegl-mesa0 libgbm1 libgl1-mesa-dri libglapi-mesa libglx-mesa0; do
+  curl -fL "$repo/pool/main/m/mesa/${name}_${version}_arm64.deb" -o "/tmp/panfork-plan/${name}.deb"
+done
+curl -fL "$repo/pool/main/m/mali-g610-firmware/mali-g610-firmware_1.0.4_all.deb" -o /tmp/panfork-plan/firmware.deb
+ssh user@192.168.42.1 'mkdir -p /tmp/panfork-plan'
+scp /tmp/panfork-plan/*.deb user@192.168.42.1:/tmp/panfork-plan/
+```
+
+在板端备份当前包，并先模拟安装：
+
+```bash
+mkdir -p /tmp/panfork-rollback
+(cd /tmp/panfork-rollback && apt-get download \
+  libegl-mesa0=23.2.1-1ubuntu3.1~22.04.4 \
+  libgbm1=23.2.1-1ubuntu3.1~22.04.4 \
+  libgl1-mesa-dri=23.2.1-1ubuntu3.1~22.04.4 \
+  libglapi-mesa=23.2.1-1ubuntu3.1~22.04.4 \
+  libglx-mesa0=23.2.1-1ubuntu3.1~22.04.4 \
+  libgl1-amber-dri=21.3.9-0ubuntu1~22.04.2)
+apt-get -s install /tmp/panfork-plan/*.deb
+```
+
+该固件包的安装脚本对 `g18p0` 会暂时错误地选用 `g15p0`；先单独安装固件，再立即运行包内的 `set-mali-firmware.sh` 切回 `g18p0`。本板验证的固件 SHA-256 为 `122f1ecc14d2de0fe93fc025f8c77e4531abd004fa172ffe69e40cd7d15d5c66`：
+
+```bash
+sudo apt-get install -y --no-install-recommends /tmp/panfork-plan/firmware.deb
+sudo /usr/bin/set-mali-firmware.sh
+sha256sum /lib/firmware/mali_csffw.bin
+sudo apt-get install -y --no-install-recommends /tmp/panfork-plan/lib*.deb
+```
+
+保留 `/etc/ld.so.conf.d/00-aarch64-mali.conf` 中注释掉的 Mali 路径，让 WebKitGTK 使用 Panfork Mesa。当前系统未添加 PPA 到 apt 源；软件包由上述 deb 安装。
+
+### 5.2 查询与验收
+
+板端已有 WebKitGTK 测试程序，可短时打开诊断页并自动退出：
+
+```bash
+timeout 12 env DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority \
+  /usr/lib/aarch64-linux-gnu/webkit2gtk-4.1/MiniBrowser webkit://gpu/stdout \
+  > /tmp/panfork-webkit-check.log 2>&1 || true
+grep -E '"Policy"|"Renderer"|"GL_RENDERER"|"GL_VENDOR"' /tmp/panfork-webkit-check.log | head
+sudo fuser -v /dev/mali0
+systemctl is-active xiaoxin.service
+```
+
+本板实测 `Policy: always`、`GL_RENDERER: Mali-G610 (Panfrost)`。重启后的 `robot` 与 `eye-app` 及其 WebKit 子进程均打开 `/dev/mali0`，两块屏幕的窗口恢复正常。诊断页同时显示 `DMABuf (Supported buffers: Shared Memory)`；当前 Xorg 仍是软件渲染，不能把 WebKit 已使用 GPU 等同于整个桌面完成硬件加速。
+
+若界面异常，可使用板端已保存的原 Mesa 包回退。2026-10-12 实测回退模拟只会降级上述 5 个 Mesa 包并恢复 `libgl1-amber-dri`，不会卸载其他组件：
+
+```bash
+apt-get -s install --allow-downgrades /home/user/gpu-mesa-rollback-2026-10-12/*.deb
+sudo apt-get install -y --allow-downgrades /home/user/gpu-mesa-rollback-2026-10-12/*.deb
+```
+
+同目录还保存了原始 `g18p0` 固件 `mali_csffw.bin`。回退 Mesa 时可保留已安装的固件包，不要在未恢复固件文件前移除它。

@@ -190,7 +190,7 @@ bool is_hand_device(uint8_t device_id) {
 bool is_head_device(uint8_t device_id) {
     return device_id == HEAD_V_ID || device_id == HEAD_H_ID;
 }
-
+ma
 bool is_foot_device(uint8_t device_id) {
     return device_id == unit::LEFT_FOOT || device_id == unit::RIGHT_FOOT;
 }
@@ -364,7 +364,7 @@ RobotNode::RobotNode() : Node("robot_controller") {
         "shutdown_info",
         rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
     shutdown_log_path_ = declare_parameter<std::string>(
-        "shutdown_log_path", "/home/user/robot_xiaoxin_ws/shutdown_info.log");
+        "shutdown_log_path", "shutdown_info.log");
 
     // 创建UDP传输
     // Default to loopback for local testing (override via ROS params for real robot hardware).

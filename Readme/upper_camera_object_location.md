@@ -1,5 +1,7 @@
 # 上相机深度图区域定位测试
 
+当前定位依赖：导航模式下 `map→odom` 由 AMCL 发布；采集工具只要求查询到同一时刻的 `map→camera_upper_color_optical_frame` 与 `map→base_link`，并不要求启动 Cartographer。地图 tag JSON 必须与 AMCL 加载的 YAML/PGM 属于同一地图版本。
+
 ## 当前流程
 
 当前没有目标识别算法，因此测试程序把深度图中人工选择的矩形区域当作“目标”。完整流程由两个工具组成：

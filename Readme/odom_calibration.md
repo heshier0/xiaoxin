@@ -1,6 +1,8 @@
 # 轮速里程计标定流程
 
-本文记录差速轮速里程计的 yaw 标定方法。当前机器人轮速里程计由 `/foot_state` 积分生成 `/wheel_odom`，再和 IMU gyro-z 通过 `robot_localization` EKF 融合，发布 `/odom`。
+适用范围：此页保留旧机器人 `192.168.88.75` 的标定记录与命令。当前仓库 `wheel_odometry_ekf.launch.py` 默认轮距为 `0.349 m`，EKF `imu0_config` 全为 `false`；IMU 可独立作为测量参考，但当前 `/odom` 不融合 IMU。`ROS_DOMAIN_ID=29` 和 `/home/user/robot_xiaoxin_ws` 也应按目标机 unit 修改。
+
+本文记录差速轮速里程计的 yaw 标定方法。当前机器人轮速里程计由 `/foot_state` 积分生成 `/wheel_odom`，随后由 `robot_localization` EKF 发布 `/odom`；当前 EKF 的 IMU 观测全部关闭。
 
 ## 适用范围
 
@@ -46,13 +48,13 @@ ssh user@192.168.88.75 "curl -s --max-time 3 http://127.0.0.1:2333/nav_state"
 ssh user@192.168.88.75 "export ROS_DOMAIN_ID=29; source /opt/ros/humble/setup.bash >/dev/null 2>&1; source /home/user/robot_xiaoxin_ws/install/setup.bash >/dev/null 2>&1; ros2 param get /wheel_odom_from_foot wheel_base_m; ros2 topic list | grep -E '^/cmd_vel_pre_collision$|^/cmd_vel$|^/wheel_odom$|^/odom$|^/imu/data_raw$'"
 ```
 
-4. 确认 IMU 已完成静态零偏标定，并且 EKF 只融合 IMU `yaw_rate`：
+4. 确认 IMU 已完成静态零偏标定，并核对 EKF 当前是否使用 IMU：
 
 ```bash
 ssh user@192.168.88.75 "export ROS_DOMAIN_ID=29; source /opt/ros/humble/setup.bash >/dev/null 2>&1; source /home/user/robot_xiaoxin_ws/install/setup.bash >/dev/null 2>&1; ros2 param get /ekf_filter_node imu0_config; ros2 topic echo /imu/data_raw --once --field angular_velocity_covariance"
 ```
 
-期望 `imu0_config` 第 12 位为 `True`：
+当前仓库 `imu0_config` 应全部为 `False`；下面是旧现场曾使用的 gyro-z 融合配置，仅作为历史对照：
 
 ```text
 [False, False, False,
@@ -304,7 +306,7 @@ ssh user@192.168.88.75 "export ROS_DOMAIN_ID=29; source /opt/ros/humble/setup.ba
 参数含义：
 
 ```text
-/cmd_vel_pre_collision  速度链路入口，仍经过 collision monitor 和 rotation_safety_filter
+/cmd_vel_pre_collision  碰撞监控输入；绕过速度复用与平滑，仅用于隔离标定
 0.18 / -0.18            低速旋转角速度，单位 rad/s
 8                       旋转持续秒数
 2                       旋转前后静止等待秒数
@@ -360,7 +362,9 @@ estimated wheel_base_m:         0.297
 wheel_base_m = 0.298
 ```
 
-## 写入参数
+## 历史写入参数（本次记录，非当前仓库）
+
+以下代码块保留当时将轮距设为 `0.298 m` 的操作记录。当前仓库默认是 `0.349 m`；新标定应先测量当前机型的底盘轮距和轮速，再同时核对底盘控制与轮速节点参数。
 
 修改 `wheel_odom_from_foot.py` 默认值：
 

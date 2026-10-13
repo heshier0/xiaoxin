@@ -43,6 +43,24 @@ def test_recovered_point_arrival_reports_name_without_finishing_task():
     assert calls[1] == ("robot", {"json": {"attempt_id": "attempt-1"}, "timeout": 10})
 
 
+def test_archived_result_reports_while_new_navigation_is_running():
+    scope, calls = reporting_functions()
+    old = {
+        "task_id": "old-task", "attempt_id": "old-attempt",
+        "task_kind": "NAVIGATION", "task_point_index": 18,
+        "task_point_name": "tag_14", "status": "SUCCEEDED",
+        "acknowledged": False,
+    }
+    nav_state = {
+        "task_result": {"status": "RUNNING", "attempt_id": "new-attempt"},
+        "pending_task_results": [old],
+    }
+
+    assert scope["report_pending_task_result"](nav_state)
+    assert calls[0][1]["json"]["taskId"] == "old-task"
+    assert calls[1][1]["json"] == {"attempt_id": "old-attempt"}
+
+
 def test_recovered_failed_return_home_reports_reason_and_no_point():
     scope, calls = reporting_functions()
     result = {"task_id": "task-2", "attempt_id": "attempt-2", "task_kind": "RETURN_HOME",

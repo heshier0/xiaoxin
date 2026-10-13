@@ -180,6 +180,7 @@ def generate_launch_description():
         package='rclcpp_components',
         executable='component_container_isolated',
         prefix=['taskset -c ', nav2_cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[configured_params, {'autostart': autostart}],
         arguments=['--ros-args', '--log-level', log_level],
         remappings=remappings,
@@ -257,6 +258,7 @@ def generate_launch_description():
         executable='auto_docking_node',
         name='auto_docking_node',
         prefix=['taskset -c ', auto_docking_cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[docking_params, {
             'cmd_vel_topic': alignment_cmd_topic,
         }],
@@ -268,6 +270,7 @@ def generate_launch_description():
         executable='aruco_detector',
         name='aruco_detector',
         prefix=['taskset -c ', auto_docking_cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[docking_params],
         output='screen',
     )
@@ -292,6 +295,7 @@ def generate_launch_description():
         executable='collision_monitor',
         name='collision_monitor',
         prefix=['taskset -c ', collision_monitor_cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[configured_params],
         output='screen',
     )
@@ -301,6 +305,7 @@ def generate_launch_description():
         executable='rotation_safety_filter',
         name='rotation_safety_filter',
         prefix=['taskset -c ', rotation_safety_cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[{
             'raw_cmd_topic': 'cmd_vel_pre_collision',
             'collision_cmd_topic': 'cmd_vel_collision',

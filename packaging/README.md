@@ -94,6 +94,6 @@ sudo journalctl -u xiaoxin.service -f
 udev 规则由 deb 安装并自动重新加载。
 
 地图、运行状态和日志分别位于 `/var/lib/robot-xiaoxin/maps`、
-`/var/lib/robot-xiaoxin/state`、`/var/log/robot-xiaoxin`。地图只在首次安装时导入，升级
+`/var/lib/robot-xiaoxin/state`、`/home/user/robot_log`。地图只在首次安装时导入，升级
 不会覆盖现场地图或状态。新机器人仍需由基础镜像完成 eth0/eth1/AP 网络配置；相机 USB
 端口、激光序列号和标定参数不同的机器还需调整站点配置。

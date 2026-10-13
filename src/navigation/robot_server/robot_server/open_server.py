@@ -6,6 +6,8 @@ import fcntl
 import os
 import sys
 
+from rclpy.utilities import remove_ros_args
+
 from slam_control.site_paths import default_map_prefix
 
 from robot_server.http_server_v2 import NavigationServerV2
@@ -52,7 +54,7 @@ def main():
         help='启用导航 debug bag 录制'
     )
     
-    args = parser.parse_args()
+    args = parser.parse_args(remove_ros_args(args=sys.argv)[1:])
     navigation_manager = SlamProcessManager(default_map_prefix())
     print("server port:", args.port)
     server = NavigationServerV2(

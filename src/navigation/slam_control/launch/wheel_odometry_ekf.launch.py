@@ -24,6 +24,7 @@ def generate_launch_description():
         executable='wheel_odom_from_foot',
         name='wheel_odom_from_foot',
         prefix=['taskset -c ', cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         output='screen',
         parameters=[{
             'use_sim_time': use_sim_time,
@@ -45,6 +46,7 @@ def generate_launch_description():
         executable='imu_gyro_bias_filter',
         name='imu_gyro_bias_filter',
         prefix=['taskset -c ', cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         output='screen',
         parameters=[{
             'use_sim_time': use_sim_time,
@@ -59,6 +61,7 @@ def generate_launch_description():
         executable='ekf_node',
         name='ekf_filter_node',
         prefix=['taskset -c ', cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         output='screen',
         parameters=[
             ekf_params,

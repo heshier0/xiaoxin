@@ -16,6 +16,21 @@ DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"
 # convergence loop executes here, not in http_server.py.
 SINGLE_FINAL_STABLE_HOLD_SEC = float(
     os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
+NAV_DIAGNOSTIC_STALL_SEC = max(
+    5.0, float(os.environ.get("ROBOT_NAV_DIAGNOSTIC_STALL_SEC", "20")))
+NAV_DIAGNOSTIC_BAG_SEC = max(
+    5.0, float(os.environ.get("ROBOT_NAV_DIAGNOSTIC_BAG_SEC", "30")))
+
+
+def navigation_stall_elapsed(baseline_pose, baseline_time, pose, now):
+    """返回最近一次明显移动后的时间与静止时长。"""
+    moved = math.hypot(pose[0] - baseline_pose[0], pose[1] - baseline_pose[1])
+    yaw = abs(math.atan2(
+        math.sin(pose[2] - baseline_pose[2]),
+        math.cos(pose[2] - baseline_pose[2])))
+    if moved >= 0.08 or yaw >= 0.20:
+        return pose, now, 0.0
+    return baseline_pose, baseline_time, now - baseline_time
 
 
 def depth_obstacle_status_error(
@@ -104,6 +119,7 @@ class NavigationTaskManager:
             os.path.join(state_path, "navigation_task_result.json")
             if state_path else None)
         self._task_result_lock = threading.Lock()
+        self._pending_task_results = []
         self._task_result = self._load_task_result()
         if self._task_result and self._task_result.get("status") == "RUNNING":
             self._task_result.update({
@@ -135,8 +151,7 @@ class NavigationTaskManager:
             allowed_states += (error_state,)
         if state not in allowed_states:
             return False
-        with self._task_result_lock:
-            return not self._task_result or self._task_result.get("acknowledged", True)
+        return True
 
     def start_single(self, pose, task_context=None):
         return self._start_task('SINGLE', pose, task_context)
@@ -202,7 +217,7 @@ class NavigationTaskManager:
                 return False
             with self._task_result_lock:
                 if self._task_result and not self._task_result.get("acknowledged", True):
-                    return False
+                    self._pending_task_results.append(dict(self._task_result))
                 self._task_result = dict(task_context or {})
                 self._task_result.update({
                     "status": "RUNNING",
@@ -289,6 +304,9 @@ class NavigationTaskManager:
 
             if mode == 'SINGLE':
                 def _wait_nav_result():
+                    baseline_pose = server.navigator.getCurrentPose()
+                    baseline_time = time.monotonic()
+                    stall_reported = False
                     while not server.navigator.isTaskComplete():
                         if server._get_state() == self.RobotState.CANCELLING:
                             return None
@@ -296,6 +314,41 @@ class NavigationTaskManager:
                             return self.TaskResult.FAILED
                         if server._get_state() == self.RobotState.CANCELLING:
                             return None
+                        pose = server.navigator.getCurrentPose()
+                        baseline_pose, baseline_time, still_sec = navigation_stall_elapsed(
+                            baseline_pose, baseline_time, pose, time.monotonic())
+                        distance = math.hypot(
+                            pose[0] - float(data['x']), pose[1] - float(data['y']))
+                        if (not stall_reported and
+                                still_sec >= NAV_DIAGNOSTIC_STALL_SEC and distance > 0.25):
+                            stall_reported = True
+                            try:
+                                with server._scan_lock:
+                                    scan = server._last_scan
+                                    scan_age = (time.monotonic() - server._last_scan_monotonic
+                                                if scan is not None else None)
+                                valid_ranges = (
+                                    [r for r in scan.ranges if math.isfinite(r) and
+                                     scan.range_min <= r <= scan.range_max]
+                                    if scan is not None else [])
+                                motion = server._get_motion_snapshot()
+                                localization = server._get_localization_status()
+                                bag_path = server._start_bag_record(
+                                    task_label="diag_navigation_stall", diagnostic=True,
+                                    duration=NAV_DIAGNOSTIC_BAG_SEC)
+                                logger.warning(
+                                    "Navigation stall: task=%s attempt=%s goal=%s "
+                                    "pose=(%.3f,%.3f,%.3f) distance=%.3f still=%.1fs "
+                                    "motion=%s scan_age=%s scan_valid=%d scan_min=%s "
+                                    "localization=%s bag=%s",
+                                    (task_context or {}).get('task_point_name'),
+                                    (task_context or {}).get('attempt_id'),
+                                    data, pose[0], pose[1], pose[2], distance,
+                                    still_sec, motion, scan_age, len(valid_ranges),
+                                    min(valid_ranges) if valid_ranges else None,
+                                    localization, bag_path)
+                            except Exception:
+                                logger.exception("Navigation stall diagnostic failed")
                         time.sleep(0.5)
                     return server.navigator.getResult()
 
@@ -520,7 +573,14 @@ class NavigationTaskManager:
         try:
             with open(self._task_result_path, "r", encoding="utf-8") as result_file:
                 data = json.load(result_file)
-            return data if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                return None
+            pending = data.pop("_pending_task_results", [])
+            if isinstance(pending, list):
+                self._pending_task_results = [
+                    record for record in pending if isinstance(record, dict)
+                    and not record.get("acknowledged", True)]
+            return data
         except FileNotFoundError:
             return None
         except (OSError, json.JSONDecodeError) as error:
@@ -535,7 +595,10 @@ class NavigationTaskManager:
         fd, temp_path = tempfile.mkstemp(prefix=".navigation_task_result_", dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as result_file:
-                json.dump(result, result_file, ensure_ascii=False)
+                json.dump({
+                    **result,
+                    "_pending_task_results": self._pending_task_results,
+                }, result_file, ensure_ascii=False)
                 result_file.flush()
                 os.fsync(result_file.fileno())
             os.replace(temp_path, self._task_result_path)
@@ -574,11 +637,21 @@ class NavigationTaskManager:
         with self._task_result_lock:
             return dict(self._task_result) if self._task_result else None
 
+    def get_pending_task_results(self):
+        with self._task_result_lock:
+            return [dict(record) for record in self._pending_task_results]
+
     def acknowledge_task_result(self, attempt_id):
         with self._task_result_lock:
-            if not self._task_result or self._task_result.get("attempt_id") != attempt_id:
-                return False
-            self._task_result["acknowledged"] = True
+            if self._task_result and self._task_result.get("attempt_id") == attempt_id:
+                self._task_result["acknowledged"] = True
+            else:
+                index = next((
+                    i for i, record in enumerate(self._pending_task_results)
+                    if record.get("attempt_id") == attempt_id), None)
+                if index is None:
+                    return False
+                del self._pending_task_results[index]
             self._persist_task_result(self._task_result)
             return True
 

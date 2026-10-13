@@ -18,6 +18,7 @@ def generate_launch_description():
         name='lslidar_driver_node',
         namespace='x10',
         prefix=['taskset -c ', cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[driver_config],
         remappings=[('/x10/scan', '/scan')],
         output='screen',

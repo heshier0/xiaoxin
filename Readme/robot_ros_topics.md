@@ -2,6 +2,22 @@
 
 记录时间：2026-07-09
 
+## 当前仓库主链路速查
+
+仓库默认 `ROS_DOMAIN_ID=31`（`packaging/start_robot_service.sh`，可覆盖）；正常导航定位使用 AMCL 的 `/amcl_pose`、`/map` 和 `map→odom`。EKF 当前只融合轮速配置，`imu0_config` 全为 `false`。`ROBOT_USE_DEPTH_OBSTACLES=false` 时深度 filter 即使发布点云，Nav2 也不消费；开启深度模式后局部和全局 costmap 都接收 `/depth_obstacles/points`。
+
+```text
+/cmd_vel_controller、/cmd_vel_recovery、/cmd_vel_alignment
+  → velocity_command_mux → /cmd_vel_nav
+  → velocity_smoother → /cmd_vel_pre_collision
+  → collision_monitor → /cmd_vel_collision
+  → rotation_safety_filter → /cmd_vel
+```
+
+以下清单和 2026-07-09 的完整 topic 快照记录的是当时实机，不能当作当前默认运行时的完整清单。实时值请在目标机加载其 ROS 环境后执行 `ros2 topic list -t`。
+
+## 2026-07-09 实机与旧链路记录
+
 本文档汇总 **小新机器人 `xiaoxin.service` 正常运行栈** 中使用的 ROS2 topic 及其消息类型。内容来自仓库源码、launch 配置、[`xiaoxin_service_startup.md`](xiaoxin_service_startup.md) 中的启动顺序，以及 2026-07-09 在机器人 `192.168.88.75` 上的 `ros2 topic list -t` 实机核对。
 
 ## 如何实机验证
@@ -10,8 +26,8 @@
 
 ```bash
 source /opt/ros/humble/setup.bash
-source ~/robot_xiaoxin_ws/install/setup.bash
-export ROS_DOMAIN_ID=39
+source /opt/robot-xiaoxin/install/setup.bash  # Debian 包部署；旧工作区改用实际 install/setup.bash
+export ROS_DOMAIN_ID=31  # 仓库脚本默认值；如有环境覆盖，以目标机 unit 为准
 ros2 topic list -t | sort
 ```
 

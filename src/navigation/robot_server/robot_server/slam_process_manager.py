@@ -6,6 +6,7 @@ import time
 import os
 import logging
 import threading
+import sys
 
 # --- 配置与日志 ---
 logging.basicConfig(
@@ -23,7 +24,7 @@ from rclpy.node import Node
 from launch_ros.substitutions import FindPackageShare
 from rclpy.executors import SingleThreadedExecutor
 
-from slam_control.site_paths import default_map_prefix, log_dir as site_log_dir
+from slam_control.site_paths import default_map_prefix
 
 from robot_server.robot_navigator import BasicNavigator, TaskResult
 
@@ -314,12 +315,13 @@ class SimpleCartographerStarter:
     def __init__(self):
         self.process = None
         self.mode = None
-        self.log_file = None
-        self.log_file_path = None
+        self._first_node_seen = threading.Event()
+        self._mapping_failed = threading.Event()
+        self._output_thread = None
         self._stale_patterns = {
             'loc': [
-                '/opt/ros/humble/bin/ros2 launch slam_control amcl_localization.launch.py',
-                '/opt/ros/humble/bin/ros2 launch slam_control localization.launch.py',
+                '/opt/ros/humble/bin/ros2 launch .*slam_control amcl_localization.launch.py',
+                '/opt/ros/humble/bin/ros2 launch .*slam_control localization.launch.py',
                 'nav2_amcl amcl',
                 '__node:=amcl',
                 '__node:=map_server',
@@ -329,7 +331,7 @@ class SimpleCartographerStarter:
                 'cartographer_ros cartographer_node',
             ],
             'mapping': [
-                '/opt/ros/humble/bin/ros2 launch slam_control imu_mapping.launch.py',
+                '/opt/ros/humble/bin/ros2 launch .*slam_control imu_mapping.launch.py',
                 'cartographer_ros cartographer_node',
                 # Mapping and AMCL are mutually exclusive in v2. These also
                 # clean stale processes left by a hard service restart.
@@ -339,7 +341,7 @@ class SimpleCartographerStarter:
                 '__node:=lifecycle_manager_localization',
             ],
             'update': [
-                '/opt/ros/humble/bin/ros2 launch slam_control update_mapping.launch.py',
+                '/opt/ros/humble/bin/ros2 launch .*slam_control update_mapping.launch.py',
                 'cartographer_ros cartographer_node',
                 'nav2_amcl amcl',
                 '__node:=amcl',
@@ -379,54 +381,53 @@ class SimpleCartographerStarter:
         cmd = self._build_command(mode, map_file, configuration_basename=configuration_basename)
         logger.info(f"启动: {' '.join(cmd)}")
         
-        # 确保日志目录存在
-        log_d = site_log_dir()
-        if not log_d.endswith(os.sep):
-            log_d = log_d + os.sep
-        if not os.path.exists(log_d):
-            os.makedirs(log_d, exist_ok=True)
-        time_str = time.strftime("%Y%m%d_%H%M%S")
-        log_file_path = os.path.join(log_d, f"log_localization_mapping_{time_str}.log")
-        self.log_file_path = log_file_path
-        self.log_file = open(log_file_path, "a")
-        
+        self._first_node_seen = threading.Event()
+        self._mapping_failed = threading.Event()
         self.mode = mode
         self.process = subprocess.Popen(
             cmd, preexec_fn=os.setsid,
-            stdout=self.log_file,
+            stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True
         )
+        self._output_thread = threading.Thread(
+            target=self._forward_output,
+            args=(self.process.stdout, self._first_node_seen, self._mapping_failed),
+            daemon=True,
+        )
+        self._output_thread.start()
         return self.process
     
     def is_alive(self):
         return self.process is not None and self.process.poll() is None
 
-    def wait_for_first_mapping_node(self, timeout_sec=20.0):
-        """Wait until PoseGraph receives the first mapping node.
+    @staticmethod
+    def _forward_output(stream, ready, failed):
+        try:
+            for line in stream:
+                if b'Adding submap to PoseGraph' in line:
+                    ready.set()
+                if b'Check failed:' in line or b'FATAL' in line:
+                    failed.set()
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+        finally:
+            stream.close()
 
-        `Adding submap to PoseGraph` is emitted from PoseGraph2D::AddNode(), so
-        it is a stronger readiness signal than merely seeing a trajectory ID.
-        """
+    def wait_for_first_mapping_node(self, timeout_sec=20.0):
+        """等待建图进程输出首个 PoseGraph 节点。"""
         deadline = time.monotonic() + max(1.0, float(timeout_sec))
-        offset = 0
         while time.monotonic() < deadline:
+            if self._first_node_seen.is_set():
+                logger.info('Fresh mapping first PoseGraph node is ready.')
+                return True, 'first_pose_graph_node_ready'
+            if self._mapping_failed.is_set():
+                return False, 'cartographer_fatal_before_first_node'
             if not self.is_alive():
+                if self._output_thread:
+                    self._output_thread.join(timeout=0.2)
+                if self._first_node_seen.is_set():
+                    return True, 'first_pose_graph_node_ready'
                 return False, 'cartographer_process_exited_before_first_node'
-            path = self.log_file_path
-            if path and os.path.exists(path):
-                try:
-                    with open(path, 'r', errors='replace') as handle:
-                        handle.seek(offset)
-                        chunk = handle.read()
-                        offset = handle.tell()
-                    if 'Adding submap to PoseGraph' in chunk:
-                        logger.info('Fresh mapping first PoseGraph node is ready.')
-                        return True, 'first_pose_graph_node_ready'
-                    if 'Check failed:' in chunk or 'FATAL' in chunk:
-                        return False, 'cartographer_fatal_before_first_node'
-                except Exception as error:
-                    logger.warning('Unable to inspect mapping log readiness: %s', error)
             time.sleep(0.2)
         return False, 'mapping_first_node_timeout'
 
@@ -446,7 +447,8 @@ class SimpleCartographerStarter:
             # the localization backend.
             # start_robot_service / xiaoxin.service 已启动 wheel_odometry_ekf，避免第二套 EKF+/wheel_odom
             cmd.append('launch_wheel_odometry_ekf:=false')
-        
+        if os.environ.get("ROS_NODE_PREFIX"):
+            cmd[2:2] = ["--launch-prefix", os.environ["ROS_NODE_PREFIX"]]
         return cmd
     
     def stop(self):
@@ -469,9 +471,9 @@ class SimpleCartographerStarter:
             finally:
                 self.process = None
                 self.mode = None
-                if self.log_file:
-                    self.log_file.close()
-                    self.log_file = None
+                if self._output_thread:
+                    self._output_thread.join(timeout=1.0)
+                    self._output_thread = None
             time.sleep(1)
 
 

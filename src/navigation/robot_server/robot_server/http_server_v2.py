@@ -29,7 +29,7 @@ from robot_server.http_server import NavigationServer, RobotState, logger
 from robot_server.localization_health import evaluate_amcl_freshness
 
 
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-20260929-aruco-logging-fix"
+NAV_V2_BUILD_ID = "xiaoxin-nav-v2-20261013-idle-task-admission"
 
 
 def _env_float(name, default):

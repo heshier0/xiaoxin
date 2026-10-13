@@ -14,7 +14,7 @@ fi
 : "${ROBOT_MAP_DIR:=${ROBOT_XIAOXIN_WS}/maps}"
 : "${ROBOT_DEFAULT_MAP_STEM:=myfloor3}"
 # : "${ROBOT_DEFAULT_MAP_PATH:=/data/maps/building1}"
-: "${ROBOT_LOG_DIR:=${HOME}/ros_log}"
+: "${ROBOT_LOG_DIR:=/home/user/robot_log}"
 : "${ROBOT_STATE_DIR:=${ROBOT_XIAOXIN_WS}/robot_state}"
 : "${ROBOT_USE_DEPTH_OBSTACLES:=false}"
 : "${ROBOT_REQUIRE_DEPTH_OBSTACLES:=false}"

@@ -17,9 +17,10 @@ Type=simple
 User=user
 Group=user
 WorkingDirectory=/home/user
+Environment=ROBOT_XIAOXIN_WS=/home/user/robot_xiaoxin_ws
 # 可选：集中覆盖路径（KEY=value），见 robot_xiaoxin_ws/.../config/robot_site.env.sh
 # EnvironmentFile=-/etc/robot/xiaoxin.env
-ExecStart=/usr/bin/bash -lc '/home/user/start_robot_service.sh'
+ExecStart=/usr/bin/bash /home/user/start_robot_service.sh
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

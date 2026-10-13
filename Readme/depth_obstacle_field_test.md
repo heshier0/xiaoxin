@@ -1,6 +1,8 @@
 # D435i 深度放障现场测试
 
-本文档用于验证：**深度相机 → `depth_obstacle_filter` → `local_costmap.depth_voxel_layer` → RPP** 整条链路是否按预期工作，并判断是否需要进入 **DepthAwareController** 阶段。
+适用范围：这是可选深度模式的放障验收方案。测试前在目标机确认 `ROBOT_USE_DEPTH_OBSTACLES=true`，Nav2 已加载 `nav2_params_depth_obstacles.yaml`；如需验证导航前拒绝行为，还要确认 `ROBOT_REQUIRE_DEPTH_OBSTACLES=true`。仓库默认两者均为 `false`。当前深度模式同时在局部和全局 costmap 加入深度障碍，本文原测试矩阵偏重局部层，观察绕行时也应记录全局 costmap。
+
+本文档用于验证：**深度相机 → `depth_obstacle_filter` → 局部/全局 costmap → RPP** 整条链路是否按预期工作，并判断是否需要进入 **DepthAwareController** 阶段。
 
 相关配置与架构见：
 
@@ -30,8 +32,8 @@
 
 ```bash
 ros2 bag record -o bag_obstacle_test_$(date +%H%M%S) \
-  /tf /odom /scan /cmd_vel_nav /cmd_vel_pre_collision /cmd_vel_collision /cmd_vel \
-  /local_costmap/costmap /plan /depth_obstacles/points \
+  /tf /odom /scan /cmd_vel_controller /cmd_vel_nav /cmd_vel_pre_collision /cmd_vel_collision /cmd_vel \
+  /local_costmap/costmap /global_costmap/costmap /plan /depth_obstacles/points \
   /depth_obstacle_filter/status /bypass_events
 ```
 
@@ -78,7 +80,7 @@ x ∈ [0.40, 1.20] m
 z ∈ [0.08, 0.80] m
 ```
 
-`depth_voxel_layer` 标记距离：**0.45–2.2 m**；障碍高度有效窗：**0.12–1.2 m**。
+深度模式中 `depth_voxel_layer` 标记距离：**0.45–2.2 m**；障碍高度有效窗：**0.12–1.2 m**。全局 `depth_obstacle_layer` 另按深度 YAML 中的参数标记。
 
 ---
 
@@ -378,7 +380,7 @@ ros2 topic hz /local_costmap/costmap --window 5
 | 导航前 sanity gate | `front_corridor_points > 3` 或 `closest_x < 0.8 m` | 下发前拒绝（`depth_false_obstacle`） |
 | depth_voxel 距离 | 0.45–2.2 m | costmap 标记范围 |
 | 障碍高度 | 0.12–1.2 m | 过低可能漏检 |
-| RPP `desired_linear_vel` | 0.20 m/s | 巡航期望速度 |
+| RPP `desired_linear_vel` | 0.30 m/s | 巡航期望速度，实际受限速链约束 |
 | inflation_radius | 0.58 m | 窄道易“封路” |
 | collision_monitor 源 | `/scan` | 不直接吃深度点云 |
 

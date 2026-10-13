@@ -63,6 +63,7 @@ def generate_launch_description():
         executable='cartographer_node',
         name='cartographer_node',
         prefix=['taskset -c ', cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[{'use_sim_time': use_sim_time}],
         arguments=cartographer_localization_arguments + [
             '-load_state_filename', pbstream_filename
@@ -77,6 +78,7 @@ def generate_launch_description():
         name='localization_drift_monitor',
         condition=IfCondition(launch_drift_monitor),
         prefix=['taskset -c ', drift_monitor_cpu_affinity],
+        ros_arguments=['--disable-external-lib-logs'],
         parameters=[{
             'use_sim_time': use_sim_time,
             'diagnostic_period_sec': 1.0,

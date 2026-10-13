@@ -1,5 +1,7 @@
 # task_service、xiaoxin 与云端的状态交互
 
+运行范围：本页按 `tools/task_service/task_service.py`、`robot_server/open_server.py` 和 `http_server_v2.py` 的当前代码描述。默认 HTTP 端口为 2333；实际端口和状态以目标机服务环境及 `/nav_state` 为准。日常导航定位当前由 AMCL 提供；任务结果协议与定位算法相互独立。
+
 本文描述仓库代码中的任务与状态契约，覆盖 task_service（HTTP 4333）、xiaoxin `robot_server`（HTTP 2333）、状态落盘以及云端任务状态上报。
 
 ## 组件职责
@@ -56,7 +58,7 @@ sequenceDiagram
 | `CANCELLING` | 正在取消导航或任务 | `true` |
 | `ERROR` | 定位、导航或其他运行错误 | `true` |
 
-`is_busy` 的实现是：存在活动导航任务，或 `state` 不是 `IDLE`/`CHARGING`。因此 `ERROR` 可以同时表现为 `is_busy=true`；管理器允许在没有活动任务、旧结果已确认的情况下从 `ERROR` 提交重试，但 HTTP 入口仍会检查深度传感器和定位健康。`CHARGING` 可接收导航请求，机器人会先执行离桩流程。
+`is_busy` 的实现是：存在活动导航任务，或 `state` 不是 `IDLE`/`CHARGING`。因此 `ERROR` 可以同时表现为 `is_busy=true`；管理器允许在没有活动任务的情况下从 `ERROR` 提交重试，但 HTTP 入口仍会检查深度传感器和定位健康。`CHARGING` 可接收导航请求，机器人会先执行离桩流程。
 
 `navigation` 子对象包含导航任务活动标记、执行阶段、最近 Nav2 结果和运动活动信息。`last_result` 是未关联业务任务的导航摘要；业务任务应使用 `task_result`，并按 `attempt_id` 匹配，不能只根据 `is_busy=false` 判断到达。
 
@@ -94,9 +96,9 @@ sequenceDiagram
 导航点失败可能仍是通用 `NAVIGATION_FAILED`；返航失败会按阶段记录原因，例如 `RETURN_HOME_NAVIGATION_FAILED`、`DOCK_ARUCO_SEARCH_TIMEOUT`、`DOCKING_FAILED` 或 `DOCKING_TIMEOUT`。这些原因来自机器人状态机；轮子打滑等硬件根因仍需结合运动、定位和运行日志判断。
 
 如果 xiaoxin 重启时落盘结果仍为 `RUNNING`，启动时会改记为 `INTERRUPTED`、`PROCESS_RESTARTED`，并保留为未确认结果。断电期间机器人无法即时上报，重启后才能发现并补报。
-该文件只保存最近一次任务结果；结果确认后启动新任务会覆盖旧记录，不是完整历史账本。
+该文件保存最近一次任务结果，以及被后续指令替换但尚未确认的终态。后者通过 `/nav_state.pending_task_results` 暴露，供 task_service 持续补报。是否接收新指令以机器人当前状态和活动任务为准，未确认结果不会阻止空闲机器人返航或接收下一条指令。
 
-`POST /ack_task_result` 请求体为 `{"attempt_id":"..."}`。匹配当前结果后返回 200 并将 `acknowledged` 持久化为 `true`；缺少 ID 返回 400，结果不匹配返回 404。未确认的终态会阻止新任务覆盖它。
+`POST /ack_task_result` 请求体为 `{"attempt_id":"..."}`。匹配当前或待补报结果后返回 200：当前结果标为已确认，历史待补报结果从列表移除；缺少 ID 返回 400，结果不匹配返回 404。
 
 ## task_service 的处理规则
 
