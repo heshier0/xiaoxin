@@ -86,7 +86,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261013-idle-task-admission"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261014-dock-anchor-bag30"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -282,7 +282,7 @@ SINGLE_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_TOLERA
 SINGLE_FINAL_REFINE_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_DISTANCE", "0.05"))
 SINGLE_FINAL_ACCEPT_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_ACCEPT_DISTANCE", "0.14"))
 SINGLE_FINAL_YAW_ALIGN_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_ALIGN_DISTANCE", "0.14"))
-SINGLE_FINAL_REFINE_TIMEOUT = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_TIMEOUT", "70.0"))
+SINGLE_FINAL_REFINE_TIMEOUT = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_TIMEOUT", "120.0"))
 SINGLE_FINAL_STABLE_HOLD_SEC = float(os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
 SINGLE_FINAL_YAW_DEADBAND = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_DEADBAND", "0.03"))
 SINGLE_FINAL_MIN_SPIN_DELTA = float(os.environ.get("ROBOT_SINGLE_FINAL_MIN_SPIN_DELTA", "0.10"))
@@ -2540,6 +2540,8 @@ class NavigationServer:
         with self._bag_lock:
             process = self.bag_process
             if process is None or (expected_process is not None and process is not expected_process):
+                return
+            if self._bag_timer is not None and expected_process is None:
                 return
             if self._bag_timer is not None:
                 self._bag_timer.cancel()
@@ -5001,16 +5003,23 @@ class NavigationServer:
            x, y, yaw = self.navigator.getCurrentPose()
            localized = all(math.isfinite(v) for v in (x, y, yaw))
            status = 'success' if localized else 'unlocalized'
+           reason = '' if localized else 'pose has non-finite coordinates'
            if localized:
-               self._cache_reported_pose(x, y, yaw)
                self._try_recover_startup_localization_ready(
                    "current_pose poll")
+               localization = self._get_localization_status()
+               if not localization.get('pose_trusted') or not localization.get('navigation_ready'):
+                   localized = False
+                   status = 'unlocalized'
+                   reason = 'AMCL pose is not trusted for navigation'
+               else:
+                   self._cache_reported_pose(x, y, yaw)
            return jsonify({
                'status': status,
                'localized': localized,
                'stale': False,
-               'reason': '' if localized else 'pose has non-finite coordinates',
-               'pose': {'x': x, 'y': y, 'theta': yaw},
+               'reason': reason,
+               'pose': {'x': x, 'y': y, 'theta': yaw} if localized else None,
                'depth': depth,
            }), 200
         except Exception as e:
@@ -5123,6 +5132,7 @@ class NavigationServer:
             'task_point_index': data.get('task_point_index'),
             'attempt_id': data.get('attempt_id'),
             'task_kind': 'RETURN_HOME',
+            'partial_failure': data.get('partial_failure'),
         }
         if not self.task_manager.start_go_home(pose, task_context):
             return jsonify({'error': 'Robot is busy'}), 409

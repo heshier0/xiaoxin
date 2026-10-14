@@ -229,6 +229,9 @@ class NavigationTaskManager:
                 })
                 self._persist_task_result(self._task_result)
             self._cancel_requested.clear()
+            release_dock_guard = getattr(self.server, '_release_startup_dock_guard', None)
+            if release_dock_guard is not None:
+                release_dock_guard()
             self.active.set()
             self.server._set_state(self.RobotState.NAVIGATING)
             return True
@@ -303,6 +306,8 @@ class NavigationTaskManager:
                 server._set_state(self.RobotState.NAVIGATING)
 
             if mode == 'SINGLE':
+                require_goal_yaw = bool(data.get('require_goal_yaw', True))
+
                 def _wait_nav_result():
                     baseline_pose = server.navigator.getCurrentPose()
                     baseline_time = time.monotonic()
@@ -319,8 +324,7 @@ class NavigationTaskManager:
                             baseline_pose, baseline_time, pose, time.monotonic())
                         distance = math.hypot(
                             pose[0] - float(data['x']), pose[1] - float(data['y']))
-                        if (not stall_reported and
-                                still_sec >= NAV_DIAGNOSTIC_STALL_SEC and distance > 0.25):
+                        if not stall_reported and still_sec >= NAV_DIAGNOSTIC_STALL_SEC:
                             stall_reported = True
                             try:
                                 with server._scan_lock:
@@ -419,7 +423,7 @@ class NavigationTaskManager:
                         finalize_result = self._finalize_single_goal_pose(
                             float(data['x']),
                             float(data['y']),
-                            goal_theta)
+                            goal_theta, require_yaw=require_goal_yaw)
                         if finalize_result != self.TaskResult.SUCCEEDED:
                             x_now, y_now, theta_now = server.navigator.getCurrentPose()
                             goal_dist = server._distance_xy(
@@ -451,16 +455,17 @@ class NavigationTaskManager:
             ):
                 goal_theta = server._normalize_angle(float(data.get('theta', 0.0)))
                 if not self._single_goal_pose_ready_for_self_localization(
-                        float(data['x']), float(data['y']), goal_theta):
+                        float(data['x']), float(data['y']), goal_theta,
+                        require_yaw=require_goal_yaw):
                     logger.error(
                         "Single goal self-localization blocked because final pose is outside tolerance.")
                     nav_result = self.TaskResult.FAILED
                 else:
-                    localized = server._post_goal_self_localize_after_single_goal(
-                        float(data['x']),
-                        float(data['y']),
-                        goal_theta,
-                        tag=data.get('tag'))
+                    localized = (
+                        server._post_goal_self_localize_after_single_goal(
+                            float(data['x']), float(data['y']), goal_theta,
+                            tag=data.get('tag'))
+                        if require_goal_yaw else True)
                     if localized is False:
                         if server._get_state() == self.RobotState.CANCELLING:
                             nav_result = self.TaskResult.CANCELED
@@ -969,7 +974,8 @@ class NavigationTaskManager:
         if refine_result != self.TaskResult.SUCCEEDED:
             logger.warning("Queue final pose refinement did not succeed: %s", refine_result)
 
-    def _single_goal_pose_ready_for_self_localization(self, target_x, target_y, target_theta):
+    def _single_goal_pose_ready_for_self_localization(
+            self, target_x, target_y, target_theta, require_yaw=True):
         try:
             x_now, y_now, theta_now = self.navigator.getCurrentPose()
         except Exception as e:
@@ -982,7 +988,7 @@ class NavigationTaskManager:
             self, "single_final_accept_distance", self.single_final_refine_distance)
         ready = (
             dist <= accept_distance and
-            yaw <= self.single_final_yaw_tolerance
+            (not require_yaw or yaw <= self.single_final_yaw_tolerance)
         )
         if ready:
             logger.info(
@@ -998,7 +1004,8 @@ class NavigationTaskManager:
                 self.single_final_yaw_tolerance)
         return ready
 
-    def _finalize_single_goal_pose(self, target_x, target_y, target_theta):
+    def _finalize_single_goal_pose(
+            self, target_x, target_y, target_theta, require_yaw=True):
         """
         After Nav2 NavigateToPose succeeds, tighten XY first and then converge
         target yaw with low-rate cmd_vel. Nav2 Spin is disabled by default because
@@ -1006,6 +1013,8 @@ class NavigationTaskManager:
         """
         deadline = time.time() + max(8.0, float(self.single_final_refine_timeout))
         stable_since = None
+        yaw_progress_error = None
+        yaw_progress_time = time.monotonic()
         accept_distance = getattr(
             self, "single_final_accept_distance", self.single_final_refine_distance)
         yaw_align_distance = getattr(
@@ -1029,7 +1038,7 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED
 
             in_xy = dist_now <= accept_distance
-            in_yaw = yaw_now <= self.single_final_yaw_tolerance
+            in_yaw = not require_yaw or yaw_now <= self.single_final_yaw_tolerance
 
             if in_xy and in_yaw:
                 if stable_since is None:
@@ -1042,7 +1051,17 @@ class NavigationTaskManager:
                 time.sleep(0.12)
                 continue
 
-            if dist_now <= yaw_align_distance and yaw_now > self.single_final_yaw_tolerance:
+            if (require_yaw and dist_now <= yaw_align_distance
+                    and yaw_now > self.single_final_yaw_tolerance):
+                if yaw_progress_error is None or yaw_now <= yaw_progress_error - 0.06:
+                    yaw_progress_error = yaw_now
+                    yaw_progress_time = time.monotonic()
+                elif time.monotonic() - yaw_progress_time > 25.0:
+                    logger.error(
+                        "Single goal yaw alignment made no progress for 25s: "
+                        "error=%.3f rad", yaw_now)
+                    self._stop_direct_cmd()
+                    return self.TaskResult.FAILED
                 aligned = self._direct_align_yaw(
                     float(target_theta),
                     self.single_final_yaw_tolerance,
@@ -1082,6 +1101,7 @@ class NavigationTaskManager:
             stable_since = None
 
             if not in_xy:
+                yaw_progress_error = None
                 logger.info(
                     "Single goal XY tighten: dist=%.3f m -> Nav2 (%.2f, %.2f) target_yaw=%.3f",
                     dist_now, target_x, target_y, float(target_theta))
@@ -1113,7 +1133,7 @@ class NavigationTaskManager:
                         self.single_final_yaw_tolerance)
                     if (
                         dist_check <= accept_distance and
-                        yaw_check <= self.single_final_yaw_tolerance
+                        (not require_yaw or yaw_check <= self.single_final_yaw_tolerance)
                     ):
                         logger.info(
                             "Single goal Nav2 reached (x,y,yaw); verifying stable hold: "

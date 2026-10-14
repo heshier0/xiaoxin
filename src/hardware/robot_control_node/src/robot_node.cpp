@@ -190,7 +190,6 @@ bool is_hand_device(uint8_t device_id) {
 bool is_head_device(uint8_t device_id) {
     return device_id == HEAD_V_ID || device_id == HEAD_H_ID;
 }
-ma
 bool is_foot_device(uint8_t device_id) {
     return device_id == unit::LEFT_FOOT || device_id == unit::RIGHT_FOOT;
 }
@@ -556,7 +555,7 @@ RobotNode::RobotNode() : Node("robot_controller") {
                 }
             }
 
-            RCLCPP_INFO_THROTTLE(
+            RCLCPP_DEBUG_THROTTLE(
                 this->get_logger(), *this->get_clock(), 10000,
                 "[moveit_diag] %s wrist_raw feedback received, raw=%d, rad=%.4f (using_target=%s)",
                 hand_side_name(hand_side),

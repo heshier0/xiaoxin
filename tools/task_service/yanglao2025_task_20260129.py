@@ -489,7 +489,7 @@ def get_home_pose_from_json(json_file_name: str):
         return None
 
 # ===================== 回航充电 =====================
-def go_home_for_charging(json_file_name: str, task_id=None):
+def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None):
     global current_task_event
 
     logger.info("🔋 触发回航充电流程（因低电量或任务完成）...")
@@ -537,6 +537,10 @@ def go_home_for_charging(json_file_name: str, task_id=None):
                 "task_id": str(task_id) if task_id else None,
                 "attempt_id": attempt_id,
                 "task_kind": "RETURN_HOME",
+                "partial_failure": ({
+                    "reason_code": "PARTIAL_INSPECTION",
+                    "reason": "Skipped optional points: " + ", ".join(skipped_points),
+                } if skipped_points else None),
             }
             resp = requests.post(ROBOT_GO_HOME_URL, json=go_home_data, timeout=30)
 
@@ -582,8 +586,14 @@ def go_home_for_charging(json_file_name: str, task_id=None):
             "reason": "Timed out waiting for the return-home result.",
         }
     status = task_result.get("status")
-    state = 2 if status == "SUCCEEDED" else (3 if status in ("CANCELED", "INTERRUPTED") else TASK_STATUS_FAILED)
-    updated = update_task_state(task_id, state, task_result if state != 2 else None)
+    partial_failure = task_result.get("partial_failure")
+    state = (TASK_STATUS_FAILED if status == "SUCCEEDED" and partial_failure else
+             2 if status == "SUCCEEDED" else
+             3 if status in ("CANCELED", "INTERRUPTED") else TASK_STATUS_FAILED)
+    updated = update_task_state(
+        task_id, state,
+        partial_failure if partial_failure and status == "SUCCEEDED" else
+        task_result if state != 2 else None)
     if updated:
         try:
             requests.post(ROBOT_ACK_TASK_RESULT_URL,
@@ -906,6 +916,15 @@ def play_audio_from_url(url):
 
 
 # ===================== 任务执行核心 =====================
+def point_requires_goal_yaw(point):
+    required = point.get("requireGoalYaw")
+    return required is True if required is not None else bool(point.get("exeAction"))
+
+
+def should_skip_failed_point(point, result):
+    return point.get("allowSkip") is True and result.get("status") == "FAILED"
+
+
 def dispatch_robot_tasks(task_points, taskId):
     global current_task_event
     global TASK_DISPATCH_LOCK
@@ -1024,6 +1043,7 @@ def dispatch_robot_tasks(task_points, taskId):
         photo_thread.start()
         #--------------随机拍照 end---------------
 
+        skipped_points = []
         for idx, point in enumerate(task_points, start=1):
             # 🔴 检查是否被取消
             if current_task_event.is_set():
@@ -1037,7 +1057,8 @@ def dispatch_robot_tasks(task_points, taskId):
             pose = {
                 "x": point.get("x"),
                 "y": point.get("y"),
-                "theta": point.get("theta")
+                "theta": point.get("theta"),
+                "require_goal_yaw": point_requires_goal_yaw(point),
             }
             point_name = point.get("pointName") or f"point_{idx}"
             attempt_id = uuid.uuid4().hex
@@ -1109,6 +1130,20 @@ def dispatch_robot_tasks(task_points, taskId):
             task_result["task_point_index"] = idx
             task_result["task_point_name"] = point_name
             if task_result.get("status") != "SUCCEEDED":
+                if should_skip_failed_point(point, task_result):
+                    try:
+                        ack_response = requests.post(
+                            ROBOT_ACK_TASK_RESULT_URL,
+                            json={"attempt_id": attempt_id}, timeout=10)
+                        if ack_response.status_code != 200:
+                            logger.error("可跳过点结果确认失败: %s", point_name)
+                            return
+                    except requests.RequestException as error:
+                        logger.error("可跳过点结果确认异常: %s", error)
+                        return
+                    skipped_points.append(point_name)
+                    logger.warning("跳过可选点 %s，继续后续任务", point_name)
+                    continue
                 state_code = 3 if task_result.get("status") in ("CANCELED", "INTERRUPTED") else TASK_STATUS_FAILED
                 if taskId and not update_task_state(taskId, state_code, task_result):
                     return
@@ -1207,7 +1242,8 @@ def dispatch_robot_tasks(task_points, taskId):
             json_file_name = robot_data.get("jsonFileName")
             if json_file_name:
                 logger.info("🔋 任务完成，启动回航充电流程...")
-                go_home_for_charging(json_file_name, task_id=taskId)
+                go_home_for_charging(
+                    json_file_name, task_id=taskId, skipped_points=skipped_points)
                 logger.info("⏳ 等待机器人回航充电（300秒）...")
                 time.sleep(60)
             else:
@@ -1334,12 +1370,17 @@ def report_pending_task_result(nav_state=None):
     status = status_map.get(result.get("status"))
     if status == 2 and result.get("task_kind") == "NAVIGATION":
         status = 1
+    partial_failure = result.get("partial_failure")
+    if status == 2 and partial_failure:
+        status = TASK_STATUS_FAILED
     if status is None:
         return False
     task_id = result.get("task_id")
-    if task_id and not update_task_state(task_id, status,
-                                         result if result.get("status") != "SUCCEEDED" else None,
-                                         point=result):
+    if task_id and not update_task_state(
+            task_id, status,
+            partial_failure if partial_failure and result.get("status") == "SUCCEEDED" else
+            result if result.get("status") != "SUCCEEDED" else None,
+            point=result):
         return False
 
     attempt_id = result.get("attempt_id")

@@ -1,6 +1,6 @@
 # task_service、xiaoxin 与云端的状态交互
 
-运行范围：本页按 `tools/task_service/task_service.py`、`robot_server/open_server.py` 和 `http_server_v2.py` 的当前代码描述。默认 HTTP 端口为 2333；实际端口和状态以目标机服务环境及 `/nav_state` 为准。日常导航定位当前由 AMCL 提供；任务结果协议与定位算法相互独立。
+运行范围：本页按 `tools/task_service/yanglao2025_task_20260129.py`、`robot_server/open_server.py` 和 `http_server_v2.py` 的当前代码描述。默认 HTTP 端口为 2333；实际端口和状态以目标机服务环境及 `/nav_state` 为准。日常导航定位当前由 AMCL 提供；任务结果协议与定位算法相互独立。
 
 本文描述仓库代码中的任务与状态契约，覆盖 task_service（HTTP 4333）、xiaoxin `robot_server`（HTTP 2333）、状态落盘以及云端任务状态上报。
 
@@ -105,6 +105,8 @@ sequenceDiagram
 任务点导航请求携带 `task_id`、`task_point_index`、请求中的 `task_point_name`、`attempt_id` 和 `task_kind=NAVIGATION`。task_service 每 5 秒查询 `/nav_state`，等待与本次 `attempt_id` 相同的终态，最长 600 秒；到达必须以匹配到的 `SUCCEEDED` 为准。
 
 - `SUCCEEDED`：先将点位序号和请求中的 `pointName` 作为执行中进度上报，再确认 xiaoxin 结果，随后执行该点动作。上报失败时不确认该结果，保留给恢复流程补报。
+- 点位没有 `exeAction` 时默认只要求到达 XY；有动作时要求目标朝向。云端点位可用 `requireGoalYaw: true/false` 显式覆盖。
+- 仅当点位显式设置 `allowSkip: true` 且导航结果为 `FAILED` 时，确认该点失败并继续后续点位；取消不会跳过。返航成功后如有跳过点，整单以 `PARTIAL_INSPECTION` 和失败状态 4 上报，不能报为全部成功。
 - `FAILED` / `INTERRUPTED`：上报失败并停止后续点位。
 - `CANCELED`：按取消状态处理并确认结果。
 - 等待超时：请求取消导航，再上报 `NAVIGATION_TIMEOUT`；如果取消终态可取回，也会确认它。

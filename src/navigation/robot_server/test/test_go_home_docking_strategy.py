@@ -1140,6 +1140,20 @@ def test_single_tag_success_passes_tag_to_post_goal_self_localization(monkeypatc
     assert manager.server.finished[-1] == (TaskResult.SUCCEEDED, "SINGLE")
 
 
+def test_position_only_goal_accepts_tag4_xy_with_opposite_yaw(monkeypatch):
+    manager = make_manager((-1.398, -1.526, math.pi))
+    manager.server.state = RobotState.NAVIGATING
+    task_module = sys.modules[NavigationTaskManager.__module__]
+    monkeypatch.setattr(task_module, "SINGLE_FINAL_STABLE_HOLD_SEC", 0.0)
+
+    result = manager._finalize_single_goal_pose(
+        -1.398, -1.526, 0.0, require_yaw=False)
+
+    assert result == TaskResult.SUCCEEDED
+    assert manager._single_goal_pose_ready_for_self_localization(
+        -1.398, -1.526, 0.0, require_yaw=False)
+
+
 def test_single_finalize_rejects_nav2_success_when_yaw_is_outside_tolerance(monkeypatch):
     manager = make_manager((0.06, 0.0, 2.0))
     now = {"value": 0.0}

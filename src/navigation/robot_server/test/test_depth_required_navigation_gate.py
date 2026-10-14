@@ -181,6 +181,8 @@ def test_current_pose_includes_canonical_depth_summary():
         },
         _cache_reported_pose=lambda *args: None,
         _try_recover_startup_localization_ready=lambda *args: None,
+        _get_localization_status=lambda: {
+            'pose_trusted': True, 'navigation_ready': True},
     )
 
     payload, status = namespace['_handle_get_current_pose'](server)
@@ -192,3 +194,10 @@ def test_current_pose_includes_canonical_depth_summary():
         'reason': '',
         'status_age': 0.2,
     }
+
+    server._get_localization_status = lambda: {
+        'pose_trusted': False, 'navigation_ready': False}
+    invalid, invalid_status = namespace['_handle_get_current_pose'](server)
+    assert invalid_status == 200
+    assert invalid['localized'] is False
+    assert invalid['pose'] is None

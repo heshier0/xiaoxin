@@ -378,13 +378,13 @@ private:
       const auto & candidate = input_topic_candidates_[index];
       const auto last_message = candidate_last_message_times_.find(candidate);
       if (last_message == candidate_last_message_times_.end()) {
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
           get_logger(), "DEPTH_FILTER_CANDIDATES topic=%s publishers=%zu last_msg_age=inf",
           candidate.c_str(), subscriptions_[index]->get_publisher_count());
       } else {
         const double candidate_age = std::chrono::duration<double>(
           now - last_message->second).count();
-        RCLCPP_INFO(
+        RCLCPP_DEBUG(
           get_logger(),
           "DEPTH_FILTER_CANDIDATES topic=%s publishers=%zu last_msg_age=%.2fs",
           candidate.c_str(), subscriptions_[index]->get_publisher_count(), candidate_age);
@@ -392,26 +392,36 @@ private:
     }
 
     if (input_msg_count_ == 0 || input_age > 2.5) {
-      RCLCPP_WARN(
-        get_logger(), "DEPTH_FILTER_NO_INPUT_ALL candidates=%zu no PointCloud2 input received",
-        input_topic_candidates_.size());
-    } else {
-      RCLCPP_INFO(
-        get_logger(),
-        "DEPTH_FILTER_STATS input_hz=%.1f output_hz=%.1f input_msg_count=%lu "
-        "output_msg_count=%lu last_input_age=%.2fs last_output_age=%.2fs "
-        "tf_fail=%lu invalid=%lu input_points=%zu filtered_points=%zu "
-        "output_points=%zu front_corridor_points=%zu near_self_points=%zu "
-        "ground_band_points=%zu rotation_mode=%s configured_roi=%zu identity_roi=%zu "
-        "geometry_ready=%s closest=(%.2f,%.2f,%.2f) topic=%s",
-        input_hz, output_hz, input_msg_count_, output_msg_count_, input_age, output_age,
-        tf_fail_count_, invalid_cloud_count_, last_input_points_, last_filtered_points_,
-        last_output_points_, last_front_corridor_points_, last_near_self_points_,
-        last_ground_band_points_, selected_rotation_mode_.c_str(),
-        last_configured_roi_candidates_, last_identity_roi_candidates_,
-        last_geometry_ready_ ? "true" : "false",
-        last_closest_x_, last_closest_y_, last_closest_z_, topic);
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 60000,
+        "DEPTH_FILTER_NO_INPUT_ALL candidates=%zu last_input_age=%.2fs",
+        input_topic_candidates_.size(), input_age);
+    } else if (output_age > 2.5) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 60000,
+        "DEPTH_FILTER_NO_OUTPUT input_hz=%.1f last_output_age=%.2fs tf_fail=%lu invalid=%lu",
+        input_hz, output_age, tf_fail_count_, invalid_cloud_count_);
+    } else if (!last_geometry_ready_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 60000,
+        "DEPTH_FILTER_GEOMETRY_NOT_READY topic=%s input_points=%zu",
+        topic, last_input_points_);
     }
+    RCLCPP_DEBUG(
+      get_logger(),
+      "DEPTH_FILTER_STATS input_hz=%.1f output_hz=%.1f input_msg_count=%lu "
+      "output_msg_count=%lu last_input_age=%.2fs last_output_age=%.2fs "
+      "tf_fail=%lu invalid=%lu input_points=%zu filtered_points=%zu "
+      "output_points=%zu front_corridor_points=%zu near_self_points=%zu "
+      "ground_band_points=%zu rotation_mode=%s configured_roi=%zu identity_roi=%zu "
+      "geometry_ready=%s closest=(%.2f,%.2f,%.2f) topic=%s",
+      input_hz, output_hz, input_msg_count_, output_msg_count_, input_age, output_age,
+      tf_fail_count_, invalid_cloud_count_, last_input_points_, last_filtered_points_,
+      last_output_points_, last_front_corridor_points_, last_near_self_points_,
+      last_ground_band_points_, selected_rotation_mode_.c_str(),
+      last_configured_roi_candidates_, last_identity_roi_candidates_,
+      last_geometry_ready_ ? "true" : "false",
+      last_closest_x_, last_closest_y_, last_closest_z_, topic);
 
     previous_input_msg_count_ = input_msg_count_;
     previous_output_msg_count_ = output_msg_count_;

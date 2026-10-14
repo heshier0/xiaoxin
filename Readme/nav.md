@@ -52,6 +52,12 @@ alignment        /cmd_vel_alignment ────┘
 
 默认局部 costmap 使用 `/scan` 的 `ObstacleLayer` 和 `InflationLayer`，全局使用静态地图、激光障碍和膨胀层。深度模式另启用局部 `depth_voxel_layer` 和全局 `depth_obstacle_layer`，输入 `/depth_obstacles/points`。RPP 的默认期望巡航速度为 `0.30 m/s`，实际速度受障碍、曲率、终点和下游安全节点限制；其余数值直接查当前 YAML。
 
+## 停滞诊断与 bag
+
+单点导航在 Nav2 任务仍运行、位姿连续 20 秒没有累计平移 0.08 m 或转向 0.20 rad 时，写入 `Navigation stall` 日志。该日志包含任务点、目标与当前位姿、距离、速度命令、激光数据年龄和有效点最近距离、定位状态及 bag 路径。自动 bag 从触发时开始录制 30 秒；任务失败或取消后仍录至时限结束。默认目录为 `ROBOT_BAG_DIR`，未设置时为 `ROBOT_LOG_DIR`（现场默认为 `/home/user/robot_log`）；诊断 bag 最多保留 10 份。
+
+录制话题包括 `/scan`、`/amcl_pose`、`/odom`、`/wheel_odom`、各级 `/cmd_vel*`、`/plan`、`/map`、`/local_costmap/costmap_raw` 与 `/global_costmap/costmap_raw` 等。bag 从触发后开始，不包含此前 20 秒的原始数据；较短暂的停车不会触发录包。
+
 ## 业务接口与检查
 
 `robot_server` 通过 `BasicNavigator` 调用 Nav2 Action；HTTP 2333 提供 `/nav_state`、导航、返航和取消等接口。导航请求还受定位健康和可选深度门禁约束。查看当前状态可运行：

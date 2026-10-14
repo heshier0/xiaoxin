@@ -73,8 +73,8 @@ def _load_method(name):
         'STARTUP_DOCK_POSE_TOLERANCE_M': 0.15,
         'STARTUP_DOCK_YAW_TOLERANCE_RAD': 0.12,
         'STARTUP_DOCK_REVERSE_YAW': True,
-        'STARTUP_DOCK_FORWARD_OFFSET': 0.050,
-        'STARTUP_DOCK_LATERAL_OFFSET': 0.026,
+        'STARTUP_DOCK_FORWARD_OFFSET': -0.27,
+        'STARTUP_DOCK_LATERAL_OFFSET': -0.045,
         'STARTUP_LOCALIZATION_CONFIG': NAVIGATION_CONFIG,
         'logger': FakeLogger(),
         'json': json,
@@ -91,8 +91,8 @@ def _load_method(name):
 def test_startup_pose_always_uses_calibrated_dock_pose():
     text = HTTP_SERVER.read_text(encoding='utf-8')
     assert 'ROBOT_STARTUP_DOCK_REVERSE_YAW", "true"' in text
-    assert 'ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "0.050"' in text
-    assert 'ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "0.026"' in text
+    assert 'ROBOT_STARTUP_DOCK_FORWARD_OFFSET", "-0.27"' in text
+    assert 'ROBOT_STARTUP_DOCK_LATERAL_OFFSET", "-0.045"' in text
     assert 'last_known_pose' not in text
     assert 'AUTO_RESTORE_DOCK_POSE_WHEN_CHARGING' not in text
     assert '_maybe_trigger_dock_startup_recovery' not in text
@@ -112,8 +112,8 @@ def test_startup_pose_always_uses_calibrated_dock_pose():
     pose = types.MethodType(_load_method('_resolve_startup_pose'), server)()
 
     assert pose['source'] == 'dock_pose_from_home_tag_0'
-    assert pose['x'] == pytest.approx(0.11498591184635139)
-    assert pose['y'] == pytest.approx(0.15972448993935038)
+    assert pose['x'] == pytest.approx(-0.20501408815364862)
+    assert pose['y'] == pytest.approx(0.08872448993935038)
     assert pose['theta'] == pytest.approx(0.0)
 
 

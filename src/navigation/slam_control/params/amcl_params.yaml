@@ -35,10 +35,9 @@ amcl:
     recovery_alpha_fast: 0.0
     recovery_alpha_slow: 0.0
 
-    # Update even while docked.  Startup localization must converge without
-    # requiring the robot to move away from the charger first.
-    update_min_d: 0.0
-    update_min_a: 0.0
+    # 启动时由无运动更新服务完成收敛；静止后不因扫描噪声持续修正桩位。
+    update_min_d: 0.05
+    update_min_a: 0.05
     save_pose_rate: 2.0
     transform_tolerance: 0.5
     tf_broadcast: true

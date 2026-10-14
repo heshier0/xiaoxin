@@ -518,7 +518,7 @@ class WheelOdomFromFoot(Node):
             if persistent:
                 self.get_logger().error(message)
             else:
-                self.get_logger().info(message)
+                self.get_logger().debug(message)
 
     def _foot_speed_twist(self, msg: FootSideState, dt: float,
                           encoder_left_speed=None, encoder_right_speed=None,

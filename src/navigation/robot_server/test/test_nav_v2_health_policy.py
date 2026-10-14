@@ -58,6 +58,7 @@ def test_runtime_health_refreshes_soft_stale_within_same_precheck():
         amcl_refresh_wait_sec=1.2,
     )
     server._amcl_snapshot = lambda: _sample(12.19, 5)
+    server._startup_dock_drift = lambda sample: None
     server._request_amcl_nomotion_update = lambda: True
     server._wait_for_amcl_sample_after = lambda seq, timeout: _sample(0.1, seq + 1)
     server._amcl_covariance_ok = lambda sample, startup=False: True
@@ -80,6 +81,7 @@ def test_runtime_health_does_not_reject_soft_stale_when_refresh_service_is_busy(
         amcl_refresh_wait_sec=1.2,
     )
     server._amcl_snapshot = lambda: _sample(12.19, 5)
+    server._startup_dock_drift = lambda sample: None
     server._request_amcl_nomotion_update = lambda: False
     server._wait_for_amcl_sample_after = lambda *_args: None
     server._amcl_covariance_ok = lambda sample, startup=False: True
@@ -90,3 +92,28 @@ def test_runtime_health_does_not_reject_soft_stale_when_refresh_service_is_busy(
 
     assert ok is True
     assert 'soft-stale' in reason
+
+
+def test_confirmed_dock_drift_guard_rejects_false_amcl_convergence():
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+    import math
+
+    source = Path(__file__).resolve().parents[1] / 'robot_server' / 'http_server_v2.py'
+    tree = ast.parse(source.read_text(encoding='utf-8'))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef)
+               and n.name == 'NavigationServerV2')
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef)
+                  and n.name == '_startup_dock_drift')
+    ns = {'math': math}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), ns)
+    drift = ns[method.name]
+    server = SimpleNamespace(
+        _startup_dock_prior=(-0.02, 0.038, 0.0),
+        _startup_dock_guard_active=True)
+
+    assert drift(server, {'x': 0.03, 'y': 0.11}) is None
+    assert drift(server, {'x': 0.856, 'y': 0.136}) > 0.8
+    server._startup_dock_guard_active = False
+    assert drift(server, {'x': 0.856, 'y': 0.136}) is None

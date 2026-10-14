@@ -29,7 +29,7 @@ from robot_server.http_server import NavigationServer, RobotState, logger
 from robot_server.localization_health import evaluate_amcl_freshness
 
 
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-20261013-idle-task-admission"
+NAV_V2_BUILD_ID = "xiaoxin-nav-v2-20261014-dock-anchor-bag30"
 
 
 def _env_float(name, default):
@@ -54,11 +54,14 @@ class NavigationServerV2(NavigationServer):
         self._amcl_nomotion_update_last = 0.0
         self._dock_amcl_saved_parameters = None
         self._dock_amcl_hold = False
+        self._startup_dock_prior = None
+        self._startup_dock_guard_active = False
+        self._startup_dock_drift_reported = False
 
         self.amcl_startup_xy_std = _env_float(
-            'ROBOT_AMCL_STARTUP_XY_STD', 0.35)
+            'ROBOT_AMCL_STARTUP_XY_STD', 0.10)
         self.amcl_startup_yaw_std = _env_float(
-            'ROBOT_AMCL_STARTUP_YAW_STD', 0.26)
+            'ROBOT_AMCL_STARTUP_YAW_STD', 0.15)
         self.amcl_manual_xy_std = _env_float(
             'ROBOT_AMCL_MANUAL_XY_STD', 0.65)
         self.amcl_manual_yaw_std = _env_float(
@@ -179,8 +182,31 @@ class NavigationServerV2(NavigationServer):
                 self._amcl_last_monotonic = sample['time']
                 self._amcl_last_covariance = (var_x, var_y, var_yaw)
                 self._amcl_last_pose = (x, y, yaw)
+            drift = self._startup_dock_drift(sample)
+            if drift is not None:
+                self._navigation_localization_ready.clear()
+                if not self._startup_dock_drift_reported:
+                    self._startup_dock_drift_reported = True
+                    self._mark_pose_untrusted(
+                        f'AMCL drifted {drift:.3f} m from confirmed dock startup pose')
+                else:
+                    self._pose_trusted.clear()
         except Exception as error:
             logger.warning('Ignoring invalid AMCL pose sample: %s', error)
+
+    def _startup_dock_drift(self, sample):
+        """桩位先验在首次导航前应保持与静止 AMCL 位姿一致。"""
+        expected = self._startup_dock_prior
+        if not self._startup_dock_guard_active or expected is None or sample is None:
+            return None
+        distance = math.hypot(
+            sample['x'] - expected[0], sample['y'] - expected[1])
+        return distance if distance > 0.20 else None
+
+    def _release_startup_dock_guard(self):
+        if self._startup_dock_guard_active:
+            self._startup_dock_guard_active = False
+            logger.info('Dock startup pose guard released for navigation')
 
     def _amcl_snapshot(self):
         with self._amcl_lock:
@@ -230,6 +256,9 @@ class NavigationServerV2(NavigationServer):
         sample = self._amcl_snapshot()
         if sample is None:
             return False, 'AMCL pose unavailable'
+        drift = self._startup_dock_drift(sample)
+        if drift is not None:
+            return False, f'AMCL drifted {drift:.3f} m from the confirmed dock pose'
 
         freshness = evaluate_amcl_freshness(
             sample['age_sec'], self.amcl_max_age_sec, self.amcl_hard_max_age_sec)
@@ -477,6 +506,9 @@ class NavigationServerV2(NavigationServer):
                     self.amcl_post_dock_timeout_sec)
                 return False
 
+            self._startup_dock_prior = expected
+            self._startup_dock_guard_active = True
+            self._startup_dock_drift_reported = False
             self._mark_pose_trusted(
                 'AMCL re-anchored from confirmed charging dock contact')
             self._navigation_localization_ready.set()
@@ -533,6 +565,9 @@ class NavigationServerV2(NavigationServer):
             expected = (
                 float(pose['x']), float(pose['y']),
                 self._normalize_angle(float(pose['theta'])))
+            self._startup_dock_prior = expected
+            self._startup_dock_guard_active = True
+            self._startup_dock_drift_reported = False
             ok, reason, start_seq = self._publish_amcl_prior(
                 expected[0], expected[1], expected[2],
                 self.amcl_startup_xy_std, self.amcl_startup_yaw_std)
@@ -544,7 +579,7 @@ class NavigationServerV2(NavigationServer):
                 start_seq,
                 self.amcl_startup_timeout_sec,
                 expected_pose=expected,
-                max_seed_distance=max(0.8, 3.0 * self.amcl_startup_xy_std))
+                max_seed_distance=max(0.20, 3.0 * self.amcl_startup_xy_std))
             if converged is None:
                 self._mark_pose_untrusted(
                     'AMCL did not converge from dock prior', generation)
@@ -586,6 +621,8 @@ class NavigationServerV2(NavigationServer):
 
     def _apply_manual_amcl_initial_pose(
             self, x, y, theta, generation, previous_pose):
+        self._startup_dock_guard_active = False
+        self._startup_dock_prior = None
         self._navigation_localization_ready.clear()
         self._localization_switching.set()
         self._set_localization_mode(
@@ -740,6 +777,11 @@ class NavigationServerV2(NavigationServer):
             'process_state': process_state,
             'dock_map_frame_held': self._dock_amcl_hold,
         }
+        drift = self._startup_dock_drift(sample)
+        if drift is not None:
+            status['navigation_ready'] = False
+            status['pose_trusted'] = False
+            status['dock_drift_m'] = round(drift, 3)
         if sample:
             status['amcl'] = {
                 'age_sec': round(sample['age_sec'], 3),

@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
-SOURCE = Path(__file__).with_name("task_service.py")
+SOURCE = Path(__file__).with_name("yanglao2025_task_20260129.py")
 
 
 def reporting_functions():
@@ -59,6 +59,25 @@ def test_archived_result_reports_while_new_navigation_is_running():
     assert scope["report_pending_task_result"](nav_state)
     assert calls[0][1]["json"]["taskId"] == "old-task"
     assert calls[1][1]["json"] == {"attempt_id": "old-attempt"}
+
+
+def test_recovered_partial_return_home_does_not_report_full_success():
+    scope, calls = reporting_functions()
+    result = {
+        "task_id": "task-3", "attempt_id": "home-attempt",
+        "task_kind": "RETURN_HOME", "status": "SUCCEEDED",
+        "partial_failure": {
+            "reason_code": "PARTIAL_INSPECTION",
+            "reason": "Skipped optional points: tag_4",
+        },
+        "acknowledged": False,
+    }
+
+    assert scope["report_pending_task_result"]({"task_result": result})
+    payload = calls[0][1]["json"]
+    assert payload["taskStatus"] == 4
+    assert payload["failureCode"] == "PARTIAL_INSPECTION"
+    assert calls[1][1]["json"] == {"attempt_id": "home-attempt"}
 
 
 def test_recovered_failed_return_home_reports_reason_and_no_point():
@@ -125,3 +144,36 @@ def test_status_summary_keeps_current_state_separate_from_latest_failure():
     assert summary["current"]["docking_status"] == "FAILED"
     assert summary["latest_task_result"]["status"] == "FAILED"
     assert summary["latest_task_result"]["reason_code"] == "DOCK_ARUCO_SEARCH_TIMEOUT"
+
+
+def test_goal_yaw_required_only_for_action_or_explicit_request():
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and
+        node.name == "point_requires_goal_yaw")
+    scope = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]),
+                 str(SOURCE), "exec"), scope)
+    required = scope["point_requires_goal_yaw"]
+
+    assert not required({"pointName": "tag_4", "exeAction": []})
+    assert required({"pointName": "camera", "exeAction": [{"action": 1}]})
+    assert required({"exeAction": [], "requireGoalYaw": True})
+    assert not required({"exeAction": [{"action": 1}], "requireGoalYaw": False})
+
+
+def test_only_explicit_optional_failed_points_can_be_skipped():
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and
+        node.name == "should_skip_failed_point")
+    scope = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]),
+                 str(SOURCE), "exec"), scope)
+    skip = scope["should_skip_failed_point"]
+
+    assert skip({"allowSkip": True}, {"status": "FAILED"})
+    assert not skip({}, {"status": "FAILED"})
+    assert not skip({"allowSkip": True}, {"status": "CANCELED"})

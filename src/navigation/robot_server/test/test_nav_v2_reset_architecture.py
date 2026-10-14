@@ -63,6 +63,7 @@ def test_v2_bt_has_replanning_and_wait_but_no_motion_recovery():
         ET.parse(path)
         xml = path.read_text(encoding='utf-8')
         assert 'RateController hz="1.0"' in xml
+        assert 'number_of_retries="12"' in xml
         assert '<Wait ' in xml
         assert '<Spin ' not in xml
         assert '<BackUp ' not in xml

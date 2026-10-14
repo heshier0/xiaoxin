@@ -1,7 +1,7 @@
 <!-- Same policy as nav_v2_replan_wait.xml, for NavigateThroughPoses. -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode number_of_retries="1000" name="NavigateThroughReplanWait">
+    <RecoveryNode number_of_retries="12" name="NavigateThroughReplanWait">
       <PipelineSequence name="NavigateThroughWithContinuousReplanning">
         <RateController hz="1.0">
           <ReactiveSequence>
