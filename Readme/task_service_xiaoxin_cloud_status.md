@@ -104,7 +104,7 @@ sequenceDiagram
 
 任务点导航请求携带 `task_id`、`task_point_index`、请求中的 `task_point_name`、`attempt_id` 和 `task_kind=NAVIGATION`。task_service 每 5 秒查询 `/nav_state`，等待与本次 `attempt_id` 相同的终态，最长 600 秒；到达必须以匹配到的 `SUCCEEDED` 为准。
 
-- `SUCCEEDED`：先将点位序号和请求中的 `pointName` 作为执行中进度上报，再确认 xiaoxin 结果，随后执行该点动作。上报失败时不确认该结果，保留给恢复流程补报。
+- `SUCCEEDED`：先将点位序号和请求中的 `pointName` 作为执行中进度上报，再确认 xiaoxin 结果，随后执行该点动作。云端上报异常、超时或返回失败只记录日志，仍确认本地导航结果并继续当前点动作和后续点位；正常调度中上报失败的该点进度不会保留给恢复流程补报。
 - 点位没有 `exeAction` 时默认只要求到达 XY；有动作时要求目标朝向。云端点位可用 `requireGoalYaw: true/false` 显式覆盖。
 - 仅当点位显式设置 `allowSkip: true` 且导航结果为 `FAILED` 时，确认该点失败并继续后续点位；取消不会跳过。返航成功后如有跳过点，整单以 `PARTIAL_INSPECTION` 和失败状态 4 上报，不能报为全部成功。
 - `FAILED` / `INTERRUPTED`：上报失败并停止后续点位。
@@ -121,7 +121,7 @@ task_service 启动后会检查 xiaoxin 留下的结果；结果已确认时直�
 
 `task_service` 把 `POST /exeRobotTask` 的客户端请求转发到云端 `POST /robot/setClientTask`。执行需要云端返回非空 `data`，其中包含 `taskId`、`taskMxList` 和可选的 `jsonFileName`。如果返回 `data={}`，当前实现会记录“任务信息不存在”并直接结束请求，不会在本地按 `taskTime` 排程。
 
-执行状态通过 `POST /system/updateTaskState` 上报：
+执行状态通过 `POST /system/updateTaskState` 上报，请求超时设为 5 秒：
 
 | `taskStatus` | 当前代码含义 |
 |---:|---|

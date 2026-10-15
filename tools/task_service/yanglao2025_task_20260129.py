@@ -1151,7 +1151,7 @@ def dispatch_robot_tasks(task_points, taskId):
                 return
 
             if taskId and not update_task_state(taskId, 1, point=task_result):
-                return
+                logger.warning("点位 %s 云端进度上报失败，继续执行当前点动作和后续任务", point_name)
             try:
                 ack_response = requests.post(ROBOT_ACK_TASK_RESULT_URL,
                                              json={"attempt_id": attempt_id}, timeout=10)
@@ -1294,7 +1294,7 @@ def update_task_state(task_id: str, state: int, failure=None, point=None):
         response = requests.post(
             UPDATE_TASK_STATE_URL,
             json=payload,
-            timeout=30
+            timeout=5
         )
         if cloud_response_success(response):
             logger.info(f"✅ 任务状态已更新: payload={payload}, response={response.text[:500]}")

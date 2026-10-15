@@ -2,8 +2,87 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 SOURCE = Path(__file__).with_name("yanglao2025_task_20260129.py")
+
+
+@pytest.mark.parametrize("cloud_result", [
+    "dns_error", "timeout", "http_error", "business_error", "success"])
+def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_path, cloud_result):
+    import json
+    import threading
+    import uuid
+
+    scope, _ = reporting_functions()
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in {"dispatch_robot_tasks", "point_requires_goal_yaw",
+                                   "should_skip_failed_point"}]
+    events = []
+    lock = threading.Lock()
+    robot_json = tmp_path / "robot.json"
+    robot_json.write_text('{"jsonFileName": "map.json"}', encoding="utf-8")
+
+    def post(url, **kwargs):
+        events.append((url, kwargs["json"]))
+        if url == "cloud":
+            assert kwargs["timeout"] == 5
+            if cloud_result == "dns_error":
+                raise ConnectionError("Temporary failure in name resolution")
+            if cloud_result == "timeout":
+                raise TimeoutError("Cloud response timed out")
+            return SimpleNamespace(
+                status_code=503 if cloud_result == "http_error" else 200,
+                text=cloud_result,
+                json=lambda: {"code": 500 if cloud_result == "business_error" else 200,
+                              "success": cloud_result == "success"})
+        return SimpleNamespace(status_code=200, json=lambda: {"status": "success"})
+
+    def get(url, **kwargs):
+        return SimpleNamespace(status_code=200, json=lambda: {
+            "state": "IDLE", "is_busy": False, "nav_task_active": False,
+            "status": "success"})
+
+    scope.update({
+        "requests": SimpleNamespace(post=post, get=get, RequestException=ConnectionError),
+        "json": json, "uuid": uuid,
+        "time": SimpleNamespace(sleep=lambda _: None),
+        # 后台抓图不参与本测试，避免启动实际线程。
+        "threading": SimpleNamespace(Thread=lambda **_: SimpleNamespace(start=lambda: None)),
+        "current_task_event": threading.Event(), "upload_photo_event": threading.Event(),
+        "TASK_DISPATCH_LOCK": lock,
+        "ROBOT_NAV_STATE_URL": "nav_state", "ROBOT_DEPTH_STATUS_URL": "depth_status",
+        "ROBOT_NAV_URL": "navigate", "ROBOT_JSON_PATH": robot_json,
+        "get_robot_id": lambda: "robot-1", "periodic_upload_worker": lambda *_: None,
+        "wait_robot_arrive": lambda attempt_id: {"attempt_id": attempt_id,
+                                                "status": "SUCCEEDED"},
+        "take_and_upload_photo": lambda action_id, _: events.append(("photo", action_id)),
+        "publish_head_position": lambda *_: True,
+        "GlobalConfig": SimpleNamespace(v_total_travel=100, h_total_travel=100),
+        "go_home_for_charging": lambda *args, **kwargs: events.append(("home", kwargs)),
+    })
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), "exec"), scope)
+    points = [{"pointName": name, "x": idx, "y": 0, "theta": 0,
+               "exeAction": [{"action": 1, "actionId": action_id}]}
+              for idx, (name, action_id) in enumerate(
+                  [("tag_11", 21007), ("tag_12", 21008)], start=1)]
+
+    scope["dispatch_robot_tasks"](points, "task-1")
+
+    assert [name for name, _ in events] == [
+        "cloud", "navigate", "cloud", "robot", "photo",
+        "navigate", "cloud", "robot", "photo", "home"]
+    assert [payload for name, payload in events if name == "cloud"] == [
+        {"taskId": "task-1", "taskStatus": 1},
+        {"taskId": "task-1", "taskStatus": 1, "taskPointIndex": 1, "pointName": "tag_11"},
+        {"taskId": "task-1", "taskStatus": 1, "taskPointIndex": 2, "pointName": "tag_12"},
+    ]
+    assert [payload["task_point_name"] for name, payload in events
+            if name == "navigate"] == ["tag_11", "tag_12"]
+    assert [payload for name, payload in events if name == "photo"] == [21007, 21008]
+    assert not lock.locked()
 
 
 def reporting_functions():
@@ -39,7 +118,7 @@ def test_recovered_point_arrival_reports_name_without_finishing_task():
     assert scope["report_pending_task_result"]({"task_result": result})
     assert calls[0] == ("cloud", {"json": {"taskId": "task-1", "taskStatus": 1,
                                            "taskPointIndex": 2, "pointName": "tag_6"},
-                                  "timeout": 30})
+                                  "timeout": 5})
     assert calls[1] == ("robot", {"json": {"attempt_id": "attempt-1"}, "timeout": 10})
 
 
