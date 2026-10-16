@@ -119,23 +119,13 @@ def test_robot_server_defaults_to_depth_shadow_mode_without_external_startup_env
 
 
 def test_raw_depth_debug_topics_are_configurable():
-    tree = ast.parse(HTTP_SERVER.read_text(encoding='utf-8'))
-    assignments = {
-        target.id: ast.literal_eval(node.value)
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        for target in node.targets
-        if isinstance(target, ast.Name)
-        and target.id == 'RAW_DEPTH_DEBUG_BAG_TOPICS'
-    }
-
-    assert assignments['RAW_DEPTH_DEBUG_BAG_TOPICS'] == [
-        '/camera_lower/camera_lower/depth/color/points',
-        '/camera_lower/camera_lower/depth/points',
-        '/camera_lower/camera_lower/points',
-    ]
-    assert '/depth_obstacle_filter/status' in HTTP_SERVER.read_text(
-        encoding='utf-8').split('RAW_DEPTH_DEBUG_BAG_TOPICS', 1)[0]
+    recorder = HTTP_SERVER.with_name('bag_recorder.py').read_text(encoding='utf-8')
+    assert "raw_depth=RECORD_RAW_DEPTH_POINTS" in HTTP_SERVER.read_text(encoding='utf-8')
+    for topic in ('/camera_lower/camera_lower/depth/color/points',
+                  '/camera_lower/camera_lower/depth/points',
+                  '/camera_lower/camera_lower/points'):
+        assert topic in recorder
+    assert '/depth_obstacle_filter/status' in recorder
 
 
 def test_http_gate_returns_distinct_false_obstacle_error():

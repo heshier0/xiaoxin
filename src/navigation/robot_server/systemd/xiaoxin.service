@@ -23,6 +23,7 @@ Environment=ROBOT_XIAOXIN_WS=/home/user/robot_xiaoxin_ws
 ExecStart=/usr/bin/bash /home/user/start_robot_service.sh
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=45
 StandardOutput=journal
 StandardError=journal
 

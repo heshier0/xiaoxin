@@ -27,6 +27,7 @@ setup(
             'open_server = robot_server.open_server:main',
             'pose_health_diag = robot_server.pose_health_diag:main',
             'stamp_health_diag = robot_server.stamp_health_diag:main',
+            'bag_recorder = robot_server.bag_recorder:main',
         ],
     },
 )

@@ -1,0 +1,89 @@
+# 导航 bag 录制
+
+录制由 `robot_server/bag_recorder.py` 独立模块管理。模块只依赖 Python 标准库，通过子进程执行 `ros2 bag record`，不导入 Flask、rclpy 或导航管理器。导航服务仅转发生命周期、真实充电/急停信号、构建标识和关联任务信息。ROS 信号回调只入队，关闭及压缩收尾由录包后台处理。
+
+## 默认行为
+
+- `ROBOT_NAV_BAG_ENABLED=true`，不依赖 `--debug`，默认在导航准备阶段开启。
+- 在发送离桩或 Nav2 动作之前，最多等待 8 秒，确认 `/scan`、`/odom`、`/tf`、`/foot_state` 和 `/wheel_odom` 已完成订阅。订阅不等于消息持续健康；订阅超时或录包失败只记录错误，不阻止导航。
+- 每个任务点开始时续用同一录包进程，取消尚未到期的停止期限。点间拍照、等待及随后返航都在同一记录内；录制在离桩准备阶段提前启动，覆盖实际离桩动作。
+- 正常轮次只有在本次录制开始后确认过离桩（真实充电信号变为未接触），随后重新接触充电桩，且关联返航任务 `RETURN_HOME` 成功后才收尾，关闭原因为 `charge_contact`。由后台在下一次检查中关闭，不额外尾录 10 分钟。初始缓存充电状态、单纯点位 `SUCCEEDED`、或仅有充电接触但返航未完成，都不能作为正常结束。
+- 充电信号来自 `/alarm_state.charge_state.value`：`0` 表示接触充电，`1` 表示未接触，其他值不作为录包判据。接触后再次断开会使此前的接触确认失效；之后必须重新收到接触信号。
+- 失败、取消、停滞诊断或急停按异常流程继续录制 600 秒，充电接触不会提前截断异常尾录。若尾录期间又按下硬件急停，从新的按下沿重新计时；持续按下状态和重复停止请求不会无限延后期限。
+- 普通任务点结束后，如果 600 秒内既没有后续任务，也未满足本轮正常返航接触判据，按 `charge_contact_timeout` 收尾并标记异常；不会把“未接触充电桩”记作正常结束。服务退出时立即正常关闭，不能在进程退出后继续尾录。
+- 每 60 秒或未压缩文件达到 100 MB 时分卷，使用 SQLite3 和单线程 Zstd 文件级无损压缩。分卷不会重启订阅；活动分卷暂时保持未压缩，关闭后压缩。
+- 全部已关闭记录默认保留 72 小时；总配额默认 6 GB，磁盘预留 2 GB。容量不足时先清理成功记录，再清理失败/急停记录，同级按时间从旧到新。
+- 只清理具有 `xiaoxin-nav-bag-v1` 标识的已关闭 `navbag_*` 目录，不处理已有 `bag_diag_*`、人工 bag、符号链接或活动记录。
+- 若清理后仍不足，停止或拒绝录包并明确记错，不影响导航。容量为定期检查的软上限，需为当前未压缩分卷和压缩中的文件预留空间。
+- 录包进程意外退出会保留目录并记录错误，下一次导航开始时尝试重新启动；当前点剩余时间可能缺录，不宣称出现录包故障后仍能无间断记录。
+
+## 数据与目录
+
+录制完整频率的关键导航链路，不降低代价地图频率。默认话题见模块的 `NAVIGATION_TOPICS`：原始激光、底盘 `/foot_state`、轮速及诊断、原始及过滤后的 IMU、EKF、AMCL、TF、粒子云、完整 `costmap_raw`、外廓、路径、目标、各级速度命令、急停/充电/电池、头部指令、深度过滤输出和状态等。普通 `costmap` 不再与 `costmap_raw` 重复录制。
+
+`/map`、`/tf_static` 使用 transient-local QoS 补取录制前已发布的样本。其他话题沿用 rosbag 自动匹配的 QoS，保留话题发现，以记录暂时缺失后重新出现的发布者。模块既不会伪造缺失话题消息，也不会向机器人发运动指令。
+
+原始 RGB、深度图像不默认录制。只有 `ROBOT_RECORD_RAW_DEPTH_POINTS=true` 时额外录制三种候选原始深度点云；这些大流量话题会显著改变容量预算。默认记录的深度过滤输出不能替代原始深度专项排查。
+
+根目录继续使用 `ROBOT_BAG_DIR`，默认回退到 `ROBOT_LOG_DIR`，通常是 `/home/user/robot_log`。每个连续录制会话生成：
+
+```text
+navbag_20261016_100000_ab12cd34/
+  recording.json          # 所属模块、状态、PID、失败优先级和时间
+  events.jsonl            # 任务 ID、点位、attempt_id、开始/结束及异常标记
+  recorder.log            # 录制器原始输出，包括订阅和丢消息/压缩错误
+  qos_overrides.yaml
+  config/                 # 后台查询的运行参数、安装配置、行为树及 SHA256
+  bag/
+    metadata.yaml
+    bag_0.db3.zstd
+    bag_1.db3.zstd
+```
+
+静态地图本身完整保存在 `/map`，地图源文件名可从 `config/map_server.yaml` 核对。配置快照逐项查询，单节点不可达不会影响后续查询或导航；失败项会保存超时或错误信息。
+
+## 配置
+
+在 xiaoxin 的 systemd `Environment`/`EnvironmentFile` 或启动脚本中设置环境变量；不要仅在 `.bashrc` 设置。未设置时使用下表默认值：
+
+| 环境变量 | 默认值 | 含义 |
+|---|---:|---|
+| `ROBOT_NAV_BAG_ENABLED` | `true` | 导航录制开关 |
+| `ROBOT_NAV_BAG_TAIL_SEC` | `600` | 异常尾录、无后续任务时等待返航接触的超时秒数 |
+| `ROBOT_NAV_BAG_SPLIT_SEC` | `60` | 分卷秒数 |
+| `ROBOT_NAV_BAG_SPLIT_BYTES` | `100000000` | 单卷未压缩字节上限 |
+| `ROBOT_NAV_BAG_MAX_BYTES` | `6000000000` | 本模块录制总配额，字节 |
+| `ROBOT_NAV_BAG_MIN_FREE_BYTES` | `2000000000` | 最小剩余磁盘空间，字节 |
+| `ROBOT_NAV_BAG_KEEP_HOURS` | `72` | 已关闭记录保留小时数 |
+| `ROBOT_NAV_BAG_READY_TIMEOUT_SEC` | `8` | 首次关键订阅准备等待秒数 |
+| `ROBOT_RECORD_RAW_DEPTH_POINTS` | `false` | 原始深度点云专项录制 |
+
+数值必须为正。无效配置会禁用录制并报错，不导致导航服务启动失败。旧的 `ROBOT_NAV_DIAGNOSTIC_BAG_SEC` 和按数量保留 10 个 bag 的逻辑已移除，停滞事件会标记当前连续记录，而不是另起 30 秒诊断进程。
+
+## 独立使用与回放
+
+编译安装 `robot_server` 后，可以不启动导航服务，直接使用模块入口录制当前环境中的话题：
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/user/robot_xiaoxin_ws/install/setup.bash
+export ROS_DOMAIN_ID=31
+ros2 run robot_server bag_recorder --directory /home/user/robot_log
+```
+
+按 Ctrl+C 或发送 SIGTERM 正常收尾。独立模式持续录制，不采用导航尾录期限。同一目录使用文件锁，不能和自动录制同时启动第二个进程；如果上次的 rosbag 子进程仍在运行，也会拒绝重复录制。
+
+读取时指向 `bag/` 子目录：
+
+```bash
+ros2 bag info /home/user/robot_log/navbag_日期_编号/bag
+ros2 bag play /home/user/robot_log/navbag_日期_编号/bag
+```
+
+导出整份 `navbag_*` 目录，以同时保留配置、事件和录制错误。不要从会话中手动删除单个分卷，避免 `metadata.yaml` 与文件不一致。事故记录应及时导出，失败优先级并不意味着突破磁盘配额永久保存。
+
+## 验证
+
+单元测试覆盖跨点续录、离桩后重新接触和返航成功、旧充电信号、接触丢失、充电确认超时、异常尾录、ROS 信号回调不阻塞、容量/空间不足、历史文件保护、录制器退出和快照超时。录制/压缩部分已在仅 localhost 的隔离 ROS 域中实际录制、跨点续用进程并生成 5 个 Zstd 分卷，解压 SQLite 并核对原始话题及静态历史样本，且通过 `ros2 bag info` 读取。
+
+系统需安装 `ros2bag`、`rosbag2_storage_default_plugins`、`rosbag2_compression_zstd`，已补入包和 Debian 运行依赖。默认压缩和缓存参数仍需在 RK3588 实机验收 CPU、磁盘写入和丢消息情况；本地测试不替代现场资源验证。强制断电或 SIGKILL 可能使最后一个活动分卷不完整，60 秒分卷不能保证抵抗所有断电损坏。

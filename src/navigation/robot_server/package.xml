@@ -14,6 +14,9 @@
 
   <exec_depend>slam_control</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>ros2bag</exec_depend>
+  <exec_depend>rosbag2_storage_default_plugins</exec_depend>
+  <exec_depend>rosbag2_compression_zstd</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

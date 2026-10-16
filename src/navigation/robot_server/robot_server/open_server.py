@@ -4,6 +4,7 @@ import argparse
 import atexit
 import fcntl
 import os
+import signal
 import sys
 
 from rclpy.utilities import remove_ros_args
@@ -51,7 +52,7 @@ def main():
     parser.add_argument(
         '--debug',
         action='store_true',
-        help='启用导航 debug bag 录制'
+        help='启用服务调试模式；录包默认开启，由 ROBOT_NAV_BAG_ENABLED 控制'
     )
     
     args = parser.parse_args(remove_ros_args(args=sys.argv)[1:])
@@ -62,9 +63,12 @@ def main():
         port=args.port,
         debug=args.debug)
     server.set_nav_handle(navigation_manager)
-    server.start(use_thread=False)
-    
-    navigation_manager.carto.stop()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        server.start(use_thread=False)
+    finally:
+        server._bag_recorder.close()
+        navigation_manager.carto.stop()
 
 if __name__ == "__main__":
     main()

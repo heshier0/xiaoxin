@@ -109,7 +109,7 @@ if ((${#ELF_FILES[@]})); then
     sed -n 's/^shlibs:Depends=//p' | paste -sd, -)"
 fi
 
-RUNTIME_DEPS='ros-humble-ros-base, ros-humble-navigation2, ros-humble-nav2-bringup, ros-humble-robot-localization, ros-humble-realsense2-camera, ros-humble-rosbridge-suite, ros-humble-tf2-ros, ros-humble-pcl-conversions, ros-humble-rclcpp-components, python3-yaml, python3-numpy, python3-requests, python3-pil, libpcap0.8, adduser, acl'
+RUNTIME_DEPS='ros-humble-ros-base, ros-humble-navigation2, ros-humble-nav2-bringup, ros-humble-robot-localization, ros-humble-realsense2-camera, ros-humble-rosbridge-suite, ros-humble-tf2-ros, ros-humble-pcl-conversions, ros-humble-rclcpp-components, ros-humble-ros2bag, ros-humble-rosbag2-storage-default-plugins, ros-humble-rosbag2-compression-zstd, python3-yaml, python3-numpy, python3-requests, python3-pil, libpcap0.8, adduser, acl'
 [[ -z "${SHLIB_DEPS}" ]] || RUNTIME_DEPS+=", ${SHLIB_DEPS}"
 cat > "${PKGROOT}/DEBIAN/control" <<EOF
 Package: robot-xiaoxin

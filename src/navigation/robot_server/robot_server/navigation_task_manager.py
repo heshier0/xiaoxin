@@ -18,8 +18,6 @@ SINGLE_FINAL_STABLE_HOLD_SEC = float(
     os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
 NAV_DIAGNOSTIC_STALL_SEC = max(
     5.0, float(os.environ.get("ROBOT_NAV_DIAGNOSTIC_STALL_SEC", "20")))
-NAV_DIAGNOSTIC_BAG_SEC = max(
-    5.0, float(os.environ.get("ROBOT_NAV_DIAGNOSTIC_BAG_SEC", "30")))
 
 
 def navigation_stall_elapsed(baseline_pose, baseline_time, pose, now):
@@ -338,8 +336,7 @@ class NavigationTaskManager:
                                 motion = server._get_motion_snapshot()
                                 localization = server._get_localization_status()
                                 bag_path = server._start_bag_record(
-                                    task_label="diag_navigation_stall", diagnostic=True,
-                                    duration=NAV_DIAGNOSTIC_BAG_SEC)
+                                    task_label="diag_navigation_stall", diagnostic=True)
                                 logger.warning(
                                     "Navigation stall: task=%s attempt=%s goal=%s "
                                     "pose=(%.3f,%.3f,%.3f) distance=%.3f still=%.1fs "

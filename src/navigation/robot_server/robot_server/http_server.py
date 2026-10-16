@@ -35,6 +35,7 @@ from robot_server.navigation_task_manager import (
 )
 from robot_server.slam_process_manager import SlamProcessManager
 from robot_server.static_map_checker import StaticMapReachabilityChecker
+from robot_server.bag_recorder import BagRecorder
 
 from slam_control.site_paths import bag_dir, map_dir, state_dir, log_dir
 
@@ -56,25 +57,6 @@ MAP_BASE_DIR = _MAP if _MAP.endswith(os.sep) else _MAP + os.sep
 MAP_SYNC_SUFFIXES = ('.yaml', '.pgm', '.pbstream', '.json')
 BAG_BASE_DIR = bag_dir()
 LOG_BASE_DIR = log_dir()
-MAX_BAG_KEEP = 10  # 最多保留的录制文件数量
-NAVIGATION_DEBUG_BAG_TOPICS = [
-    "/tf", "/tf_static", "/odom", "/wheel_odom", "/wheel_odom/diagnostics",
-    "/docking/status", "/docking/status_v2", "/imu/data_raw", "/scan",
-    "/cmd_vel_controller", "/cmd_vel_recovery", "/cmd_vel_alignment",
-    "/cmd_vel_nav", "/cmd_vel_pre_collision", "/cmd_vel_collision", "/cmd_vel",
-    "/local_costmap/costmap", "/local_costmap/costmap_raw",
-    "/local_costmap/published_footprint",
-    "/global_costmap/costmap", "/global_costmap/costmap_raw",
-    "/global_costmap/published_footprint", "/plan",
-    "/task_goal", "/map", "/amcl_pose", "/particle_cloud",
-    "/depth_obstacles/points", "/depth_obstacle_filter/status",
-    "/bypass_events", "/parameter_events",
-]
-RAW_DEPTH_DEBUG_BAG_TOPICS = [
-    "/camera_lower/camera_lower/depth/color/points",
-    "/camera_lower/camera_lower/depth/points",
-    "/camera_lower/camera_lower/points",
-]
 _STATE = state_dir()
 RELOCALIZATION_LOCK_FILE = os.path.join(_STATE, "manual_relocalization_required.lock")
 TRUSTED_POSE_FILE = os.path.join(_STATE, "last_trusted_pose.json")
@@ -519,10 +501,8 @@ class NavigationServer:
         
         self.navigator = BasicNavigator()
         self.navigation_manager = None
-        self.bag_process = None
-        self._bag_lock = threading.Lock()
-        self._bag_timer = None
-        self._bag_path = None
+        self._bag_recorder = BagRecorder(
+            BAG_BASE_DIR, raw_depth=RECORD_RAW_DEPTH_POINTS, logger=logger)
         self._motion_lock = threading.Lock()
         self._last_cmd_vel_time = 0.0
         self._last_cmd_vel = (0.0, 0.0)
@@ -563,10 +543,6 @@ class NavigationServer:
         self._static_map_expected_generation = 0
         self._static_map_received_generation = None
         self._static_map_subscription = None
-
-        # 确保录制目录存在
-        if not os.path.exists(BAG_BASE_DIR):
-            os.makedirs(BAG_BASE_DIR)
 
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.navigator)
@@ -2335,7 +2311,10 @@ class NavigationServer:
             data = json.loads(msg.data)
         except (TypeError, ValueError, json.JSONDecodeError):
             return
-        if data.get("urgent_stop", {}).get("value") == 0:
+        urgent_stop = data.get("urgent_stop", {}).get("value")
+        if urgent_stop in (0, 1):
+            self._bag_recorder.emergency(urgent_stop == 0)
+        if urgent_stop == 0:
             self.task_manager.emergency_stop()
         try:
             raw_value = int(data.get("charge_state", {}).get("value"))
@@ -2349,6 +2328,7 @@ class NavigationServer:
         with self._charge_signal_lock:
             self._charge_signal_active = (raw_value == 0)
             self._charge_signal_time = time.monotonic()
+        self._bag_recorder.charge(raw_value == 0)
 
     def _localization_drift_callback(self, msg):
         try:
@@ -2491,96 +2471,19 @@ class NavigationServer:
         except Exception as e:
             logger.error(f"Global Executor error: {e}")
 
-    # --- Bag 录制与清理逻辑 ---
+    # 录制细节由独立模块处理，导航只提供生命周期和关联任务信息。
+    def _start_bag_record(self, task_label="task", topics=None, diagnostic=False):
+        context = {'build_id': NAVIGATION_BUILD_ID,
+                   **(self.task_manager.get_task_result() or {})}
+        path = self._bag_recorder.start(task_label, context=context, topics=topics)
+        if diagnostic:
+            self._bag_recorder.result("FAILED", {"diagnostic": task_label, **context})
+        return path
 
-    def _start_bag_record(self, task_label="task", topics=None, diagnostic=False, duration=30.0):
-        """启动任务或限时诊断 bag。"""
-        if not self.debug and not diagnostic:
-            return None
-        with self._bag_lock:
-            if self.bag_process is not None:
-                if self.bag_process.poll() is None:
-                    return self._bag_path
-                logger.error("Bag recorder exited early: path=%s", self._bag_path)
-                if self._bag_timer is not None:
-                    self._bag_timer.cancel()
-                    self._bag_timer = None
-                self.bag_process = None
-                self._bag_path = None
-            try:
-                os.makedirs(BAG_BASE_DIR, exist_ok=True)
-                self._cleanup_old_bags(diagnostic=diagnostic)
-                bag_path = os.path.join(
-                    BAG_BASE_DIR, f"bag_{task_label}_{time.strftime('%Y%m%d_%H%M%S')}")
-                default_topics = list(NAVIGATION_DEBUG_BAG_TOPICS)
-                if RECORD_RAW_DEPTH_POINTS:
-                    default_topics.extend(RAW_DEPTH_DEBUG_BAG_TOPICS)
-                selected_topics = topics if isinstance(topics, list) and topics else default_topics
-                cmd = ["ros2", "bag", "record", "-o", bag_path] + selected_topics
-                process = subprocess.Popen(
-                    cmd, preexec_fn=os.setsid, stdout=subprocess.DEVNULL)
-                self.bag_process = process
-                self._bag_path = bag_path
-                if diagnostic:
-                    self._bag_timer = threading.Timer(
-                        duration, self._stop_bag_record,
-                        kwargs={"expected_process": process})
-                    self._bag_timer.daemon = True
-                    self._bag_timer.start()
-                logger.info(
-                    "Bag recording started: path=%s duration=%s topics=%s",
-                    bag_path, duration if diagnostic else "task", selected_topics)
-                return bag_path
-            except Exception as error:
-                logger.error("Failed to start bag recording: %s", error)
-                return None
-
-    def _stop_bag_record(self, expected_process=None):
-        """停止录制并清理句柄。"""
-        with self._bag_lock:
-            process = self.bag_process
-            if process is None or (expected_process is not None and process is not expected_process):
-                return
-            if self._bag_timer is not None and expected_process is None:
-                return
-            if self._bag_timer is not None:
-                self._bag_timer.cancel()
-                self._bag_timer = None
-            bag_path = self._bag_path
-            self.bag_process = None
-            self._bag_path = None
-        logger.info("Stopping bag recording: path=%s", bag_path)
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGINT)
-            process.wait(timeout=5.0)
-        except Exception as error:
-            logger.error("Force killing bag process: %s", error)
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                process.wait(timeout=2.0)
-            except ProcessLookupError:
-                pass
-
-    def _cleanup_old_bags(self, diagnostic=False):
-        """仅清理同类 bag，保留其他录制数据。"""
-        try:
-            dirs = [os.path.join(BAG_BASE_DIR, d) for d in os.listdir(BAG_BASE_DIR)]
-            # 只处理文件夹（ros2 bag 默认生成文件夹）
-            prefix = 'bag_diag_' if diagnostic else 'bag_'
-            bag_dirs = [
-                d for d in dirs if os.path.isdir(d) and
-                os.path.basename(d).startswith(prefix) and
-                (diagnostic or not os.path.basename(d).startswith('bag_diag_'))
-            ]
-            bag_dirs.sort(key=os.path.getmtime)
-
-            if len(bag_dirs) >= MAX_BAG_KEEP:
-                num_to_delete = len(bag_dirs) - MAX_BAG_KEEP + 1
-                for i in range(num_to_delete):
-                    logger.info(f"Cleaning up old bag: {bag_dirs[i]}")
-                    shutil.rmtree(bag_dirs[i])
-        except Exception as e:
-            logger.error(f"Cleanup old bags failed: {e}")
+    def _stop_bag_record(self):
+        context = self.task_manager.get_task_result() or {}
+        self._bag_recorder.result(str(context.get("status", "UNKNOWN")), context)
+        self._bag_recorder.stop(context)
 
     # --- 状态与任务管理 ---
 

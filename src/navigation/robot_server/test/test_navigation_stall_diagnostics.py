@@ -1,6 +1,8 @@
 import ast
 import math
+import json
 import threading
+import time
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -25,37 +27,50 @@ def test_stall_timer_resets_on_translation_or_turn():
         (4.4, -11.58, -0.40), 20.0, 0.0)
 
 
-
-def test_diagnostic_bag_survives_task_end_until_its_timer():
+def test_server_adapter_only_forwards_lifecycle_to_recorder():
     server_file = SOURCE.with_name("http_server.py")
     tree = ast.parse(server_file.read_text(encoding="utf-8"))
-    server_class = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "NavigationServer")
-    method = next(
-        node for node in server_class.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_stop_bag_record")
-
-    signals = []
-    process = SimpleNamespace(pid=42, wait=lambda timeout: signals.append(("wait", timeout)))
-    timer = SimpleNamespace(cancel=lambda: signals.append(("cancel", None)))
+    server_class = next(node for node in tree.body
+                        if isinstance(node, ast.ClassDef) and node.name == "NavigationServer")
+    methods = [node for node in server_class.body
+               if isinstance(node, ast.FunctionDef) and node.name in
+               ("_start_bag_record", "_stop_bag_record")]
+    events = []
+    context = {"task_id": "task-1", "task_point_name": "tag_9", "status": "RUNNING"}
+    recorder = SimpleNamespace(
+        start=lambda *args, **kwargs: events.append(("start", args, kwargs)) or "bag",
+        result=lambda *args: events.append(("result", args)),
+        stop=lambda *args: events.append(("stop", args)))
     server = SimpleNamespace(
-        _bag_lock=threading.Lock(), bag_process=process,
-        _bag_timer=timer, _bag_path="/tmp/bag_diag_test")
-    scope = {
-        "os": SimpleNamespace(getpgid=lambda pid: pid,
-                              killpg=lambda pid, sig: signals.append(("kill", sig))),
-        "signal": SimpleNamespace(SIGINT=2, SIGKILL=9),
-        "logger": SimpleNamespace(info=lambda *_: None, error=lambda *_: None),
-    }
-    exec(compile(ast.Module(body=[method], type_ignores=[]),
-                 str(server_file), "exec"), scope)
-    stop = scope["_stop_bag_record"]
+        _bag_recorder=recorder,
+        task_manager=SimpleNamespace(get_task_result=lambda: context))
+    scope = {'NAVIGATION_BUILD_ID': 'test-build'}
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(server_file), "exec"), scope)
+    assert scope["_start_bag_record"](server, "nav_single") == "bag"
+    scope["_start_bag_record"](server, "stall", diagnostic=True)
+    context["status"] = "INTERRUPTED"
+    scope["_stop_bag_record"](server)
+    assert events[0][0] == "start"
+    assert events[2][1][0] == "FAILED"
+    assert events[3][1][0] == "INTERRUPTED"
+    assert events[4][0] == "stop"
 
-    stop(server)
-    assert server.bag_process is process
-    assert signals == []
 
-    stop(server, expected_process=process)
-    assert server.bag_process is None
-    assert signals == [("cancel", None), ("kill", 2), ("wait", 5.0)]
+def test_alarm_adapter_forwards_only_valid_charge_contact():
+    server_file = SOURCE.with_name('http_server.py')
+    tree = ast.parse(server_file.read_text(encoding='utf-8'))
+    function = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == '_alarm_state_callback')
+    calls = []
+    server = SimpleNamespace(
+        _bag_recorder=SimpleNamespace(charge=lambda active: calls.append(active),
+                                      emergency=lambda *_: None),
+        task_manager=SimpleNamespace(emergency_stop=lambda: None),
+        _charge_signal_lock=threading.Lock())
+    scope = {'json': json, 'time': time,
+             'logger': SimpleNamespace(warning=lambda *_: None)}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(server_file), 'exec'), scope)
+    for value in (0, 1, -1, 2, 'invalid'):
+        scope['_alarm_state_callback'](server, SimpleNamespace(
+            data=json.dumps({'charge_state': {'value': value}})))
+    assert calls == [True, False]
