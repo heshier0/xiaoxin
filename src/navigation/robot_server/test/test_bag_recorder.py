@@ -103,21 +103,39 @@ def test_new_hardware_emergency_restarts_tail_but_held_button_does_not(recorder,
     monkeypatch.setattr(bag.time, 'monotonic', lambda: now[0])
     instance.start()
     instance.stop()
-    assert instance._stop_at == 700
+    assert instance._stop_at == 400
     now[0] = 200
     instance.emergency(True)
     instance._tick()
-    assert instance._stop_at == 800 and instance._manifest['failed']
+    assert instance._stop_at == 500 and instance._manifest['failed']
     now[0] = 300
     instance.emergency(True)
     instance._tick()
     instance.stop()
-    assert instance._stop_at == 800
+    assert instance._stop_at == 500
     instance.emergency(False)
     now[0] = 400
     instance.emergency(True)
     instance._tick()
-    assert instance._stop_at == 1000
+    assert instance._stop_at == 700
+
+
+def test_default_tail_stops_after_five_minutes(recorder, monkeypatch):
+    instance, _ = recorder
+    monkeypatch.delenv('ROBOT_NAV_BAG_TAIL_SEC', raising=False)
+    instance.config = bag.RecorderConfig.from_env()
+    now = [100.0]
+    monkeypatch.setattr(bag.time, 'monotonic', lambda: now[0])
+    path = Path(instance.start())
+    instance.result('FAILED')
+    instance.stop()
+    now[0] = 399.9
+    instance._tick()
+    assert instance._process is not None
+    now[0] = 400.0
+    instance._tick()
+    manifest = json.loads((path.parent / 'recording.json').read_text())
+    assert manifest['reason'] == 'tail_complete'
 
 
 def test_normal_round_closes_on_new_contact_and_successful_return(recorder):
@@ -214,22 +232,24 @@ def test_ros_signals_do_not_block_on_recorder_lifecycle(recorder):
     assert instance._departed and instance._manifest['failed']
 
 
-def make_session(root, name, state='closed', failed=False, started=1):
+def make_session(root, name, state='closed', failed=False, started=None):
     path = root / name
     path.mkdir()
     (path / 'payload').write_bytes(b'x' * 2000)
     bag.write_json(path / 'recording.json', {
         'owner': bag.OWNER, 'state': state, 'failed': failed,
-        'started_at': started, 'ended_at': bag.time.time(),
+        'started_at': bag.time.time() if started is None else started,
+        'ended_at': bag.time.time(),
     })
     return path
 
 
 def test_quota_deletes_success_before_failure_and_protects_active_and_legacy(tmp_path):
     instance = bag.BagRecorder(tmp_path, bag.RecorderConfig(max_bytes=6000, min_free_bytes=1))
-    failed = make_session(tmp_path, 'navbag_failure', failed=True, started=1)
-    success = make_session(tmp_path, 'navbag_success', started=2)
-    active = make_session(tmp_path, 'navbag_active', state='active', started=3)
+    today = bag.datetime.fromtimestamp(bag.time.time()).replace(hour=0, minute=0, second=0).timestamp()
+    failed = make_session(tmp_path, 'navbag_failure', failed=True, started=today + 1)
+    success = make_session(tmp_path, 'navbag_success', started=today + 2)
+    active = make_session(tmp_path, 'navbag_active', state='active', started=today + 3)
     legacy = tmp_path / 'bag_diag_customer_existing'
     legacy.mkdir()
     (legacy / 'important').write_bytes(b'x' * 10000)
@@ -248,6 +268,44 @@ def test_retention_never_deletes_unowned_folder_or_symlink(tmp_path):
     (tmp_path / 'navbag_symlink').symlink_to(foreign, target_is_directory=True)
     assert instance._prune()
     assert foreign.exists() and (foreign / 'payload').exists()
+    instance.close()
+
+
+def test_retention_keeps_today_and_active_bags_across_midnight(tmp_path, monkeypatch):
+    now = bag.datetime(2026, 10, 19, 0, 1).timestamp()
+    monkeypatch.setattr(bag.time, 'time', lambda: now)
+    instance = bag.BagRecorder(tmp_path, bag.RecorderConfig(min_free_bytes=1))
+    yesterday = bag.datetime(2026, 10, 18, 23, 59).timestamp()
+    old = make_session(tmp_path, 'navbag_yesterday', failed=True, started=yesterday)
+    interrupted = make_session(
+        tmp_path, 'navbag_interrupted', state='interrupted', started=yesterday)
+    today = make_session(tmp_path, 'navbag_today')
+    active = make_session(tmp_path, 'navbag_active', state='active', started=yesterday)
+    invalid = make_session(tmp_path, 'navbag_invalid')
+    bag.write_json(invalid / 'recording.json', {'owner': bag.OWNER, 'state': 'closed'})
+
+    assert instance._prune()
+    assert not old.exists() and not interrupted.exists()
+    assert today.exists() and active.exists() and invalid.exists()
+    bag.write_json(active / 'recording.json', {
+        'owner': bag.OWNER, 'state': 'closed', 'started_at': yesterday})
+    assert instance._prune()
+    assert not active.exists()
+    instance.close()
+
+
+def test_retention_tolerates_concurrent_daily_log_cleanup(tmp_path, monkeypatch):
+    instance = bag.BagRecorder(tmp_path, bag.RecorderConfig(min_free_bytes=1))
+    path = make_session(tmp_path, 'navbag_yesterday', started=bag.time.time() - 86400)
+    remove = bag.shutil.rmtree
+
+    def already_removed(target):
+        remove(target)
+        raise FileNotFoundError(target)
+
+    monkeypatch.setattr(bag.shutil, 'rmtree', already_removed)
+    assert instance._prune()
+    assert not path.exists()
     instance.close()
 
 

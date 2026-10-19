@@ -43,6 +43,8 @@ EKF 当前 `imu0_config` 全为 `false`，不能把 `/imu/data_nav` 已发布等
 
 机器人从固定充电桩启动时，以当前地图的 `tag_0` 推算底盘初始位姿。AMCL 在首次导航前若偏离该桩位超过 0.20 m，会将定位标为不可信并拒绝导航；`/nav_state.localization.dock_drift_m` 给出偏移量。此时 `/current_pose` 不再返回可用于 Web 绘图的位姿。MCU 充电接触是一次性事件，重启后 `charge_signal_active=false` 不能单独证明机器人已离开充电桩。
 
+当前充电对接沿用机器人现场版本：ArUco 接管运动时，AMCL 继续更新，不临时放大运动更新阈值或暂停无运动刷新；确认充电接触后仍执行桩位重新校准。
+
 ## 排查顺序
 
 ```bash
@@ -53,5 +55,7 @@ curl -s http://127.0.0.1:2333/nav_state
 ```
 
 检查 ROS 话题前，先按目标机的 unit 环境设置 `ROS_DOMAIN_ID` 并加载其 `setup.bash`。再检查 `/foot_state`、`/odom`、`/scan`、`/map`、`/amcl_pose` 和 `map→base_link`。`systemctl active` 只代表服务进程在运行；能否导航以 `/nav_state`、定位健康状态和 Nav2 lifecycle 为准。两种部署的主服务输出按本地日期追加到 `/home/user/robot_log/xiaoxin_YYYYMMDD.log`，跨午夜自动换文件。定位输出并入这份每日日志；ROS 节点文件日志已关闭，`ros2 launch` 自身的临时日志写入 `/tmp`。同目录的任务服务和 UDP 调试日志按最近三个自然日清理；仍被进程打开的旧文件会在关闭后清理。
+
+日志管理还会在启动、跨日换日志时清理昨日及更早的已结束导航 bag，只保留当天开始的录制；活动录制和仍被进程打开的文件跳过。bag 使用 `ROBOT_BAG_DIR`，未设置时与文本日志同目录；录包后台会继续清理跨午夜后才结束的旧录制。详细规则见 [`navigation_bag_recording.md`](navigation_bag_recording.md)。
 
 部署步骤与目录布局见 [`../packaging/README.md`](../packaging/README.md)；导航配置见 [`nav.md`](nav.md)。

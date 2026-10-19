@@ -14,7 +14,7 @@ fi
 : "${ROBOT_MAP_DIR:=${ROBOT_XIAOXIN_WS}/maps}"
 : "${ROBOT_DEFAULT_MAP_STEM:=myfloor3}"
 # : "${ROBOT_DEFAULT_MAP_PATH:=/data/maps/building1}"
-: "${ROBOT_LOG_DIR:=/home/user/robot_log}"
+: "${ROBOT_LOG_DIR:=${HOME}/ros_log}"
 : "${ROBOT_STATE_DIR:=${ROBOT_XIAOXIN_WS}/robot_state}"
 : "${ROBOT_USE_DEPTH_OBSTACLES:=false}"
 : "${ROBOT_REQUIRE_DEPTH_OBSTACLES:=false}"
@@ -28,7 +28,7 @@ fi
 # rejected only if a no-motion refresh cannot recover a pose older than 15s.
 : "${ROBOT_AMCL_MAX_AGE_SEC:=3.0}"
 : "${ROBOT_AMCL_HARD_MAX_AGE_SEC:=15.0}"
-: "${ROBOT_AMCL_REFRESH_WAIT_SEC:=1.2}"
+: "${ROBOT_AMCL_REFRESH_WAIT_SEC:=3.0}"
 : "${ROBOT_AMCL_REFRESH_POLL_SEC:=0.05}"
 
 # Current docking attempt must be acknowledged by status_v2 promptly.

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""按本地日期追加服务输出，并清理超过三个自然日的日志。"""
+"""按本地日期追加服务输出，保留三天文本日志和当天导航录包。"""
 
+import json
 import os
 import re
+import shutil
 import sys
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -48,6 +50,27 @@ def cleanup(directory: Path, day):
             continue
         if file_day < cutoff and (info.st_dev, info.st_ino) not in active:
             path.unlink()
+
+    bag_directory = Path(os.environ.get("ROBOT_BAG_DIR") or directory)
+    for path in bag_directory.glob("navbag_*"):
+        if path.is_symlink() or not path.is_dir():
+            continue
+        try:
+            manifest = json.loads((path / "recording.json").read_text(encoding="utf-8"))
+            if (not isinstance(manifest, dict)
+                    or manifest.get("owner") != "xiaoxin-nav-bag-v1"
+                    or manifest.get("state") not in ("closed", "interrupted")):
+                continue
+            if datetime.fromtimestamp(manifest["started_at"]).date() >= day:
+                continue
+            # 跨午夜的活动录制以及仍被进程打开的文件都不删除。
+            if any((info.st_dev, info.st_ino) in active
+                   for entry in path.rglob("*") if entry.is_file()
+                   for info in [entry.stat()]):
+                continue
+            shutil.rmtree(path)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            continue
 
     ros_dir = directory / "ros"
     if ros_dir.is_dir():

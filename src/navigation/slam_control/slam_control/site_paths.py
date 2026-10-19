@@ -28,7 +28,7 @@ def map_dir() -> str:
 def log_dir() -> str:
     return os.path.realpath(
         os.path.expanduser(
-            os.environ.get("ROBOT_LOG_DIR", "/home/user/robot_log")
+            os.environ.get("ROBOT_LOG_DIR", os.path.join(_home(), "ros_log"))
         )
     )
 
@@ -37,7 +37,7 @@ def bag_dir() -> str:
     """Rosbag / bridge logs; defaults to ROBOT_LOG_DIR."""
     return os.path.realpath(
         os.path.expanduser(
-            os.environ.get("ROBOT_BAG_DIR", os.environ.get("ROBOT_LOG_DIR", "/home/user/robot_log"))
+            os.environ.get("ROBOT_BAG_DIR", os.environ.get("ROBOT_LOG_DIR", os.path.join(_home(), "ros_log")))
         )
     )
 

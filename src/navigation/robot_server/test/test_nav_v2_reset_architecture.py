@@ -67,7 +67,21 @@ def test_v2_bt_has_replanning_and_wait_but_no_motion_recovery():
         assert '<Wait ' in xml
         assert '<Spin ' not in xml
         assert '<BackUp ' not in xml
-        assert 'global_costmap/clear_entirely_global_costmap' not in xml
+        planner_recovery = ET.parse(path).find('.//RecoveryNode[@name="PlanWithGlobalReset"]')
+        assert planner_recovery.attrib['number_of_retries'] == '1'
+        planner, recovery = list(planner_recovery)
+        assert planner.tag == (
+            'ComputePathToPose' if name == 'nav_v2_replan_wait.xml'
+            else 'ComputePathThroughPoses')
+        wait, clear, update_wait = list(recovery)
+        assert wait.tag == 'Wait' and float(wait.attrib['wait_duration']) > 0
+        assert clear.tag == 'ClearEntireCostmap'
+        assert clear.attrib['service_name'] == 'global_costmap/clear_entirely_global_costmap'
+        assert update_wait.tag == 'Wait' and float(update_wait.attrib['wait_duration']) > 0
+        controller_recovery = ET.parse(path).find('.//Sequence[@name="ControllerLocalRecovery"]')
+        assert all(
+            'global_costmap' not in node.attrib.get('service_name', '')
+            for node in controller_recovery.iter())
 
 
 def test_nav_launch_selects_v2_bt():

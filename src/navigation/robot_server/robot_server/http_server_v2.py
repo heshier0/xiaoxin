@@ -22,8 +22,8 @@ from collections import deque
 from flask import jsonify, request
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from std_srvs.srv import Empty
-from rcl_interfaces.srv import GetParameters, SetParametersAtomically
-from rclpy.parameter import Parameter
+#from rcl_interfaces.srv import GetParameters, SetParametersAtomically
+#from rclpy.parameter import Parameter
 
 from robot_server.http_server import NavigationServer, RobotState, logger
 from robot_server.localization_health import evaluate_amcl_freshness
@@ -52,11 +52,11 @@ class NavigationServerV2(NavigationServer):
         self._amcl_last_pose = None
         self._amcl_nomotion_update_client = None
         self._amcl_nomotion_update_last = 0.0
-        self._dock_amcl_saved_parameters = None
-        self._dock_amcl_hold = False
         self._startup_dock_prior = None
         self._startup_dock_guard_active = False
         self._startup_dock_drift_reported = False
+        #self._dock_amcl_saved_parameters = None
+        #self._dock_amcl_hold = False
 
         self.amcl_startup_xy_std = _env_float(
             'ROBOT_AMCL_STARTUP_XY_STD', 0.10)
@@ -82,7 +82,7 @@ class NavigationServerV2(NavigationServer):
         self.amcl_hard_max_age_sec = _env_float(
             'ROBOT_AMCL_HARD_MAX_AGE_SEC', 15.0)
         self.amcl_refresh_wait_sec = _env_float(
-            'ROBOT_AMCL_REFRESH_WAIT_SEC', 1.2)
+            'ROBOT_AMCL_REFRESH_WAIT_SEC', 3.0)
         self.amcl_refresh_poll_sec = _env_float(
             'ROBOT_AMCL_REFRESH_POLL_SEC', 0.05)
         self.amcl_startup_timeout_sec = _env_float(
@@ -111,10 +111,10 @@ class NavigationServerV2(NavigationServer):
             20)
         self._amcl_nomotion_update_client = self.navigator.create_client(
             Empty, '/request_nomotion_update')
-        self._amcl_get_parameters = self.navigator.create_client(
-            GetParameters, '/amcl/get_parameters')
-        self._amcl_set_parameters = self.navigator.create_client(
-            SetParametersAtomically, '/amcl/set_parameters_atomically')
+        #self._amcl_get_parameters = self.navigator.create_client(
+        #    GetParameters, '/amcl/get_parameters')
+        #self._amcl_set_parameters = self.navigator.create_client(
+        #    SetParametersAtomically, '/amcl/set_parameters_atomically')
 
         # v2 deliberately removes business-layer motion recovery.  Nav2's BT
         # owns replanning/waiting and the queue manager only sequences goals.
@@ -242,8 +242,8 @@ class NavigationServerV2(NavigationServer):
         while covariance and map->base_link TF are healthy.  Only hard staleness
         or an actual covariance/TF failure revokes localization readiness.
         """
-        if getattr(self, '_dock_amcl_hold', False):
-            return False, 'ArUco docking owns local odometry; AMCL updates are paused'
+        #if getattr(self, '_dock_amcl_hold', False):
+        #    return False, 'ArUco docking owns local odometry; AMCL updates are paused'
         process_state = None
         if self.navigation_manager is not None:
             try:
@@ -289,20 +289,21 @@ class NavigationServerV2(NavigationServer):
         return True, 'AMCL and map->base_link TF are healthy'
 
     def _wait_for_amcl_sample_after(self, start_seq, timeout_sec):
-        """Wait briefly for a callback newer than ``start_seq``."""
+        """在限定时间内重试无运动更新，等待新位姿回调。"""
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
         poll = max(0.01, float(self.amcl_refresh_poll_sec))
         while time.monotonic() < deadline:
             sample = self._amcl_snapshot()
             if sample is not None and int(sample['seq']) > int(start_seq):
                 return sample
+            self._request_amcl_nomotion_update()
             time.sleep(poll)
         return None
 
     def _request_amcl_nomotion_update(self):
         """Ask AMCL for a stationary update and report whether it was sent."""
-        if self._dock_amcl_hold:
-            return False
+        #if self._dock_amcl_hold:
+        #    return False
         client = self._amcl_nomotion_update_client
         now = time.monotonic()
         if client is None or now - self._amcl_nomotion_update_last < 1.0:
@@ -382,71 +383,6 @@ class NavigationServerV2(NavigationServer):
             x, y, theta, xy_std=xy_std, yaw_std=yaw_std)
         return True, '', start_seq
 
-    @staticmethod
-    def _amcl_parameter_call(client, request):
-        """由工作线程等待参数服务，ROS 回调继续由原执行器处理。"""
-        if not client.wait_for_service(timeout_sec=2.0):
-            raise RuntimeError('AMCL parameter service unavailable')
-        future = client.call_async(request)
-        done = threading.Event()
-        future.add_done_callback(lambda _: done.set())
-        if not done.wait(3.0):
-            raise RuntimeError('AMCL parameter service timed out')
-        return future.result()
-
-    def _begin_docking_localization(self):
-        """桩前视觉接管后固定地图修正，TF 仍由 AMCL 持续发布。"""
-        if self._dock_amcl_hold:
-            return False
-        ok, reason = self._amcl_runtime_health(refresh_stale=True)
-        if not ok:
-            logger.error('Cannot hold docking map frame: %s', reason)
-            return False
-        self._dock_amcl_hold = True
-        try:
-            names = ['update_min_d', 'update_min_a']
-            response = self._amcl_parameter_call(
-                self._amcl_get_parameters, GetParameters.Request(names=names))
-            if len(response.values) != 2 or any(v.type != 3 for v in response.values):
-                raise RuntimeError('AMCL motion thresholds are not doubles')
-            self._dock_amcl_saved_parameters = [
-                Parameter(name, value=value.double_value).to_parameter_msg()
-                for name, value in zip(names, response.values)]
-            # 对接距离远小于该阈值；停止粒子更新但保留 AMCL 的 TF 续发。
-            request = SetParametersAtomically.Request(parameters=[
-                Parameter(name, value=1.0e6).to_parameter_msg() for name in names])
-            result = self._amcl_parameter_call(self._amcl_set_parameters, request)
-            if not result.result.successful:
-                raise RuntimeError(result.result.reason)
-            logger.info('ArUco docking map->odom held; map pose follows measured odometry')
-            return True
-        except Exception:
-            logger.exception('Failed to hold AMCL for docking')
-            self._end_docking_localization()
-            return False
-
-    def _end_docking_localization(self):
-        """成功、失败或取消均恢复本次保存的 AMCL 参数。"""
-        if not self._dock_amcl_hold:
-            return True
-        try:
-            if self._dock_amcl_saved_parameters is not None:
-                request = SetParametersAtomically.Request(
-                    parameters=self._dock_amcl_saved_parameters)
-                result = self._amcl_parameter_call(self._amcl_set_parameters, request)
-                if not result.result.successful:
-                    raise RuntimeError(result.result.reason)
-            self._dock_amcl_saved_parameters = None
-            self._dock_amcl_hold = False
-            self._mark_pose_untrusted('AMCL resumed after local docking; awaiting verification')
-            self._request_amcl_nomotion_update()
-            logger.info('ArUco docking AMCL motion thresholds restored')
-            return True
-        except Exception:
-            self._mark_pose_untrusted('Failed to restore AMCL after docking')
-            logger.exception('Failed to restore AMCL motion thresholds')
-            return False
-
     def _on_docking_charge_confirmed(self, home_pose=None):
         """Best-effort AMCL re-anchor after physical charge contact.
 
@@ -461,8 +397,6 @@ class NavigationServerV2(NavigationServer):
         failure only leaves localization untrusted until it recovers.
         """
         try:
-            if not self._end_docking_localization():
-                return False
             dock_pose = None
             if isinstance(home_pose, dict):
                 dock_pose = self._dock_startup_pose_from_home_pose(home_pose)
@@ -775,7 +709,6 @@ class NavigationServerV2(NavigationServer):
                 False if mapping_transition else self._navigation_localization_ready.is_set()),
             'pose_trusted': self._pose_trusted.is_set(),
             'process_state': process_state,
-            'dock_map_frame_held': self._dock_amcl_hold,
         }
         drift = self._startup_dock_drift(sample)
         if drift is not None:

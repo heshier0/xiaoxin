@@ -3,6 +3,7 @@
 import atexit
 import argparse
 from dataclasses import dataclass
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -43,12 +44,11 @@ class RecorderConfig:
     """容量按字节计算；只清理带本模块标识的已关闭录制目录。"""
 
     enabled: bool = True
-    tail_seconds: float = 600.0
+    tail_seconds: float = 300.0
     split_seconds: int = 60
     split_bytes: int = 100_000_000
     max_bytes: int = 6_000_000_000
     min_free_bytes: int = 2_000_000_000
-    keep_seconds: float = 72 * 3600
     ready_timeout: float = 8.0
 
     @classmethod
@@ -62,12 +62,11 @@ class RecorderConfig:
         return cls(
             enabled=os.environ.get('ROBOT_NAV_BAG_ENABLED', 'true').lower()
             in ('1', 'true', 'yes', 'on'),
-            tail_seconds=number('ROBOT_NAV_BAG_TAIL_SEC', 600),
+            tail_seconds=number('ROBOT_NAV_BAG_TAIL_SEC', 300),
             split_seconds=number('ROBOT_NAV_BAG_SPLIT_SEC', 60, int),
             split_bytes=number('ROBOT_NAV_BAG_SPLIT_BYTES', 100_000_000, int),
             max_bytes=number('ROBOT_NAV_BAG_MAX_BYTES', 6_000_000_000, int),
             min_free_bytes=number('ROBOT_NAV_BAG_MIN_FREE_BYTES', 2_000_000_000, int),
-            keep_seconds=number('ROBOT_NAV_BAG_KEEP_HOURS', 72) * 3600,
             ready_timeout=number('ROBOT_NAV_BAG_READY_TIMEOUT_SEC', 8),
         )
 
@@ -158,9 +157,10 @@ class BagRecorder:
                 continue
             try:
                 manifest = json.loads((path / 'recording.json').read_text(encoding='utf-8'))
-                if manifest.get('owner') == OWNER:
+                if isinstance(manifest, dict) and manifest.get('owner') == OWNER:
+                    datetime.fromtimestamp(manifest['started_at'])
                     sessions.append((path, manifest))
-            except (OSError, ValueError):
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
                 continue
         return sessions
 
@@ -181,6 +181,7 @@ class BagRecorder:
 
     def _prune(self):
         sessions = self._sessions()
+        today = datetime.fromtimestamp(time.time()).date()
         total = sum(directory_size(p) for p, _ in sessions)
         candidates = [(p, m) for p, m in sessions
                       if m.get('state') in ('closed', 'interrupted') and p != self._session]
@@ -188,13 +189,17 @@ class BagRecorder:
         candidates.sort(key=lambda item: (
             bool(item[1].get('failed')), item[1].get('started_at', 0)))
         for path, manifest in candidates:
-            expired = time.time() - manifest.get('ended_at', time.time()) > self.config.keep_seconds
+            expired = datetime.fromtimestamp(manifest['started_at']).date() < today
             low_disk = shutil.disk_usage(self.directory).free < self.config.min_free_bytes
             if not expired and total < self.config.max_bytes and not low_disk:
                 continue
             size = directory_size(path)
             self.logger.info('清理已关闭的录包目录：%s', path)
-            shutil.rmtree(path)
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                # 日志管理可能已在同一时刻清理了该目录。
+                pass
             total -= size
         return (total < self.config.max_bytes
                 and shutil.disk_usage(self.directory).free >= self.config.min_free_bytes)
