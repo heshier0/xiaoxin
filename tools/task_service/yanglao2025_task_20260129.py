@@ -523,56 +523,25 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None)
             })
         return False
 
-    # 4️⃣ 下发回航指令（带重试机制）
-    max_retries = 5  # 总共尝试3次
-    retry_interval = 120  # 每次间隔2分钟（120秒）
-    success = False
-
+    # 返航与巡检共用有界重试和同一尝试的状态核对。
     attempt_id = uuid.uuid4().hex
-    for attempt in range(1, max_retries + 1):
-        try:
-            logger.info(f"🔄 第 {attempt}/{max_retries} 次尝试下发回航指令")
-            go_home_data = {
-                "pose": home_pose,
-                "task_id": str(task_id) if task_id else None,
-                "attempt_id": attempt_id,
-                "task_kind": "RETURN_HOME",
-                "partial_failure": ({
-                    "reason_code": "PARTIAL_INSPECTION",
-                    "reason": "Skipped optional points: " + ", ".join(skipped_points),
-                } if skipped_points else None),
-            }
-            resp = requests.post(ROBOT_GO_HOME_URL, json=go_home_data, timeout=30)
-
-            if resp.status_code == 200:
-                result = resp.json()
-                if result.get("status") == "success":
-                    logger.info(f"✅ 已成功下发回航充电指令: {home_pose}")
-                    success = True
-                    break  # 显式跳出循环
-                else:
-                    logger.error(f"❌ 下发回航充电指令失败，响应状态: {result}")
-            else:
-                logger.error(f"❌ 回航指令失败: {resp.status_code} - {resp.text}")
-
-        except requests.exceptions.Timeout:
-            logger.error(f"❌ 第 {attempt} 次回航请求超时（30秒）")
-        except requests.exceptions.ConnectionError as e:
-            logger.error(f"❌ 第 {attempt} 次回航请求连接失败: {e}")
-        except Exception as e:
-            logger.error(f"❌ 第 {attempt} 次回航请求异常: {e}")
-
-        # 如果不是最后一次尝试，等待后重试
-        if attempt < max_retries:
-            logger.info(f"⏳ {retry_interval} 秒后进行第 {attempt + 1} 次重试...")
-            time.sleep(retry_interval)
-
-    if not success:
-        logger.error(f"❌ 经过 {max_retries} 次尝试后，回航指令仍失败，放弃回航")
+    go_home_data = {
+        "pose": home_pose,
+        "task_id": str(task_id) if task_id else None,
+        "attempt_id": attempt_id,
+        "task_kind": "RETURN_HOME",
+        "partial_failure": ({
+            "reason_code": "PARTIAL_INSPECTION",
+            "reason": "Skipped optional points: " + ", ".join(skipped_points),
+        } if skipped_points else None),
+    }
+    result = submit_navigation_request(ROBOT_GO_HOME_URL, go_home_data)
+    if result.get('status') != 'success':
+        logger.error("回航请求失败: %s", result)
         if task_id:
             update_task_state(task_id, TASK_STATUS_FAILED, {
-                "reason_code": "RETURN_HOME_REQUEST_FAILED",
-                "reason": "Unable to start the return-home task.",
+                "reason_code": result.get('error_code', 'RETURN_HOME_REQUEST_FAILED'),
+                "reason": result.get('error', 'Unable to start the return-home task.'),
             })
         return False
     if not task_id:
@@ -922,7 +891,59 @@ def point_requires_goal_yaw(point):
 
 
 def should_skip_failed_point(point, result):
-    return point.get("allowSkip") is True and result.get("status") == "FAILED"
+    stop_codes = {'RECOVERY_EXHAUSTED', 'RECOVERY_ERROR', 'NAV2_CANCEL_TIMEOUT',
+                  'NAVIGATION_HEALTH_UNAVAILABLE', 'HEALTH_RECOVERY_EXHAUSTED',
+                  'SCAN_REFRESH_TIMEOUT', 'FINALIZE_LOCALIZATION_UNAVAILABLE'}
+    return (point.get("allowSkip") is True and result.get("status") == "FAILED" and
+            result.get('reason_code') not in stop_codes)
+
+
+def submit_navigation_request(url, payload, cancel_event=None):
+    """有限重试暂时性拒绝；响应丢失时先核对同一尝试，重发保持原编号。"""
+    def stop_pending(result):
+        if result.get('error_code') in {'TASK_CANCELED', 'NAVIGATION_SERVICE_UNAVAILABLE'}:
+            try:
+                requests.post(ROBOT_CANCEL_NAV_URL,
+                              json={'attempt_id': payload['attempt_id']}, timeout=10)
+            except requests.RequestException as error:
+                logger.error('指定尝试的取消未获确认: %s', error)
+        return result
+
+    retry_codes = {'localization_not_ready', 'startup_localization_pending',
+                   'relocalization_pending', 'robot_busy'}
+    last_result = {'error_code': 'NAVIGATION_SERVICE_UNAVAILABLE',
+                   'error': 'Navigation service did not respond.'}
+    for attempt in range(4):
+        if cancel_event is not None and cancel_event.is_set():
+            return stop_pending({'error_code': 'TASK_CANCELED', 'error': 'Task canceled.'})
+        try:
+            response = requests.post(url, json=payload, timeout=30)
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError('Navigation response is not an object')
+            if response.status_code == 200 and result.get('status') == 'success':
+                return result
+            last_result = result
+            if not (result.get('retryable') is True and
+                    result.get('error_code') in retry_codes):
+                return result
+        except (requests.RequestException, ValueError) as error:
+            last_result = {'error_code': 'NAVIGATION_SERVICE_UNAVAILABLE', 'error': str(error)}
+            try:
+                response = requests.get(
+                    ROBOT_NAV_STATE_URL, params={'attempt_id': payload['attempt_id']}, timeout=10)
+                result = response.json().get('task_result') or {}
+                if (response.status_code == 200 and
+                        result.get('attempt_id') == payload['attempt_id']):
+                    return {'status': 'success', 'accepted': True, 'task_result': result}
+            except (requests.RequestException, ValueError):
+                pass
+        if attempt < 3:
+            if cancel_event is None:
+                time.sleep(2.0 * (attempt + 1))
+            elif cancel_event.wait(2.0 * (attempt + 1)):
+                return stop_pending({'error_code': 'TASK_CANCELED', 'error': 'Task canceled.'})
+    return stop_pending(last_result)
 
 
 def dispatch_robot_tasks(task_points, taskId):
@@ -1074,22 +1095,22 @@ def dispatch_robot_tasks(task_points, taskId):
             logger.info(f"📡 下发导航指令: {json.dumps(pose, indent=2)}")
 
             try:
-                response = requests.post(ROBOT_NAV_URL, json=nav_data, timeout=30)
-                result = response.json() if response.status_code == 200 else {}
-                if response.status_code != 200 or result.get("status") != "success":
+                result = submit_navigation_request(ROBOT_NAV_URL, nav_data, current_task_event)
+                if result.get("status") != "success":
                     failure = {
                         "reason_code": result.get("error_code", "NAVIGATION_REQUEST_REJECTED"),
-                        "reason": result.get("error", response.text or "Navigation request rejected."),
+                        "reason": result.get("error", "Navigation request rejected."),
                         "task_point_index": idx,
                         "task_point_name": point_name,
                     }
                     logger.error(f"导航点下发失败: {failure}")
                     if taskId:
-                        update_task_state(taskId, TASK_STATUS_FAILED, failure)
+                        update_task_state(taskId, 3 if failure['reason_code'] == 'TASK_CANCELED'
+                                          else TASK_STATUS_FAILED, failure)
                     return
             except requests.RequestException as error:
                 try:
-                    requests.post(ROBOT_CANCEL_NAV_URL, json={}, timeout=10)
+                    requests.post(ROBOT_CANCEL_NAV_URL, json={'attempt_id': attempt_id}, timeout=10)
                     canceled_result = wait_robot_arrive(attempt_id, max_wait_time=30)
                     if canceled_result is not None:
                         requests.post(ROBOT_ACK_TASK_RESULT_URL,
@@ -1110,7 +1131,7 @@ def dispatch_robot_tasks(task_points, taskId):
             task_result = wait_robot_arrive(attempt_id)
             if task_result is None:
                 try:
-                    requests.post(ROBOT_CANCEL_NAV_URL, json={}, timeout=10)
+                    requests.post(ROBOT_CANCEL_NAV_URL, json={'attempt_id': attempt_id}, timeout=10)
                     canceled_result = wait_robot_arrive(attempt_id, max_wait_time=30)
                     if canceled_result is not None:
                         requests.post(ROBOT_ACK_TASK_RESULT_URL,
@@ -1308,9 +1329,10 @@ def update_task_state(task_id: str, state: int, failure=None, point=None):
 
 
 # ===================== 机器人状态查询 =====================
-def query_robot_nav_state():
+def query_robot_nav_state(attempt_id=None):
     try:
-        response = requests.get(ROBOT_NAV_STATE_URL, timeout=10)
+        response = requests.get(ROBOT_NAV_STATE_URL, timeout=10,
+                                **({'params': {'attempt_id': attempt_id}} if attempt_id else {}))
         if response.status_code == 200:
             nav_state = response.json()
             logger.info(f"nav_state is {nav_state}")
@@ -1345,7 +1367,7 @@ def wait_robot_arrive(attempt_id, max_wait_time=600):
     started_at = time.time()
     terminal_states = {"SUCCEEDED", "FAILED", "CANCELED", "INTERRUPTED"}
     while time.time() - started_at <= max_wait_time:
-        nav_state = query_robot_nav_state()
+        nav_state = query_robot_nav_state(attempt_id)
         if nav_state is not None:
             result = nav_state.get("task_result") or {}
             if (result.get("attempt_id") == attempt_id and

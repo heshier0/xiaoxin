@@ -57,31 +57,22 @@ def test_depth_is_shadow_by_default():
     assert ': "${ROBOT_REQUIRE_DEPTH_OBSTACLES:=false}"' in site
 
 
-def test_v2_bt_has_replanning_and_wait_but_no_motion_recovery():
-    for name in ('nav_v2_replan_wait.xml', 'nav_v2_through_replan_wait.xml'):
-        path = ROOT / 'src/navigation/slam_control/behavior_trees' / name
-        ET.parse(path)
-        xml = path.read_text(encoding='utf-8')
-        assert 'RateController hz="1.0"' in xml
-        assert 'number_of_retries="12"' in xml
-        assert '<Wait ' in xml
-        assert '<Spin ' not in xml
-        assert '<BackUp ' not in xml
-        planner_recovery = ET.parse(path).find('.//RecoveryNode[@name="PlanWithGlobalReset"]')
-        assert planner_recovery.attrib['number_of_retries'] == '1'
-        planner, recovery = list(planner_recovery)
-        assert planner.tag == (
-            'ComputePathToPose' if name == 'nav_v2_replan_wait.xml'
-            else 'ComputePathThroughPoses')
-        wait, clear, update_wait = list(recovery)
-        assert wait.tag == 'Wait' and float(wait.attrib['wait_duration']) > 0
-        assert clear.tag == 'ClearEntireCostmap'
-        assert clear.attrib['service_name'] == 'global_costmap/clear_entirely_global_costmap'
-        assert update_wait.tag == 'Wait' and float(update_wait.attrib['wait_duration']) > 0
-        controller_recovery = ET.parse(path).find('.//Sequence[@name="ControllerLocalRecovery"]')
-        assert all(
-            'global_costmap' not in node.attrib.get('service_name', '')
-            for node in controller_recovery.iter())
+def test_single_navigation_bt_does_not_duplicate_task_manager_recovery():
+    path = ROOT / 'src/navigation/slam_control/behavior_trees/nav_v2_replan_wait.xml'
+    tree = ET.parse(path)
+    assert tree.find('.//RateController').attrib['hz'] == '1.0'
+    assert tree.find('.//FollowPath').attrib['goal_checker_id'] == 'position_goal_checker'
+    for tag in ('RecoveryNode', 'ClearEntireCostmap', 'Spin', 'BackUp', 'Wait'):
+        assert tree.find('.//' + tag) is None
+
+
+def test_direct_through_poses_bt_keeps_its_own_recovery():
+    path = ROOT / 'src/navigation/slam_control/behavior_trees/nav_v2_through_replan_wait.xml'
+    tree = ET.parse(path)
+    assert tree.find('.//ComputePathThroughPoses') is not None
+    assert tree.find('.//RecoveryNode[@name="PlanWithGlobalReset"]') is not None
+    assert tree.find('.//Spin') is None
+    assert tree.find('.//BackUp') is None
 
 
 def test_nav_launch_selects_v2_bt():

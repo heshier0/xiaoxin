@@ -1,0 +1,11 @@
+<!-- 补位只负责精确位置；最终朝向由任务层对齐，不执行运动恢复。 -->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <PipelineSequence>
+      <RateController hz="1.0">
+        <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="precise_goal_checker"/>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

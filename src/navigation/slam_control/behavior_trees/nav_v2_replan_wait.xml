@@ -1,35 +1,11 @@
-<!--
-  每秒重规划；规划失败后等待、清理全局代价地图，再有限重试。
-  控制器失败仍只清理局部代价地图；不执行盲目后退或旋转。
--->
+<!-- 每秒重规划；清图、等待和脱困统一交由任务管理层，避免两层恢复相互叠加。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode number_of_retries="12" name="NavigateReplanWait">
-      <PipelineSequence name="NavigateWithContinuousReplanning">
-        <RateController hz="1.0">
-          <RecoveryNode number_of_retries="1" name="PlanWithGlobalReset">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-            <Sequence name="PlannerGlobalRecovery">
-              <Wait wait_duration="2.0"/>
-              <ClearEntireCostmap name="ClearGlobalOnPlanFailure" service_name="global_costmap/clear_entirely_global_costmap"/>
-              <Wait wait_duration="0.5"/>
-            </Sequence>
-          </RecoveryNode>
-        </RateController>
-        <RecoveryNode number_of_retries="2" name="FollowPathWithLocalReset">
-          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
-          <Sequence name="ControllerLocalRecovery">
-            <ClearEntireCostmap name="ClearLocalOnly" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <Wait wait_duration="0.5"/>
-          </Sequence>
-        </RecoveryNode>
-      </PipelineSequence>
-      <ReactiveFallback name="BlockedWaitAndReplan">
-        <GoalUpdated/>
-        <Sequence name="WaitForObstacleChange">
-          <Wait wait_duration="2.0"/>
-        </Sequence>
-      </ReactiveFallback>
-    </RecoveryNode>
+    <PipelineSequence name="NavigateWithContinuousReplanning">
+      <RateController hz="1.0">
+        <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
+    </PipelineSequence>
   </BehaviorTree>
 </root>

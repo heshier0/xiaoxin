@@ -68,7 +68,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261014-dock-anchor-bag30"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261020-layered-recovery"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -815,6 +815,8 @@ class NavigationServer:
         self.home_dock_back_in_direct_timeout = max(
             3.0, HOME_DOCK_BACK_IN_DIRECT_TIMEOUT)
         self.go_home_behavior_tree = GO_HOME_BEHAVIOR_TREE
+        self.precise_behavior_tree = os.path.join(
+            get_package_share_directory('slam_control'), 'behavior_trees', 'nav_precision.xml')
         logger.info("Go-home behavior tree: %s", self.go_home_behavior_tree or "<Nav2 default>")
         self._last_pose_health_sample = None
         self._pose_health_jump_count = 0
@@ -2408,6 +2410,12 @@ class NavigationServer:
 
     def _rosout_callback(self, msg):
         """日志过滤逻辑"""
+        if (msg.level >= 40 and ('lifecycle' in msg.name or 'nav' in msg.name) and
+                any(word in msg.msg.lower()
+                                   for word in ('heartbeat', 'bond', 'critical failure'))):
+            with self._log_lock:
+                self._last_nav2_fault = {
+                    'received_at': time.time(), 'node': msg.name, 'message': msg.msg}
         # 过滤级别：只保留 WARN(30) 及以上，或者包含特定业务关键词的消息
         # rcl_interfaces.msg.Log.WARN = 30, ERROR = 40, FATAL = 50
         is_important = msg.level >= 30
@@ -4828,11 +4836,13 @@ class NavigationServer:
                 'phase': navigation_status['phase'],
                 'last_result': navigation_status['last_result'],
                 'last_finished_at': navigation_status['last_finished_at'],
+                'recovery': self.task_manager.recovery_snapshot(),
+                'health': self.task_manager.health_snapshot(),
                 'nav2_active': motion['nav_action_active'],
                 'cmd_vel_active': motion['cmd_vel_active'],
                 'authoritative': True,
             },
-            'task_result': self.task_manager.get_task_result(),
+            'task_result': self.task_manager.get_task_result(request.args.get('attempt_id')),
             'pending_task_results': self.task_manager.get_pending_task_results(),
             'docking_status': docking_status,
             'charge_signal_active': self._is_charge_signal_active(),
@@ -4958,8 +4968,13 @@ class NavigationServer:
         return self.task_manager.request_allowed()
 
     def _handle_navigate_to_pose(self):
+        data = request.get_json() or {}
+        replay = self.task_manager.request_replay(data, 'NAVIGATION')
+        if replay:
+            return jsonify(replay[0]), replay[1]
         if not self._navigation_request_allowed():
-            return jsonify({'error': 'Robot is busy'}), 409
+            return jsonify({'accepted': False, 'retryable': True,
+                            'error_code': 'robot_busy', 'error': 'Robot is busy'}), 409
         depth_error = self._depth_required_navigation_error()
         if depth_error:
             return depth_error
@@ -4977,14 +4992,20 @@ class NavigationServer:
             'task_point_name': data.get('task_point_name'),
             'attempt_id': data.get('attempt_id'),
             'task_kind': 'NAVIGATION',
+            'request_pose': dict(pose),
         }
         if not self.task_manager.start_single(pose, task_context):
-            return jsonify({'error': 'Robot is busy'}), 409
+            replay = self.task_manager.request_replay(data, 'NAVIGATION')
+            if replay:
+                return jsonify(replay[0]), replay[1]
+            return jsonify({'accepted': False, 'retryable': True,
+                            'error_code': 'robot_busy', 'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success', 'accepted': True})
     
     def _handle_follow_waypoints(self):
         if not self._navigation_request_allowed():
-            return jsonify({'error': 'Robot is busy'}), 409
+            return jsonify({'accepted': False, 'retryable': True,
+                            'error_code': 'robot_busy', 'error': 'Robot is busy'}), 409
         depth_error = self._depth_required_navigation_error()
         if depth_error:
             return depth_error
@@ -5013,12 +5034,18 @@ class NavigationServer:
         }
         logger.info(f"[API] 接收到 {len(processed)} 个路径点任务")
         if not self.task_manager.start_waypoints(queue_request):
-            return jsonify({'error': 'Robot is busy'}), 409
+            return jsonify({'accepted': False, 'retryable': True,
+                            'error_code': 'robot_busy', 'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success', 'accepted': True})
 
     def _handle_go_home(self):
+        data = request.get_json() or {}
+        replay = self.task_manager.request_replay(data, 'RETURN_HOME')
+        if replay:
+            return jsonify(replay[0]), replay[1]
         if not self._navigation_request_allowed():
-            return jsonify({'error': 'Robot is busy'}), 409
+            return jsonify({'accepted': False, 'retryable': True,
+                            'error_code': 'robot_busy', 'error': 'Robot is busy'}), 409
         depth_error = self._depth_required_navigation_error()
         if depth_error:
             return depth_error
@@ -5035,10 +5062,15 @@ class NavigationServer:
             'task_point_index': data.get('task_point_index'),
             'attempt_id': data.get('attempt_id'),
             'task_kind': 'RETURN_HOME',
+            'request_pose': dict(pose),
             'partial_failure': data.get('partial_failure'),
         }
         if not self.task_manager.start_go_home(pose, task_context):
-            return jsonify({'error': 'Robot is busy'}), 409
+            replay = self.task_manager.request_replay(data, 'RETURN_HOME')
+            if replay:
+                return jsonify(replay[0]), replay[1]
+            return jsonify({'accepted': False, 'retryable': True,
+                            'error_code': 'robot_busy', 'error': 'Robot is busy'}), 409
         return jsonify({'status': 'success', 'accepted': True})
 
     def _handle_check_reachability(self):
@@ -5127,7 +5159,11 @@ class NavigationServer:
 
 
     def _handle_cancel_navigation(self):
-        self.task_manager.cancel()
+        data = request.get_json(silent=True) or {}
+        if data.get('attempt_id'):
+            self.task_manager.cancel_attempt(data['attempt_id'])
+        else:
+            self.task_manager.cancel()
         return jsonify({'status': 'success'})
 
     # --- 线程任务逻辑 ---

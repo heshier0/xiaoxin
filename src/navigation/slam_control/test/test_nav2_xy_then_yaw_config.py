@@ -288,11 +288,11 @@ def test_depth_pipeline_health_check_covers_topic_tf_and_costmap():
 
 
 def test_default_navigation_bag_records_amcl_and_control_diagnostics():
-    tree = ast.parse(HTTP_SERVER_FILE.read_text(encoding="utf-8"))
+    tree = ast.parse(HTTP_SERVER_FILE.with_name('bag_recorder.py').read_text(encoding="utf-8"))
     topics = None
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "NAVIGATION_DEBUG_BAG_TOPICS"
+            isinstance(target, ast.Name) and target.id == "NAVIGATION_TOPICS"
             for target in node.targets
         ):
             topics = ast.literal_eval(node.value)
@@ -317,14 +317,13 @@ def test_default_navigation_bag_records_amcl_and_control_diagnostics():
         assert legacy not in topics
 
 
-def test_task_bag_requires_debug_but_stall_bag_is_time_limited():
-    http_server = HTTP_SERVER_FILE.read_text(encoding="utf-8")
-    open_server = OPEN_SERVER_FILE.read_text(encoding="utf-8")
-
-    assert "if not self.debug and not diagnostic:" in http_server
-    assert "threading.Timer(" in http_server
-    assert "'--debug'" in open_server
-    assert "debug=args.debug" in open_server
+def test_task_bag_tail_is_five_minutes_and_independent_of_debug():
+    tree = ast.parse(HTTP_SERVER_FILE.with_name('bag_recorder.py').read_text(encoding='utf-8'))
+    config = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'RecorderConfig')
+    fields = {n.target.id: ast.literal_eval(n.value) for n in config.body
+              if isinstance(n, ast.AnnAssign)}
+    assert fields['enabled'] is True
+    assert fields['tail_seconds'] == 300
 
 
 def test_ros_executor_starts_after_server_state_initialization():
@@ -433,3 +432,22 @@ def test_r32_encoder_scale_is_configurable_not_auto_guessed():
     assert 'declare_parameter<double>("encoder_counts_per_motor_rev", 65536.0)' in node
     assert "cfg_.encoder_counts_per_motor_rev" in foot
     assert "196608" not in common + node + foot
+
+
+def test_planner_and_precise_checker_share_upper_arrival_budget():
+    tree = ast.parse(HTTP_SERVER_FILE.read_text(encoding='utf-8'))
+    assignment = next(n for n in tree.body if isinstance(n, ast.Assign) and
+                      any(isinstance(t, ast.Name) and t.id == 'SINGLE_FINAL_ACCEPT_DISTANCE'
+                          for t in n.targets))
+    accept = float(assignment.value.args[0].args[1].value)
+    for path in (PARAMS_FILE, DEPTH_PARAMS_FILE):
+        params = yaml.safe_load(path.read_text(encoding='utf-8'))
+        control = params['controller_server']['ros__parameters']
+        planner = params['planner_server']['ros__parameters']['GridBased']
+        resolution = params['global_costmap']['global_costmap']['ros__parameters']['resolution']
+        precise = control['precise_goal_checker']
+        assert control['position_goal_checker']['xy_goal_tolerance'] == accept
+        assert precise['plugin'] == 'nav2_controller::PositionGoalChecker'
+        assert 'yaw_goal_tolerance' not in precise
+        # 栅格中心偏移、规划容差和控制误差不能合计超过上层验收预算。
+        assert planner['tolerance'] + precise['xy_goal_tolerance'] + resolution * 2**0.5 / 2 < accept

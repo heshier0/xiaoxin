@@ -662,7 +662,7 @@ void ControllerServer::setPlannerPath(const nav_msgs::msg::Path & path)
   final_goal_latch_start_ = now();
   //
 
-  if (staged_goal_mode_) {
+  if (staged_goal_mode_ && current_goal_checker_ != "precise_goal_checker") {
     geometry_msgs::msg::PoseStamped staging_pose;
     if (computeStagingGoalPose(path, staging_pose)) {
       end_pose_ = staging_pose;
@@ -677,8 +677,6 @@ void ControllerServer::setPlannerPath(const nav_msgs::msg::Path & path)
       setCurrentGoalCheckerTolerances(staged_phase2_xy_tolerance_, staged_phase2_yaw_tolerance_);
       RCLCPP_INFO(get_logger(), "Staged goal skipped for short path, tracking final goal directly.");
     }
-  } else {
-    setCurrentGoalCheckerTolerances(staged_phase2_xy_tolerance_, staged_phase2_yaw_tolerance_);
   }
 
   goal_checkers_[current_goal_checker_]->reset();
@@ -747,6 +745,10 @@ bool ControllerServer::computeStagingGoalPose(
 
 void ControllerServer::setCurrentGoalCheckerTolerances(double xy_tolerance, double yaw_tolerance)
 {
+  // 精确补位保留自身容差，不能被普通导航的阶段容差覆盖。
+  if (current_goal_checker_ == "precise_goal_checker") {
+    return;
+  }
   if (goal_checkers_.find(current_goal_checker_) == goal_checkers_.end()) {
     return;
   }
@@ -2314,6 +2316,11 @@ bool ControllerServer::isGoalReached()
   bool reached = goal_checkers_[current_goal_checker_]->isGoalReached(
     pose.pose, transformed_end_pose.pose,
     velocity);
+
+  // 精确补位只使用检查器自身判据，朝向由任务层收尾。
+  if (current_goal_checker_ == "precise_goal_checker") {
+    return reached;
+  }
 
 
   if (in_final_goal_phase_ && !reached) {

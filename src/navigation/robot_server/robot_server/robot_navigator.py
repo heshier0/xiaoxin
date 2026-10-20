@@ -93,9 +93,9 @@ class BasicNavigator(Node):
     def _wait_for_future(self, future, timeout_sec=None):
         """Poll a future until it's done, without spinning."""
         if timeout_sec is not None:
-            start_time = time.time()
+            start_time = time.monotonic()
             while not future.done():
-                if (time.time() - start_time) > timeout_sec:
+                if (time.monotonic() - start_time) > timeout_sec:
                     return False
                 time.sleep(0.01)
             return True
@@ -107,13 +107,22 @@ class BasicNavigator(Node):
     def _wait_for_action_server(self, client, action_name, timeout_sec=8.0):
         """Wait for an action server with a bounded timeout."""
         self.debug(f"Waiting for '{action_name}' action server")
-        start_time = time.time()
+        start_time = time.monotonic()
         while not client.wait_for_server(timeout_sec=1.0):
             self.info(f"'{action_name}' action server not available, waiting...")
-            if timeout_sec is not None and (time.time() - start_time) >= timeout_sec:
+            if timeout_sec is not None and (time.monotonic() - start_time) >= timeout_sec:
                 self.error(f"Timed out waiting for '{action_name}' action server after {timeout_sec:.1f}s")
                 return False
         return True
+
+    def _cancel_late_goal(self, future):
+        """只取消迟到响应对应的目标，不影响后来启动的任务。"""
+        try:
+            handle = future.result()
+            if handle is not None and handle.accepted:
+                handle.cancel_goal_async()
+        except Exception as error:
+            self.error('Failed to cancel late goal: ' + str(error))
 
     def destroy_node(self):
         self.nav_through_poses_client.destroy()
@@ -291,15 +300,7 @@ class BasicNavigator(Node):
         if not self._wait_for_future(send_goal_future, timeout_sec=8.0):
             self.error('Timed out waiting for NavigateToPose goal response.')
 
-            def cancel_late_goal(future):
-                try:
-                    goal_handle = future.result()
-                    if goal_handle is not None and goal_handle.accepted:
-                        goal_handle.cancel_goal_async()
-                except Exception as error:
-                    self.error('Failed to cancel late NavigateToPose goal: ' + str(error))
-
-            send_goal_future.add_done_callback(cancel_late_goal)
+            send_goal_future.add_done_callback(self._cancel_late_goal)
             return False
         self.goal_handle = send_goal_future.result()
 
@@ -335,15 +336,18 @@ class BasicNavigator(Node):
 
     def spin(self, spin_dist=1.57, time_allowance=10):
         self.debug("Waiting for 'Spin' action server")
-        while not self.spin_client.wait_for_server(timeout_sec=1.0):
-            self.info("'Spin' action server not available, waiting...")
+        if not self._wait_for_action_server(self.spin_client, 'Spin', timeout_sec=2.0):
+            return False
         goal_msg = Spin.Goal()
         goal_msg.target_yaw = spin_dist
         goal_msg.time_allowance = Duration(sec=time_allowance)
 
         self.info(f'Spinning to angle {goal_msg.target_yaw}....')
         send_goal_future = self.spin_client.send_goal_async(goal_msg, self._feedbackCallback)
-        self._wait_for_future(send_goal_future)
+        if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
+            # 超时后的迟到响应仍须取消，避免任务已经退出后开始旋转。
+            send_goal_future.add_done_callback(self._cancel_late_goal)
+            return False
         self.goal_handle = send_goal_future.result()
 
         if not self.goal_handle.accepted:
@@ -471,8 +475,9 @@ class BasicNavigator(Node):
         Internal implementation to get the full result, not just the path.
         """
         self.debug("Waiting for 'ComputePathToPose' action server")
-        while not self.compute_path_to_pose_client.wait_for_server(timeout_sec=1.0):
-            self.info("'ComputePathToPose' action server not available, waiting...")
+        if not self._wait_for_action_server(
+                self.compute_path_to_pose_client, 'ComputePathToPose', timeout_sec=2.0):
+            raise TimeoutError('ComputePathToPose server unavailable')
 
         goal_msg = ComputePathToPose.Goal()
         goal_msg.start = start
@@ -482,7 +487,9 @@ class BasicNavigator(Node):
 
         self.info('Getting path...')
         send_goal_future = self.compute_path_to_pose_client.send_goal_async(goal_msg)
-        self._wait_for_future(send_goal_future)
+        if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
+            send_goal_future.add_done_callback(self._cancel_late_goal)
+            raise TimeoutError('ComputePathToPose goal response timed out')
         self.goal_handle = send_goal_future.result()
 
         if not self.goal_handle.accepted:
@@ -490,7 +497,9 @@ class BasicNavigator(Node):
             return None
 
         self.result_future = self.goal_handle.get_result_async()
-        self._wait_for_future(self.result_future)
+        if not self._wait_for_future(self.result_future, timeout_sec=3.0):
+            self.cancelTask()
+            raise TimeoutError('ComputePathToPose result timed out')
         self.status = self.result_future.result().status
         if self.status != GoalStatus.STATUS_SUCCEEDED:
             self.warn(f'Getting path failed with status code: {self.status}')
@@ -602,20 +611,24 @@ class BasicNavigator(Node):
 
     def clearLocalCostmap(self):
         """Clear local costmap."""
-        while not self.clear_costmap_local_srv.wait_for_service(timeout_sec=1.0):
-            self.info('Clear local costmaps service not available, waiting...')
+        if not self.clear_costmap_local_srv.wait_for_service(timeout_sec=2.0):
+            raise TimeoutError('Local costmap service unavailable')
         req = ClearEntireCostmap.Request()
         future = self.clear_costmap_local_srv.call_async(req)
-        self._wait_for_future(future)
+        if not self._wait_for_future(future, timeout_sec=2.0):
+            raise TimeoutError('Local costmap clear timed out')
+        future.result()
         return
 
     def clearGlobalCostmap(self):
         """Clear global costmap."""
-        while not self.clear_costmap_global_srv.wait_for_service(timeout_sec=1.0):
-            self.info('Clear global costmaps service not available, waiting...')
+        if not self.clear_costmap_global_srv.wait_for_service(timeout_sec=2.0):
+            raise TimeoutError('Global costmap service unavailable')
         req = ClearEntireCostmap.Request()
         future = self.clear_costmap_global_srv.call_async(req)
-        self._wait_for_future(future)
+        if not self._wait_for_future(future, timeout_sec=2.0):
+            raise TimeoutError('Global costmap clear timed out')
+        future.result()
         return
 
     def getGlobalCostmap(self):

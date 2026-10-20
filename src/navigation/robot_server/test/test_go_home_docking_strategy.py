@@ -4,6 +4,7 @@ import sys
 import threading
 import types
 import xml.etree.ElementTree as ET
+import pytest
 from enum import Enum
 from pathlib import Path
 
@@ -144,6 +145,7 @@ class FakeServer:
         self.queue_stuck_backup_footprint_padding = 0.055
         self.queue_stuck_backup_safety_margin = 0.03
         self.queue_stuck_backup_sensor_max_age = 0.35
+        self.queue_stuck_scan_max_age = 0.6
         self.queue_stuck_backup_precheck_samples = 3
         self.queue_diag_half_width = 0.297805
         self.queue_stuck_laser_offset_x = 0.29374
@@ -188,6 +190,7 @@ class FakeServer:
         self.post_goal_refine_enabled = True
         self.single_approach_bearing_enabled = False
         self.go_home_behavior_tree = "go_home.xml"
+        self.precise_behavior_tree = 'nav_precision.xml'
         self.cmd_vel_pub = FakePublisher()
         self.raw_cmd_vel_pub = FakePublisher()
         self.docking_bypass = False
@@ -688,7 +691,7 @@ def test_nav2_goal_and_cancel_responses_have_finite_waits():
     text = navigator_path.read_text(encoding="utf-8")
 
     assert "_wait_for_future(send_goal_future, timeout_sec=8.0)" in text
-    assert "send_goal_future.add_done_callback(cancel_late_goal)" in text
+    assert "send_goal_future.add_done_callback(self._cancel_late_goal)" in text
     assert "_wait_for_future(future, timeout_sec=2.0)" in text
 
 
@@ -1113,7 +1116,7 @@ def test_single_success_triggers_post_goal_self_localization(monkeypatch):
     monkeypatch.setattr(
         manager,
         "_finalize_single_goal_pose",
-        lambda *args: TaskResult.SUCCEEDED)
+        lambda *args, **kwargs: TaskResult.SUCCEEDED)
 
     manager.run_navigation_task(
         "SINGLE",
@@ -1129,7 +1132,7 @@ def test_single_tag_success_passes_tag_to_post_goal_self_localization(monkeypatc
     monkeypatch.setattr(
         manager,
         "_finalize_single_goal_pose",
-        lambda *args: TaskResult.SUCCEEDED)
+        lambda *args, **kwargs: TaskResult.SUCCEEDED)
 
     manager.run_navigation_task(
         "SINGLE",
@@ -1259,7 +1262,7 @@ def test_single_self_localization_is_blocked_when_final_yaw_is_outside_tolerance
     monkeypatch.setattr(
         manager,
         "_finalize_single_goal_pose",
-        lambda *args: TaskResult.SUCCEEDED)
+        lambda *args, **kwargs: TaskResult.SUCCEEDED)
 
     manager.run_navigation_task(
         "SINGLE",
@@ -1575,3 +1578,423 @@ def test_dynamic_obstacle_state_machine_probes_left_then_right(monkeypatch):
     assert [item[0] for item in calls] == ['left', 'right']
     assert calls[0][1] == pytest_approx(0.25 + math.pi / 2.0)
     assert calls[1][1] == pytest_approx(0.25 - math.pi / 2.0)
+
+
+def recovery_clock(monkeypatch):
+    now = {'value': 100.0}
+    module = sys.modules[NavigationTaskManager.__module__]
+    monkeypatch.setattr(module.time, 'time', lambda: now['value'])
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now['value'])
+    monkeypatch.setattr(module.time, 'sleep',
+                        lambda seconds: now.update(value=now['value'] + seconds))
+    return now
+
+
+def test_precision_correction_does_not_repeat_zero_motion_success(monkeypatch):
+    manager = make_manager((0.156, 0.0, 0.062))
+    recovery_clock(monkeypatch)
+    assert manager._finalize_single_goal_pose(0.0, 0.0, 0.0) == TaskResult.FAILED
+    assert len(manager.navigator.goals) == 2
+    assert all(kwargs['behavior_tree'] == 'nav_precision.xml'
+               for _, kwargs in manager.navigator.goals)
+    assert manager._navigation_failure[0] == 'FINALIZE_NO_PROGRESS'
+
+
+def test_precision_correction_can_converge_then_align_heading(monkeypatch):
+    manager = make_manager((0.156, 0.0, 0.2))
+    recovery_clock(monkeypatch)
+
+    def goal(*args, **kwargs):
+        assert kwargs['behavior_tree'] == 'nav_precision.xml'
+        manager.navigator.pose = (0.04, 0.0, 0.2)
+        return True
+
+    def align(*args, **kwargs):
+        manager.navigator.pose = (0.04, 0.0, 0.02)
+        return True
+
+    manager.navigator.goToPoseByPoint = goal
+    monkeypatch.setattr(manager, '_direct_align_yaw', align)
+    assert manager._finalize_single_goal_pose(0.0, 0.0, 0.0) == TaskResult.SUCCEEDED
+
+
+def test_queue_precision_correction_has_same_no_progress_guard(monkeypatch):
+    manager = make_manager((0.156, 0.0, 0.062))
+    manager.server.queue_segment_final_timeout = 20.0
+    recovery_clock(monkeypatch)
+    assert manager._finalize_queue_segment_pose_impl(1, 1, 0, 0, 0) == TaskResult.FAILED
+    assert len(manager.navigator.goals) == 2
+    assert manager._navigation_failure[0] == 'FINALIZE_NO_PROGRESS'
+
+
+def test_navigation_request_replay_survives_ack_new_task_and_restart(tmp_path):
+    manager = make_manager((0, 0, 0))
+    manager._task_result_path = str(tmp_path / 'navigation_task_result.json')
+    payload = {'attempt_id': 'one', 'task_id': 'task', 'pose': {'x': 1, 'y': 0}}
+    context = {**payload, 'request_pose': payload['pose'], 'task_kind': 'NAVIGATION'}
+    assert manager._claim_task(context)
+    assert not manager._claim_task(context)
+    assert manager.request_replay(payload, 'NAVIGATION')[0]['duplicate']
+    manager._finish_task_result(TaskResult.SUCCEEDED, 'SINGLE', context)
+    manager.acknowledge_task_result('one')
+    manager.active.clear()
+    assert manager._claim_task({'attempt_id': 'two', 'task_kind': 'NAVIGATION'})
+    assert manager.get_task_result('one')['status'] == 'SUCCEEDED'
+    restored = NavigationTaskManager(
+        types.SimpleNamespace(state_dir_path=tmp_path), RobotState, TaskResult)
+    assert restored.request_replay(payload, 'NAVIGATION')[0]['task_result']['status'] == 'SUCCEEDED'
+    assert restored.get_task_result('two')['status'] == 'INTERRUPTED'
+    assert restored.request_replay({**payload, 'pose': {'x': 2, 'y': 0}}, 'NAVIGATION')[1] == 409
+    assert not restored._claim_task(context)
+
+
+def prepare_recovery(manager, monkeypatch):
+    events = []
+    recovery_clock(monkeypatch)
+    monkeypatch.setattr(manager, '_record_recovery_trajectory', lambda: None)
+    monkeypatch.setattr(manager, '_recovery_health', lambda **kw: (True, ''))
+    monkeypatch.setattr(manager, '_cancel_queue_nav_and_wait', lambda *a, **k: True)
+    monkeypatch.setattr(manager, '_wait_for_new_queue_scan', lambda *a, **k: True)
+    manager.navigator.clearAllCostmaps = lambda: events.append('clear')
+    manager.navigator.spin = lambda **kw: events.append(('spin', kw['spin_dist'])) or True
+    monkeypatch.setattr(manager, '_wait_current_task_result', lambda *a, **k: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, '_backtrack_recent_path', lambda: events.append('backtrack') or True)
+    return events
+
+
+def test_recovery_levels_finish_in_degraded_wait_with_no_path(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    events = prepare_recovery(manager, monkeypatch)
+    monkeypatch.setattr(manager, '_wait_navigation_attempt',
+                        lambda _: (TaskResult.FAILED, 'nav2_result'))
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: False)
+    assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.FAILED
+    assert events == ['clear', ('spin', 0.26), ('spin', -0.26), 'backtrack']
+    assert manager.navigator.goals == []
+    assert manager.recovery_snapshot()['state'] == 'waiting_dispatch'
+    assert manager._navigation_failure[0] == 'RECOVERY_EXHAUSTED'
+
+
+def test_recovery_stops_after_clear_replan_succeeds(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    events = prepare_recovery(manager, monkeypatch)
+    results = iter([(TaskResult.FAILED, 'nav2_result'), (TaskResult.SUCCEEDED, 'nav2_result')])
+    monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: next(results))
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: True)
+    assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.SUCCEEDED
+    assert events == ['clear']
+    assert len(manager.navigator.goals) == 1
+
+
+@pytest.mark.parametrize('cause', ['health_failed', 'health_recovered'])
+def test_localization_failure_does_not_trigger_motion_escape(monkeypatch, cause):
+    manager = make_manager((0, 0, 0))
+    events = prepare_recovery(manager, monkeypatch)
+    results = iter([(TaskResult.FAILED, cause), (TaskResult.SUCCEEDED, 'nav2_result')])
+    monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: next(results))
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: True)
+    result = manager._wait_navigation_with_recovery(2, 0, 0)
+    assert result == (TaskResult.FAILED if cause == 'health_failed' else TaskResult.SUCCEEDED)
+    assert events == []
+
+
+def test_cancel_during_clear_prevents_spin_backtrack_and_goal(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    events = prepare_recovery(manager, monkeypatch)
+    monkeypatch.setattr(manager, '_wait_navigation_attempt',
+                        lambda _: (TaskResult.FAILED, 'nav2_result'))
+    manager.navigator.clearAllCostmaps = lambda: manager._cancel_requested.set()
+    assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.CANCELED
+    assert manager.navigator.goals == [] and events == []
+
+
+def test_action_cancel_timeout_is_not_treated_as_idle(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    manager.navigator.isTaskComplete = lambda: False
+    assert not manager._cancel_queue_nav_and_wait('test', timeout_sec=0.5)
+
+
+def test_backtrack_requires_recent_straight_traversed_corridor(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    manager._get_latest_odom_pose = lambda **kw: (0.2, 0, 0)
+    manager._recent_trajectory.extend([(99.0, 0, 0, 0), (99.5, 0.1, 0, 0), (100, 0.2, 0, 0)])
+    calls = []
+    monkeypatch.setattr(manager, '_run_queue_direct_backup', lambda *a, **k: calls.append(a) or True)
+    assert manager._backtrack_recent_path()
+    assert calls[0][:2] == (0.2, 0.035)
+    manager._recent_trajectory[1] = (99.5, 0.1, 0.06, 0)
+    assert not manager._backtrack_recent_path()
+    manager._recent_trajectory.clear()
+    assert not manager._backtrack_recent_path()
+
+
+def test_backtrack_rejects_unknown_rear_rays_even_if_front_is_valid(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    scan = make_full_scan()
+    scan.ranges = [float('inf') if math.cos(scan.angle_min + i * scan.angle_increment) < -0.25 else r
+                   for i, r in enumerate(scan.ranges)]
+    manager.server._last_scan = scan
+    manager.server._last_scan_monotonic = 99.9
+    manager.server._scan_generation = 1
+    assert manager._queue_escape_backup_safety(0.2, require_rear_coverage=True)[1] == 'rear_scan_unknown'
+
+
+def test_backup_health_loss_stops_before_reverse_command(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    manager._get_latest_odom_pose = lambda **kw: (0, 0, 0)
+    monkeypatch.setattr(manager, '_wait_queue_escape_backup_precheck', lambda _: True)
+    assert not manager._run_queue_direct_backup(0.2, 0.035, 'test', trajectory_guard=lambda: False)
+    assert all(msg.linear.x == 0 for msg in manager.cmd_vel_pub.messages)
+
+
+def test_scoped_cancel_does_not_cancel_a_different_active_task():
+    manager = make_manager((0, 0, 0))
+    assert manager._claim_task({'attempt_id': 'active'})
+    manager.cancel_attempt('delayed')
+    assert manager.navigator.cancel_count == 0
+    assert manager.get_task_result('delayed')['status'] == 'CANCELED'
+    assert not manager._claim_task({'attempt_id': 'delayed'})
+    manager.cancel_attempt('active')
+    assert manager._cancel_requested.is_set()
+
+
+@pytest.mark.parametrize('fault', ['none', 'scan_stale', 'scan_sparse', 'odom_stale', 'localization'])
+def test_motion_recovery_health_requires_all_sources(monkeypatch, fault):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    manager.server._last_scan = make_full_scan()
+    manager.server._last_scan_monotonic = 99.9
+    manager.server._depth_obstacle_error = lambda: None
+    manager._get_latest_odom_pose = lambda **kw: (0, 0, 0)
+    if fault == 'scan_stale':
+        manager.server._last_scan_monotonic = 98
+    elif fault == 'scan_sparse':
+        manager.server._last_scan.ranges = [float('inf')] * 720
+    elif fault == 'odom_stale':
+        manager._get_latest_odom_pose = lambda **kw: None
+    elif fault == 'localization':
+        manager.server._check_navigation_pose_health = lambda **kw: (False, 'AMCL stale')
+    assert manager._recovery_health()[0] == (fault == 'none')
+
+
+def test_runtime_health_recovers_while_stopped_before_goal_retry(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    checks = iter([(False, 'AMCL stale'), (True, ''), (True, '')])
+    monkeypatch.setattr(manager, '_recovery_health', lambda **kw: next(checks))
+    manager.navigator.isTaskComplete = lambda: False
+    result, cause = manager._wait_navigation_attempt(120)
+    assert result == TaskResult.FAILED and cause == 'health_recovered'
+    assert manager.navigator.cancel_count == 1
+    assert all(msg.linear.x == 0 and msg.angular.z == 0 for msg in manager.cmd_vel_pub.messages)
+
+
+def test_live_stall_enters_clear_replan_and_can_finish(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    monkeypatch.setattr(manager, '_recovery_health', lambda **kw: (True, ''))
+    monkeypatch.setattr(manager, '_record_recovery_trajectory', lambda: None)
+    monkeypatch.setattr(manager, '_wait_for_new_queue_scan', lambda *a, **kw: True)
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: True)
+    done = {'value': False}
+    manager.navigator.isTaskComplete = lambda: done['value']
+    manager.navigator.clearAllCostmaps = lambda: None
+    manager.navigator.cancelTask = lambda: done.update(value=True)
+
+    def navigate(*args, **kwargs):
+        manager.navigator.pose = (2, 0, 0)
+        return True
+
+    manager.navigator.goToPoseByPoint = navigate
+    assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.SUCCEEDED
+    assert manager.recovery_snapshot()['level'] == 1
+
+
+def test_failure_snapshot_is_saved_with_specific_reason(tmp_path):
+    manager = make_manager((0, 0, 0))
+    manager._task_result_path = str(tmp_path / 'result.json')
+    manager._claim_task({'attempt_id': 'one'})
+    manager._set_navigation_failure('RECOVERY_EXHAUSTED', 'Waiting for dispatch')
+    manager._finish_task_result(TaskResult.FAILED, 'SINGLE')
+    result = manager.get_task_result()
+    assert result['reason_code'] == 'RECOVERY_EXHAUSTED'
+    assert 'scan_age_sec' in result['diagnostics']
+    assert 'load_average' in result['diagnostics']
+
+
+@pytest.mark.parametrize('route,kind', [('_handle_navigate_to_pose', 'NAVIGATION'),
+                                       ('_handle_go_home', 'RETURN_HOME')])
+def test_http_repeated_request_returns_result_while_robot_busy(route, kind):
+    from flask import Flask, request, jsonify
+
+    manager = make_manager((0, 0, 0))
+    payload = {'attempt_id': 'one', 'task_id': 'task', 'pose': {'x': 2, 'y': 0}}
+    assert manager._claim_task({**payload, 'task_kind': kind, 'request_pose': payload['pose']})
+    handler = load_http_server_method(route, request=request, jsonify=jsonify)
+    server = types.SimpleNamespace(task_manager=manager, _navigation_request_allowed=lambda: False)
+    app = Flask(__name__)
+    with app.test_request_context('/navigate', method='POST', json=payload):
+        response, status = handler(server)
+        assert status == 200 and response.json['duplicate']
+    with app.test_request_context('/navigate', method='POST', json={**payload, 'pose': {'x': 3, 'y': 0}}):
+        response, status = handler(server)
+        assert status == 409 and response.json['error_code'] == 'ATTEMPT_CONFLICT'
+
+
+def test_single_runtime_uses_shared_recovery(monkeypatch):
+    manager = make_manager((1, 2, 0))
+    manager.server.layered_recovery_enabled = True
+    manager.server.post_goal_refine_enabled = False
+    calls = []
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
+                        lambda *a: calls.append(a) or TaskResult.FAILED)
+    manager.run_navigation_task('SINGLE', {'x': 1, 'y': 2, 'theta': 0})
+    assert calls == [(1, 2, 0)]
+    assert len(manager.navigator.goals) == 1
+
+
+def test_queue_runtime_uses_shared_recovery_and_stops_after_exhaustion(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    manager.server.layered_recovery_enabled = True
+    manager.server.queue_start_max_goal_distance = 100
+    manager.server.queue_segment_max_attempts = 10
+    manager.server.queue_continue_on_segment_failure = False
+    manager.server._snapshot_odom_map_baseline = lambda: None
+    monkeypatch.setattr(manager, '_wait_queue_segment_idle', lambda *a: True)
+    calls = []
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
+                        lambda *a: calls.append(a) or TaskResult.FAILED)
+    assert manager._run_queue_waypoints_sequentially([
+        {'x': 1, 'y': 0, 'theta': 0}, {'x': 2, 'y': 0, 'theta': 0}]) == TaskResult.FAILED
+    assert calls == [(1, 0, 0)]
+    assert len(manager.navigator.goals) == 1
+
+
+def test_planner_timeout_does_not_trigger_motion_recovery(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    events = prepare_recovery(manager, monkeypatch)
+    monkeypatch.setattr(manager, '_wait_navigation_attempt',
+                        lambda _: (TaskResult.FAILED, 'nav2_result'))
+
+    def unavailable(*args):
+        raise TimeoutError('ComputePathToPose server unavailable')
+
+    monkeypatch.setattr(manager, '_queue_target_has_path', unavailable)
+    assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.FAILED
+    assert events == ['clear']
+    assert manager._navigation_failure[0] == 'RECOVERY_ERROR'
+
+
+def test_finalize_exception_is_not_accepted_as_success(monkeypatch):
+    manager = make_manager((1, 2, 0))
+
+    def failed(*args, **kwargs):
+        raise RuntimeError('precision tree unavailable')
+
+    monkeypatch.setattr(manager, '_finalize_single_goal_pose', failed)
+    manager.run_navigation_task('SINGLE', {'x': 1, 'y': 2, 'theta': 0})
+    assert manager.server.finished[-1][0] == TaskResult.FAILED
+    assert manager.get_task_result()['reason_code'] == 'FINALIZE_ERROR'
+
+
+def test_finalize_rejects_unhealthy_localization_even_at_goal(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    manager.server._check_navigation_pose_health = lambda **kw: (False, 'TF stale')
+    monkeypatch.setattr(manager, '_wait_direct_alignment_pose_health', lambda *a, **kw: False)
+    assert manager._finalize_single_goal_pose(0, 0, 0) == TaskResult.FAILED
+    assert manager._navigation_failure[0] == 'FINALIZE_LOCALIZATION_UNAVAILABLE'
+    assert manager.navigator.goals == []
+
+
+def test_late_action_response_cancels_only_its_own_goal():
+    path = HTTP_SERVER_PATH.with_name('robot_navigator.py')
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    function = next(n for cls in tree.body if isinstance(cls, ast.ClassDef)
+                    for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == '_cancel_late_goal')
+    scope = {}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), scope)
+    canceled, errors = [], []
+    server = types.SimpleNamespace(
+        goal_handle=types.SimpleNamespace(cancel_goal_async=lambda: canceled.append('new')),
+        error=lambda message: errors.append(message))
+    old = types.SimpleNamespace(accepted=True, cancel_goal_async=lambda: canceled.append('old'))
+    scope['_cancel_late_goal'](server, types.SimpleNamespace(result=lambda: old))
+    assert canceled == ['old']
+
+    def failed():
+        raise RuntimeError('transport gone')
+
+    scope['_cancel_late_goal'](server, types.SimpleNamespace(result=failed))
+    assert errors and canceled == ['old']
+
+
+def test_continuous_navigation_progress_is_not_cut_off_by_recovery_budget(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    now = recovery_clock(monkeypatch)
+    monkeypatch.setattr(manager, '_recovery_health', lambda **kw: (True, ''))
+    monkeypatch.setattr(manager, '_record_recovery_trajectory', lambda: None)
+    manager.navigator.getCurrentPose = lambda: ((now['value'] - 100) * 0.2, 0, 0)
+    manager.navigator.isTaskComplete = lambda: now['value'] >= 165
+    result, cause = manager._wait_navigation_attempt(110)
+    assert result == TaskResult.SUCCEEDED and cause == 'nav2_result'
+    assert now['value'] >= 165 and manager.navigator.cancel_count == 0
+
+
+def test_cancel_during_http_precheck_blocks_late_goal_start():
+    from flask import Flask, request, jsonify
+
+    manager = make_manager((0, 0, 0))
+    payload = {'attempt_id': 'late', 'task_id': 'task', 'pose': {'x': 2, 'y': 0}}
+    started = []
+
+    def precheck(_context):
+        manager.cancel_attempt('late')
+        return None
+
+    def start(_pose, context):
+        accepted = manager._claim_task(context)
+        if accepted:
+            started.append(context)
+        return accepted
+
+    manager.start_single = start
+    handler = load_http_server_method('_handle_navigate_to_pose', request=request, jsonify=jsonify)
+    server = types.SimpleNamespace(
+        task_manager=manager, _navigation_request_allowed=lambda: True,
+        _depth_required_navigation_error=lambda: None,
+        _localization_required_navigation_error=precheck)
+    app = Flask(__name__)
+    with app.test_request_context('/navigate', method='POST', json=payload):
+        response, status = handler(server)
+        assert status == 409
+    assert started == []
+    assert manager.get_task_result('late')['status'] == 'CANCELED'
+
+
+def test_normal_navigation_does_not_require_backup_scan_coverage(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    scan = make_full_scan()
+    scan.angle_increment = math.pi / (len(scan.ranges) - 1)
+    manager.server._last_scan = scan
+    manager.server._last_scan_monotonic = 99.9
+    manager.server._depth_obstacle_error = lambda: None
+    manager._get_latest_odom_pose = lambda **kw: (0, 0, 0)
+    assert manager._recovery_health()[0]
+    assert not manager._recovery_health(motion=True)[0]
+
+
+def test_monitor_distinguishes_recent_callback_from_old_sensor_message(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    manager.server._last_scan_monotonic = 99.9
+    manager.server._last_scan = types.SimpleNamespace(
+        header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=95, nanosec=0)))
+    snapshot = manager.health_snapshot()
+    assert snapshot['scan_age_sec'] == 0.1
+    assert snapshot['scan_message_age_sec'] == 5.0

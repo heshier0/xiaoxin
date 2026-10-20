@@ -29,7 +29,7 @@ from robot_server.http_server import NavigationServer, RobotState, logger
 from robot_server.localization_health import evaluate_amcl_freshness
 
 
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-20261014-dock-anchor-bag30"
+NAV_V2_BUILD_ID = "xiaoxin-nav-v2-20261020-layered-recovery"
 
 
 def _env_float(name, default):
@@ -116,8 +116,7 @@ class NavigationServerV2(NavigationServer):
         #self._amcl_set_parameters = self.navigator.create_client(
         #    SetParametersAtomically, '/amcl/set_parameters_atomically')
 
-        # v2 deliberately removes business-layer motion recovery.  Nav2's BT
-        # owns replanning/waiting and the queue manager only sequences goals.
+        # 旧队列恢复保持禁用，新分级恢复由任务管理层统一调度。
         self.queue_obstacle_state_machine_enabled = False
         self.queue_stuck_recovery_enabled = False
         self.queue_stuck_backup_enabled = False
@@ -127,6 +126,8 @@ class NavigationServerV2(NavigationServer):
         self.queue_segment_anchor_enabled = False
         self.queue_odom_map_fusion_enabled = False
         self.queue_continue_on_segment_failure = False
+        # 新恢复统一由任务管理层执行，旧队列运动恢复继续关闭。
+        self.layered_recovery_enabled = True
         self.post_goal_self_localization_enabled = False
         self.require_depth_obstacles = False
 
@@ -144,7 +145,7 @@ class NavigationServerV2(NavigationServer):
 
         logger.info(
             'Navigation v2 build: %s; localization=AMCL; '
-            'Cartographer=mapping-only; depth=shadow; queue recovery=Nav2-only',
+            'Cartographer=mapping-only; depth=shadow; recovery=task-manager-layered',
             NAV_V2_BUILD_ID)
 
     @staticmethod

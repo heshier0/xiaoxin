@@ -19,7 +19,7 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name in {"dispatch_robot_tasks", "point_requires_goal_yaw",
-                                   "should_skip_failed_point"}]
+                                   "should_skip_failed_point", "submit_navigation_request"}]
     events = []
     lock = threading.Lock()
     robot_json = tmp_path / "robot.json"
@@ -256,3 +256,86 @@ def test_only_explicit_optional_failed_points_can_be_skipped():
     assert skip({"allowSkip": True}, {"status": "FAILED"})
     assert not skip({}, {"status": "FAILED"})
     assert not skip({"allowSkip": True}, {"status": "CANCELED"})
+    for code in ('RECOVERY_EXHAUSTED', 'RECOVERY_ERROR', 'NAVIGATION_HEALTH_UNAVAILABLE',
+                 'FINALIZE_LOCALIZATION_UNAVAILABLE'):
+        assert not skip({'allowSkip': True}, {'status': 'FAILED', 'reason_code': code})
+
+
+def submission_scope(post, get=None):
+    tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+    function = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                    and n.name == 'submit_navigation_request')
+    scope = {
+        'requests': SimpleNamespace(post=post, get=get, RequestException=ConnectionError),
+        'ROBOT_NAV_STATE_URL': 'nav_state', 'time': SimpleNamespace(sleep=lambda _: None),
+        'ROBOT_CANCEL_NAV_URL': 'cancel',
+        'logger': SimpleNamespace(error=lambda *a: None),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), 'exec'), scope)
+    return scope['submit_navigation_request']
+
+
+def response(payload, status=200):
+    return SimpleNamespace(status_code=status, json=lambda: payload)
+
+
+def test_localization_temporary_rejection_retries_same_attempt():
+    calls = []
+    answers = iter([response({'retryable': True, 'error_code': 'localization_not_ready'}, 503),
+                    response({'status': 'success', 'accepted': True})])
+
+    def post(url, **kwargs):
+        calls.append(kwargs['json'].copy())
+        return next(answers)
+
+    submit = submission_scope(post)
+    assert submit('navigate', {'attempt_id': 'one'})['status'] == 'success'
+    assert calls == [{'attempt_id': 'one'}, {'attempt_id': 'one'}]
+
+
+@pytest.mark.parametrize('code', ['mapping_active', 'ATTEMPT_CONFLICT', 'invalid_pose'])
+def test_permanent_rejection_does_not_retry(code):
+    calls = []
+    submit = submission_scope(lambda *a, **k: calls.append(k) or
+                              response({'retryable': True, 'error_code': code}, 409))
+    assert submit('navigate', {'attempt_id': 'one'})['error_code'] == code
+    assert len(calls) == 1
+
+
+def test_lost_response_queries_exact_attempt_and_does_not_send_again():
+    posts, queries = [], []
+
+    def post(*a, **k):
+        posts.append(k)
+        raise ConnectionError('Response lost after robot accepted')
+
+    def get(*a, **k):
+        queries.append(k)
+        return response({'task_result': {'attempt_id': 'one', 'status': 'RUNNING'}})
+
+    result = submission_scope(post, get)('navigate', {'attempt_id': 'one'})
+    assert result['accepted'] is True
+    assert len(posts) == 1
+    assert queries == [{'params': {'attempt_id': 'one'}, 'timeout': 10}]
+
+
+def test_unrelated_task_is_not_treated_as_acceptance_and_retries_are_bounded():
+    posts = []
+
+    def post(*a, **k):
+        posts.append(k['json']['attempt_id'])
+        raise ConnectionError('offline')
+
+    get = lambda *a, **k: response({'task_result': {'attempt_id': 'other', 'status': 'RUNNING'}})
+    result = submission_scope(post, get)('navigate', {'attempt_id': 'one'})
+    assert result['error_code'] == 'NAVIGATION_SERVICE_UNAVAILABLE'
+    assert posts == ['one'] * 5
+
+
+def test_cancel_interrupts_localization_retry_before_resubmission():
+    posts = []
+    submit = submission_scope(lambda *a, **k: posts.append(k) or
+                              response({'retryable': True, 'error_code': 'localization_not_ready'}, 503))
+    cancel = SimpleNamespace(is_set=lambda: False, wait=lambda _: True)
+    assert submit('navigate', {'attempt_id': 'one'}, cancel)['error_code'] == 'TASK_CANCELED'
+    assert len(posts) == 2

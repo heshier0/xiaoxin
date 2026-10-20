@@ -146,10 +146,9 @@ controller_server:
       yaw_goal_tolerance: 3.14             # 航向容差（弧度）
 
     precise_goal_checker:
-      plugin: "nav2_controller::SimpleGoalChecker"  # 高精度目标检查器
+      plugin: "nav2_controller::PositionGoalChecker"  # 高精度目标检查器
       stateful: True                       # 是否记忆已满足的轴
       xy_goal_tolerance: 0.05              # 位置容差（米）
-      yaw_goal_tolerance: 0.08             # 航向容差（弧度）
 
     # 路径跟踪：普通导航由 RPP 负责 XY，最终 yaw 由任务层原地对齐
     FollowPath:
@@ -338,7 +337,7 @@ planner_server:
     
     GridBased:
       plugin: "nav2_smac_planner/SmacPlanner2D"  # SMAC 2D 栅格规划器
-      tolerance: 0.12                      # 允许规划到目标附近的可达安全点（米）
+      tolerance: 0.05                      # 终点偏移预算需与上层到达验收及精确补位容差衔接
       use_astar: true                      # true 用 A*，false 用 Dijkstra
       allow_unknown: false                 # 是否允许在未知区域规划
       max_iterations: 1000000              # 搜索失败前最大迭代次数

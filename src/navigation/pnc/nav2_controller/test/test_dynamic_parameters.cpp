@@ -41,6 +41,40 @@ public:
       std::bind(&ControllerShim::dynamicParamsShim, this, std::placeholders::_1));
   }
 
+  nav2_core::GoalChecker::Ptr preparePreciseChecker()
+  {
+    declare_parameter("precise_goal_checker.xy_goal_tolerance", 0.05);
+    current_goal_checker_ = "precise_goal_checker";
+    auto checker = goal_checker_loader_.createSharedInstance("nav2_controller::PositionGoalChecker");
+    checker->initialize(shared_from_this(), current_goal_checker_, nullptr);
+    goal_checkers_[current_goal_checker_] = checker;
+    return checker;
+  }
+
+  void applyOrdinaryTolerances()
+  {
+    setCurrentGoalCheckerTolerances(0.16, 0.22);
+  }
+
+  void updateOrdinaryPath()
+  {
+    declare_parameter("position_goal_checker.xy_goal_tolerance", 0.14);
+    declare_parameter("position_goal_checker.yaw_goal_tolerance", 3.14);
+    current_goal_checker_ = "position_goal_checker";
+    auto checker = goal_checker_loader_.createSharedInstance("nav2_controller::SimpleGoalChecker");
+    checker->initialize(shared_from_this(), current_goal_checker_, nullptr);
+    goal_checkers_[current_goal_checker_] = checker;
+    current_controller_ = "FollowPath";
+    controllers_[current_controller_] = lp_loader_.createSharedInstance(
+      "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController");
+    staged_goal_mode_ = false;
+    nav_msgs::msg::Path path;
+    path.header.frame_id = "map";
+    path.poses.resize(2);
+    path.poses.back().pose.position.x = 1.0;
+    setPlannerPath(path);
+  }
+
   rcl_interfaces::msg::SetParametersResult
   dynamicParamsShim(std::vector<rclcpp::Parameter> parameters)
   {
@@ -58,6 +92,34 @@ public:
   ~RclCppFixture() {rclcpp::shutdown();}
 };
 RclCppFixture g_rclcppfixture;
+
+TEST(WPTest, precise_checker_preserves_tolerance_when_path_is_updated)
+{
+  auto controller = std::make_shared<ControllerShim>();
+  auto checker = controller->preparePreciseChecker();
+  controller->applyOrdinaryTolerances();
+  EXPECT_DOUBLE_EQ(controller->get_parameter("precise_goal_checker.xy_goal_tolerance").as_double(), 0.05);
+  geometry_msgs::msg::Pose pose;
+  geometry_msgs::msg::Pose goal;
+  geometry_msgs::msg::Twist velocity;
+  pose.orientation.w = 1.0;
+  goal.orientation.w = 1.0;
+  // 复现现场 15.6 厘米误差：普通到达容差不能覆盖精确补位判据。
+  goal.position.x = 0.156;
+  EXPECT_FALSE(checker->isGoalReached(pose, goal, velocity));
+  goal.position.x = 0.04;
+  goal.orientation.w = 0.0;
+  goal.orientation.z = 1.0;
+  EXPECT_TRUE(checker->isGoalReached(pose, goal, velocity));
+}
+
+TEST(WPTest, ordinary_path_does_not_replace_14cm_with_stage_tolerance)
+{
+  auto controller = std::make_shared<ControllerShim>();
+  controller->updateOrdinaryPath();
+  EXPECT_DOUBLE_EQ(controller->get_parameter("position_goal_checker.xy_goal_tolerance").as_double(), 0.14);
+  EXPECT_DOUBLE_EQ(controller->get_parameter("position_goal_checker.yaw_goal_tolerance").as_double(), 3.14);
+}
 
 TEST(WPTest, test_dynamic_parameters)
 {
