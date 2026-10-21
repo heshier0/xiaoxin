@@ -10,7 +10,8 @@ SOURCE = Path(__file__).with_name("yanglao2025_task_20260129.py")
 
 @pytest.mark.parametrize("cloud_result", [
     "dns_error", "timeout", "http_error", "business_error", "success"])
-def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_path, cloud_result):
+@pytest.mark.parametrize("interval_time", [5, "12", None, 0])
+def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_path, cloud_result, interval_time):
     import json
     import threading
     import uuid
@@ -19,8 +20,10 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name in {"dispatch_robot_tasks", "point_requires_goal_yaw",
-                                   "should_skip_failed_point", "submit_navigation_request"}]
+                                   "should_skip_failed_point", "submit_navigation_request",
+                                   "normalize_photo_interval"}]
     events = []
+    photo_threads = []
     lock = threading.Lock()
     robot_json = tmp_path / "robot.json"
     robot_json.write_text('{"jsonFileName": "map.json"}', encoding="utf-8")
@@ -50,7 +53,8 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
         "json": json, "uuid": uuid,
         "time": SimpleNamespace(sleep=lambda _: None),
         # 后台抓图不参与本测试，避免启动实际线程。
-        "threading": SimpleNamespace(Thread=lambda **_: SimpleNamespace(start=lambda: None)),
+        "threading": SimpleNamespace(Thread=lambda **kwargs:
+                                     photo_threads.append(kwargs) or SimpleNamespace(start=lambda: None)),
         "current_task_event": threading.Event(), "upload_photo_event": threading.Event(),
         "TASK_DISPATCH_LOCK": lock,
         "ROBOT_NAV_STATE_URL": "nav_state", "ROBOT_DEPTH_STATUS_URL": "depth_status",
@@ -69,7 +73,9 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
               for idx, (name, action_id) in enumerate(
                   [("tag_11", 21007), ("tag_12", 21008)], start=1)]
 
-    scope["dispatch_robot_tasks"](points, "task-1")
+    scope["dispatch_robot_tasks"](points, "task-1", interval_time)
+
+    assert photo_threads[0]["args"] == ("task-1", "robot-1", 12 if interval_time == "12" else 5)
 
     assert [name for name, _ in events] == [
         "cloud", "navigate", "cloud", "robot", "photo",

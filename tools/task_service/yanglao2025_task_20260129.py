@@ -56,7 +56,8 @@ app = Flask(__name__)
 
 # ===================== 日志配置（按日期轮转） =====================
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, time as dt_time
+import re
 
 class DailyFileHandler(logging.FileHandler):
     """自定义日志处理器：每次写日志时检查日期，跨天自动切换文件"""
@@ -156,6 +157,80 @@ _mixer_initialized = False
 _mixer_init_lock = threading.Lock()
 
 mqtt_task_queue = queue.Queue()
+
+# 音量百分比，按设备本地时间切换，不代表实际分贝。
+DEFAULT_VOLUME = 50
+NIGHT_VOLUME = 20
+_volume_lock = threading.Lock()
+
+
+def set_pcm_volume(volume: int) -> bool:
+    """设置系统 PCM 音量，失败时记录原因。"""
+    if type(volume) is not int or not 0 <= volume <= 100:
+        logger.error("音量百分比必须为 0-100 的整数: %r", volume)
+        return False
+    try:
+        result = subprocess.run(
+            ["amixer", "set", "PCM", f"{volume}%"],
+            capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            logger.info("系统音量已设置为 %s%%", volume)
+            return True
+        logger.error("设置 PCM 音量失败: %s", result.stderr)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logger.error("设置 PCM 音量异常: %s", error)
+    return False
+
+
+def get_current_volume() -> int:
+    """读取所有 PCM 声道中的最大音量，失败返回 -1。"""
+    try:
+        result = subprocess.run(
+            ["amixer", "get", "PCM"], capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            volumes = [int(value) for value in re.findall(r"\[(\d{1,3})%\]", result.stdout)]
+            if volumes and all(0 <= value <= 100 for value in volumes):
+                return max(volumes)
+        logger.error("读取 PCM 音量失败: %s", result.stderr)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logger.error("读取 PCM 音量异常: %s", error)
+    return -1
+
+
+def should_use_night_volume() -> bool:
+    current_time = datetime.now().time()
+    return current_time >= dt_time(17, 0) or current_time < dt_time(8, 0)
+
+
+def apply_volume_policy(force: bool = False):
+    with _volume_lock:
+        current_volume = get_current_volume()
+        is_night = should_use_night_volume()
+        target = NIGHT_VOLUME if is_night else DEFAULT_VOLUME
+        if (force or current_volume < 0 or
+                (is_night and current_volume > target) or
+                (not is_night and current_volume < target)):
+            set_pcm_volume(target)
+
+
+def volume_policy_worker():
+    """每个整点应用音量策略，异常后一分钟重试。"""
+    while True:
+        try:
+            now = datetime.now()
+            next_hour = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+            time.sleep((next_hour - now).total_seconds())
+            apply_volume_policy()
+        except Exception as error:
+            logger.error("音量监控异常: %s", error)
+            time.sleep(60)
+
+
+def start_volume_policy_monitor():
+    apply_volume_policy(force=True)
+    volume_thread = threading.Thread(target=volume_policy_worker, daemon=True)
+    volume_thread.start()
+    return volume_thread
 
 def init_global_mixer():
     """
@@ -788,7 +863,20 @@ def take_inspection_photo(task_id: int, robot_id: str):
         return False
 
 
-def periodic_upload_worker(task_id: str, robot_id: str):
+def normalize_photo_interval(value):
+    """拍照等待间隔为正整数秒；无效值使用默认的 5 秒。"""
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError:
+            value = None
+    if type(value) is int and value > 0:
+        return value
+    logger.warning("无效的 intervalTime=%r，使用默认 5 秒", value)
+    return 5
+
+
+def periodic_upload_worker(task_id: str, robot_id: str, interval_time=5):
     logger.info(f"📸 [后台线程] 启动周期性抓图上传 (Task ID: {task_id})")
 
     # 只要事件是 set 状态，就一直循环
@@ -804,11 +892,8 @@ def periodic_upload_worker(task_id: str, robot_id: str):
         except Exception as e:
             logger.error(f"❌ [后台线程] 抓图上传发生异常: {e}")
 
-        # 2. 等待10秒
-        # 使用 wait 而不是 sleep，这样如果任务突然结束（事件被 clear），线程能更快响应退出
-        # 这里把10秒拆成10次1秒的循环，是为了能更灵敏地检测到停止信号
-        # 抓图间隔
-        for _ in range(5):
+        # 每秒检查停止标志，间隔属于当前任务，避免后续请求覆盖。
+        for _ in range(interval_time):
             if not upload_photo_event.is_set():
                 break
             time.sleep(1)
@@ -946,11 +1031,11 @@ def submit_navigation_request(url, payload, cancel_event=None):
     return stop_pending(last_result)
 
 
-def dispatch_robot_tasks(task_points, taskId):
+def dispatch_robot_tasks(task_points, taskId, interval_time=5):
     global current_task_event
     global TASK_DISPATCH_LOCK
 
-
+    interval_time = normalize_photo_interval(interval_time)
     if not TASK_DISPATCH_LOCK.acquire(blocking=False):
         logger.warning("⚠️ 有其他任务正在调度，拒绝并发执行，返回 409")
         return
@@ -1060,7 +1145,7 @@ def dispatch_robot_tasks(task_points, taskId):
         #---------随机拍照------------
         logger.info("🚀 任务开始，启动后台周期性抓图...")
         upload_photo_event.set()  # 设置标志位
-        photo_thread = threading.Thread(target=periodic_upload_worker, args=(taskId, robot_id), daemon=True)
+        photo_thread = threading.Thread(target=periodic_upload_worker, args=(taskId, robot_id, interval_time), daemon=True)
         photo_thread.start()
         #--------------随机拍照 end---------------
 
@@ -1631,7 +1716,7 @@ def exe_robot_task():
         if not task_points:
             return jsonify({"code": 0, "msg": "无任务点需要执行"})
 
-        threading.Thread(target=dispatch_robot_tasks, args=(task_points, taskId), daemon=True).start()
+        threading.Thread(target=dispatch_robot_tasks, args=(task_points, taskId, task_info.get("intervalTime", 5)), daemon=True).start()
 
         return jsonify({
             "code": 0,
@@ -2057,8 +2142,8 @@ def on_mqtt_message(client, userdata, msg):
         if msg.topic.endswith("_log"):
             try:
                 data = json.loads(payload)
-                # 默认上传今天的日志（不删除）
-                logger.info(f"📤 收到日志上传指令，上传今天的日志")
+                # 上传当天服务日志及扩展日志，保留本地文件。
+                logger.info("📤 收到日志上传指令，上传当天服务日志及扩展日志")
                 threading.Thread(target=upload_today_log, daemon=True).start()
                 return  # 日志上传指令处理完就返回，不入队
             except json.JSONDecodeError:
@@ -2071,61 +2156,54 @@ def on_mqtt_message(client, userdata, msg):
     except Exception as e:
         logger.error(f"❌ MQTT 消息入队异常: {e}")
 
-# 同步当天日志
+# 同步当天服务日志及扩展日志
 def upload_today_log():
-    """
-    上传今天的日志文件到服务器，上传后不删除
-    """
+    """上传当天服务日志及不限日期的扩展日志，保留本地文件。"""
     try:
-        today_str = time.strftime("%Y%m%d", time.localtime(time.time()))
-        logger.info(f"-----------log---------->{today_str}")
-
-        # 检查日志目录是否存在
-        if not LOG_DIR.exists():
-            logger.info(f"ℹ️ 日志目录不存在，跳过上传: {LOG_DIR}")
+        if not LOG_DIR.is_dir():
+            logger.info("日志目录不存在，跳过上传: %s", LOG_DIR)
             return False
-
-        # 直接构造今天的日志文件名
-        today_log_file = LOG_DIR / f"tauri_ros_service_{today_str}.log"
-
-        # 检查今天的日志文件是否存在
-        if not today_log_file.exists():
-            logger.info(f"ℹ️ 今天的日志文件不存在: {today_log_file.name}")
-            return False
-
-        # 检查文件是否为空
-        if today_log_file.stat().st_size == 0:
-            logger.warning(f"⚠️ 今天的日志文件为空，跳过上传: {today_log_file.name}")
-            return False
-
-        # 获取 robot_id
         robot_id = get_robot_id()
         if not robot_id:
-            logger.error("❌ 无法获取 robot_id，跳过日志上传")
+            logger.error("无法获取 robot_id，跳过日志上传")
             return False
-
-        logger.info(f"📤 开始上传今天的日志文件: {today_log_file.name} (大小: {today_log_file.stat().st_size} 字节)")
-
-        # 上传日志文件
-        with open(today_log_file, "rb") as f:
-            files = {"files": (today_log_file.name, f, "text/plain")}
-            data = {"robotId": robot_id}
-            response = requests.post(LOG_UPLOAD_URL, files=files, data=data, timeout=300)
-
-        if response.status_code == 200:
-            result = response.json()
-            if result.get("code") == 200 or result.get("success"):
-                logger.info(f"✅ 今天的日志上传成功: {today_log_file.name}（本地文件保留）")
-                return True
-            else:
-                logger.error(f"❌ 今天的日志上传失败: {today_log_file.name}, 响应: {result}")
-                return False
-        else:
-            logger.error(f"❌ 今天的日志上传失败: {today_log_file.name}, 状态码: {response.status_code}, 响应: {response.text}")
-            return False
-
-    except Exception as e:
-        logger.error(f"❌ 上传今天的日志异常: {e}")
+        today_name = f"tauri_ros_service_{time.strftime('%Y%m%d')}.log"
+        prefixes = ("log_laser_", "log_nav_", "log_planner_", "log_server_",
+                    "log_wheel_ekf_", "xiaoxin_", "shutdown_")
+        log_files = sorted(
+            path for path in LOG_DIR.iterdir()
+            if not path.is_symlink() and path.is_file() and path.suffix == ".log"
+            and (path.name == today_name or path.name.startswith(prefixes)))
+        success_count = 0
+        fail_count = 0
+        for log_file in log_files:
+            try:
+                if log_file.stat().st_size == 0:
+                    logger.info("跳过空日志: %s", log_file.name)
+                    continue
+                with log_file.open("rb") as stream:
+                    response = requests.post(
+                        LOG_UPLOAD_URL,
+                        files={"files": (log_file.name, stream, "text/plain")},
+                        data={"robotId": robot_id}, timeout=300)
+                if response.status_code == 200:
+                    result = response.json()
+                    if (isinstance(result, dict) and result.get("success") is not False
+                            and (str(result.get("code")) == "200" or
+                                 (result.get("code") is None and result.get("success") is True))):
+                        success_count += 1
+                        logger.info("日志上传成功（本地保留）: %s", log_file.name)
+                        continue
+                fail_count += 1
+                logger.error("日志上传失败: %s，HTTP %s，响应: %s",
+                             log_file.name, response.status_code, response.text[:500])
+            except Exception as error:
+                fail_count += 1
+                logger.error("上传日志 %s 异常: %s", log_file.name, error)
+        logger.info("日志上传完成：成功 %s 个，失败 %s 个", success_count, fail_count)
+        return success_count > 0 and fail_count == 0
+    except Exception as error:
+        logger.error("收集上传日志异常: %s", error)
         return False
 
 def mqtt_task_dispatcher():
@@ -2145,7 +2223,8 @@ def mqtt_task_dispatcher():
             # 情况 A：包含导航点，执行导航任务
             if task_points:
                 logger.info(f"🚀 从队列取出新导航任务，启动独立线程执行...")
-                threading.Thread(target=dispatch_robot_tasks, args=(task_points, task_data.get("taskId", '')),
+                threading.Thread(target=dispatch_robot_tasks,
+                                 args=(task_points, task_data.get("taskId", ''), task_data.get("intervalTime", 5)),
                                  daemon=True).start()
 
             # --- 新增：情况 C：包含 jsonFileName，更新本地配置 ---
@@ -2365,6 +2444,9 @@ if __name__ == "__main__":
 
     # ========== 🔊 全局初始化 pygame.mixer（仅一次） ==========
     init_global_mixer()
+
+    # 启动按设备本地时间切换的音量策略。
+    start_volume_policy_monitor()
 
     # 启动电池监控
     ros_battery_monitor = None
