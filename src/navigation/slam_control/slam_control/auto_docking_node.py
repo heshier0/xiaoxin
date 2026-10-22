@@ -123,13 +123,13 @@ def odom_approach_distance_if_safe(
 
 def odom_approach_stall_action(
         distance, last_progress, seconds_without_progress,
-        progress_epsilon, min_progress, stall_sec):
-    """判断前向接近是仍在行驶、等待，还是已到碰撞停止线。"""
+        progress_epsilon, stall_sec):
+    """检测接近停滞；能否转身由当前桩位决定，不能用本阶段行程代替。"""
     if float(distance) >= float(last_progress) + abs(float(progress_epsilon)):
         return 'progress'
     if float(seconds_without_progress) < float(stall_sec):
         return 'wait'
-    return 'turn' if float(distance) >= float(min_progress) else 'fail'
+    return 'blocked'
 
 
 def signal_stable_since(started_at, now, duration):
@@ -298,7 +298,6 @@ class AutoDockingNode(Node):
             'odom_approach_timeout_sec': 24.0,
             'odom_approach_stall_sec': 2.0,
             'odom_approach_progress_epsilon_m': 0.01,
-            'odom_approach_min_progress_m': 0.20,
             'search_angular_speed': 0.22,
             'search_switch_sec': 1.6,
             'search_timeout_sec': 20.0,
@@ -369,6 +368,10 @@ class AutoDockingNode(Node):
         self.odom_angular = 0.0
         self.last_predict_time = time.monotonic()
         self.last_visual_time = float('-inf')
+        self.last_odom_time = float('-inf')
+        self.last_marker_stamp = 0
+        self.visual_lock_started = None
+        self.visual_lock_samples = 0
         self.aligned_since = None
         self.turn_target_yaw = None
         self.turn_aligned_since = None
@@ -423,6 +426,8 @@ class AutoDockingNode(Node):
             % (str(bool(self.calibration_confirmed)).lower(), self.cmd_vel_topic))
 
     def _marker_cb(self, msg):
+        if self.state not in (DockingState.SEARCH_ARUCO, DockingState.VISUAL_APPROACH):
+            return
         if msg.header.frame_id and msg.header.frame_id != str(self.base_frame):
             self.get_logger().warning(
                 'Ignoring marker pose in %s; detector must publish base_link'
@@ -432,15 +437,48 @@ class AutoDockingNode(Node):
             normal_yaw = marker_normal_yaw(msg.pose.orientation)
         except ValueError:
             return
-        self.filter.update((msg.pose.position.x, msg.pose.position.y, normal_yaw))
-        self.last_visual_time = time.monotonic()
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        measurement = (msg.pose.position.x, msg.pose.position.y, normal_yaw)
+        # 新鲜度按图像采样时间判断，积压帧和重复帧不能延长视觉锁定。
+        if (stamp <= self.last_marker_stamp or not 0.0 <= age <= float(self.visual_hold_sec)
+                or not all(math.isfinite(v) for v in measurement) or measurement[0] <= 0):
+            return
+        now = time.monotonic()
         if self.state == DockingState.SEARCH_ARUCO:
-            self._transition(DockingState.VISUAL_APPROACH)
+            continuous = now - self.last_visual_time <= float(self.visual_hold_sec)
+            if self.filter.state is not None:
+                continuous &= (
+                    math.hypot(measurement[0] - self.filter.state[0],
+                               measurement[1] - self.filter.state[1]) <= 0.15 and
+                    abs(normalize_angle(measurement[2] - self.filter.state[2])) <= 0.25)
+            if not continuous or abs(self.odom_angular) > 0.05:
+                self.visual_lock_started = now
+                self.visual_lock_samples = 0
+                self.filter.reset()
+            self.visual_lock_samples += 1
+            self._stop()
+        self.filter.update(measurement)
+        self.last_visual_time = now
+        self.last_marker_stamp = stamp
+        if self.state == DockingState.SEARCH_ARUCO:
+            if (self.visual_lock_samples >= 3 and signal_stable_since(
+                    self.visual_lock_started, now, float(self.visual_hold_sec))):
+                self._transition(DockingState.VISUAL_APPROACH)
 
     def _odom_cb(self, msg):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if not -0.05 <= self.get_clock().now().nanoseconds / 1e9 - stamp <= 0.35:
+            return
+        if not all(math.isfinite(v) for v in (
+                msg.pose.pose.position.x, msg.pose.pose.position.y,
+                quaternion_yaw(msg.pose.pose.orientation),
+                msg.twist.twist.linear.x, msg.twist.twist.angular.z)):
+            return
         self.odom_pose = msg.pose.pose
         self.odom_linear = float(msg.twist.twist.linear.x)
         self.odom_angular = float(msg.twist.twist.angular.z)
+        self.last_odom_time = time.monotonic()
 
     def _contact_cb(self, msg):
         self.contact_sources['contact'] = bool(msg.data)
@@ -546,6 +584,8 @@ class AutoDockingNode(Node):
             last_state = None if self.filter.state is None else self.filter.state.copy()
             self.filter.reset()
             self.last_visual_time = float('-inf')
+            self.visual_lock_started = None
+            self.visual_lock_samples = 0
             self.search_amplitude = float(self.search_initial_amplitude_rad)
             self.search_center_yaw, self.search_direction = search_center_from_marker(
                 self._current_yaw(), last_state)
@@ -618,6 +658,11 @@ class AutoDockingNode(Node):
             self._transition(DockingState.FAILED)
             return
         if state == DockingState.TURN_TO_DOCK:
+            if not self._dock_turn_pose_is_safe():
+                self._stop()
+                self.get_logger().error('Dock pose is outside the aligned, bounded reverse corridor')
+                self._transition(DockingState.FAILED)
+                return
             marker_x = 0.0 if self.filter.state is None else float(self.filter.state[0])
             self.reverse_limit_m = reverse_limit_from_marker(
                 marker_x, self.target_marker_x_m, self.blind_reverse_distance_m,
@@ -628,6 +673,22 @@ class AutoDockingNode(Node):
                 % (self.reverse_limit_m, marker_x, float(self.blind_reverse_distance_m)))
         self.turn_target_yaw = normalize_angle(yaw + math.pi)
         self._transition(state)
+
+    def _dock_turn_pose_is_safe(self):
+        """桩相对位姿须对准，且转身后的倒车行程不能超过已标定上限。"""
+        if self.filter.state is None or not all(math.isfinite(v) for v in self.filter.state):
+            return False
+        x, y, yaw = self.filter.state
+        reverse_needed = (x - float(self.target_marker_x_m) +
+                          float(self.blind_reverse_distance_m) + abs(float(self.reverse_contact_extra_m)))
+        return (
+            float(self.target_marker_x_m) - abs(float(self.turn_x_tol_m)) <= x <=
+            float(self.turn_max_marker_x_m) and
+            abs(y - float(self.target_marker_y_m)) <= min(
+                float(self.turn_y_tol_m), float(self.odom_approach_y_tol_m)) and
+            abs(normalize_angle(yaw - float(self.target_normal_yaw_rad))) <=
+            float(self.odom_approach_yaw_tol_rad) and
+            reverse_needed <= float(self.max_reverse_distance_m))
 
     def _handle_turn(self, next_state):
         yaw = self._current_yaw()
@@ -659,6 +720,10 @@ class AutoDockingNode(Node):
             self._stop()
             self.get_logger().error('ArUco search timeout')
             self._transition(DockingState.FAILED)
+            return
+        if now - self.last_visual_time <= float(self.visual_hold_sec):
+            # 重获码后先停车确认，不能在扫掠中凭单帧立即恢复接近。
+            self._stop()
             return
         if now - self.state_started < float(self.search_look_ahead_sec):
             self._stop()
@@ -728,7 +793,7 @@ class AutoDockingNode(Node):
         linear, angular, x_error, y_error, yaw_error = command
         ready = ready_for_blind_turn(
             y_error, self.turn_y_tol_m, marker_x, self.turn_max_marker_x_m,
-            self.target_marker_x_m, self.turn_x_tol_m)
+            self.target_marker_x_m, self.turn_x_tol_m) and self._dock_turn_pose_is_safe()
         if now - self.state_started >= float(self.visual_approach_timeout_sec):
             self._stop()
             self.get_logger().warning(
@@ -777,22 +842,21 @@ class AutoDockingNode(Node):
             self.odom_approach_last_progress,
             now - self.odom_approach_last_progress_time,
             self.odom_approach_progress_epsilon_m,
-            self.odom_approach_min_progress_m,
             self.odom_approach_stall_sec)
         if stall_action == 'progress':
             self.odom_approach_last_progress = distance
             self.odom_approach_last_progress_time = now
-        elif stall_action == 'turn':
+        elif stall_action == 'blocked' and self._dock_turn_pose_is_safe():
             self._stop()
             self.get_logger().info(
                 'Odom approach reached front collision stop line at %.3f m; '
                 'turning to dock' % distance)
             self._begin_turn(DockingState.TURN_TO_DOCK)
             return
-        elif stall_action == 'fail':
+        elif stall_action == 'blocked':
             self._stop()
             self.get_logger().error(
-                'Odom approach blocked before minimum progress: %.3f m'
+                'Odom approach blocked outside safe docking pose: %.3f m'
                 % distance)
             self._transition(DockingState.FAILED)
             return
@@ -925,17 +989,14 @@ class AutoDockingNode(Node):
         now = time.monotonic()
         dt = now - self.last_predict_time
         self.last_predict_time = now
-        if self.state in self.ACTIVE_STATES:
-            self.filter.predict(self.odom_linear, self.odom_angular, dt)
-
-        if (
-            self.state in self.ACTIVE_STATES
-            and self._charging_active()
-            and signal_stable_since(
-                self.charge_active_since, now, self.charge_confirm_sec)
-        ):
+        if self.state in self.ACTIVE_STATES and self._charging_active():
+            # 首次接触立即停住，稳定确认期间不能继续推向充电桩。
             self._stop()
-            self._transition(DockingState.CHARGING)
+            if signal_stable_since(self.charge_active_since, now, self.charge_confirm_sec):
+                self._transition(DockingState.CHARGING)
+            elif now - self._last_state_publish_time >= 0.5:
+                self._publish_state()
+            return
         elif (
             self.state == DockingState.CHARGING
             and not self._charging_active()
@@ -943,6 +1004,15 @@ class AutoDockingNode(Node):
                 self.charge_inactive_since, now, self.charge_release_sec)
         ):
             self._transition(DockingState.IDLE)
+
+        if self.state in self.ACTIVE_STATES and now - self.last_odom_time > 0.35:
+            self._stop()
+            if now - self.state_started > 1.0:
+                self.get_logger().error('Docking stopped: odometry unavailable or stale')
+                self._transition(DockingState.FAILED)
+            return
+        if self.state in self.ACTIVE_STATES:
+            self.filter.predict(self.odom_linear, self.odom_angular, dt)
 
         if self.state == DockingState.SEARCH_ARUCO:
             self._handle_search()

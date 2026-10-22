@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 
+import json
 import math
+import time
+from collections import Counter
 
 import cv2
 import numpy as np
@@ -9,7 +12,7 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped
 from rclpy.duration import Duration
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float32, String
@@ -147,6 +150,8 @@ class ArucoDetector(Node):
             self.detector_parameters = cv2.aruco.DetectorParameters_create()
         else:
             self.detector_parameters = cv2.aruco.DetectorParameters()
+        self.detector = (cv2.aruco.ArucoDetector(self.dictionary, self.detector_parameters)
+                         if hasattr(cv2.aruco, 'ArucoDetector') else None)
 
         self.bridge = CvBridge()
         self.camera_matrix = None
@@ -164,6 +169,14 @@ class ArucoDetector(Node):
             PoseStamped, str(self.get_parameter('pose_topic').value), 10)
         self.error_pub = self.create_publisher(
             Float32, '/docking/aruco_reprojection_error', 10)
+        self.status_pub = self.create_publisher(String, '/docking/perception_status', 10)
+        self.frames_received = 0
+        self.frames_accepted = 0
+        self.rejections = Counter()
+        self.last_image_age = None
+        self.last_input_time = None
+        self.last_detection_time = None
+        self.create_timer(1.0, self._publish_status)
         self.create_subscription(
             String, '/auto_dock/state', self._state_cb, 10)
         self._last_tf_warning_ns = 0
@@ -185,7 +198,7 @@ class ArucoDetector(Node):
                 qos_profile_sensor_data)
             self.image_subscription = self.create_subscription(
                 Image, self.image_topic, self._image_cb,
-                qos_profile_sensor_data)
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         elif not enabled and self.image_subscription is not None:
             self.destroy_subscription(self.image_subscription)
             self.destroy_subscription(self.camera_info_subscription)
@@ -201,10 +214,8 @@ class ArucoDetector(Node):
         self.camera_frame = msg.header.frame_id
 
     def _detect(self, gray):
-        if hasattr(cv2.aruco, 'ArucoDetector'):
-            detector = cv2.aruco.ArucoDetector(
-                self.dictionary, self.detector_parameters)
-            return detector.detectMarkers(gray)[:2]
+        if self.detector is not None:
+            return self.detector.detectMarkers(gray)[:2]
         corners, ids, _ = cv2.aruco.detectMarkers(
             gray, self.dictionary, parameters=self.detector_parameters)
         return corners, ids
@@ -219,13 +230,22 @@ class ArucoDetector(Node):
             or not self.camera_frame
         ):
             return
+        self.frames_received += 1
+        self.last_input_time = time.monotonic()
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        self.last_image_age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        if not 0.0 <= self.last_image_age <= 0.2:
+            self.rejections['stale_image'] += 1
+            return
         image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         corners, ids = self._detect(gray)
         if ids is None:
+            self.rejections['marker_missing'] += 1
             return
         matches = np.flatnonzero(np.asarray(ids).reshape(-1) == self.marker_id)
         if matches.size == 0:
+            self.rejections['wrong_marker_id'] += 1
             return
         image_points = np.asarray(corners[int(matches[0])], dtype=np.float64).reshape(4, 2)
         side_lengths = [
@@ -233,6 +253,7 @@ class ArucoDetector(Node):
             for index in range(4)
         ]
         if min(side_lengths) < self.min_marker_side:
+            self.rejections['marker_too_small'] += 1
             return
 
         half = self.marker_size / 2.0
@@ -249,12 +270,14 @@ class ArucoDetector(Node):
             self.distortion,
             flags=cv2.SOLVEPNP_IPPE_SQUARE)
         if not ok or float(np.asarray(tvec).reshape(3)[2]) <= 0.0:
+            self.rejections['pose_invalid'] += 1
             return
         projected, _ = cv2.projectPoints(
             object_points, rvec, tvec, self.camera_matrix, self.distortion)
         reprojection_error = float(np.sqrt(np.mean(
             np.sum((projected.reshape(4, 2) - image_points) ** 2, axis=1))))
         if reprojection_error > self.max_reprojection_error:
+            self.rejections['reprojection_error'] += 1
             return
 
         frame = msg.header.frame_id or self.camera_frame
@@ -262,12 +285,18 @@ class ArucoDetector(Node):
             transform = self.tf_buffer.lookup_transform(
                 self.base_frame, frame, Time.from_msg(msg.header.stamp), self.tf_timeout)
         except TransformException as error:
+            self.rejections['tf_unavailable'] += 1
             now_ns = self.get_clock().now().nanoseconds
             if now_ns - self._last_tf_warning_ns >= 2_000_000_000:
                 self.get_logger().warning(
                     'Cannot transform ArUco pose from %s to %s: %s'
                     % (frame, self.base_frame, error))
                 self._last_tf_warning_ns = now_ns
+            return
+
+        self.last_image_age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        if not 0.0 <= self.last_image_age <= 0.2:
+            self.rejections['processing_delay'] += 1
             return
 
         camera_rotation, _ = cv2.Rodrigues(rvec)
@@ -287,9 +316,27 @@ class ArucoDetector(Node):
         pose.pose.orientation.z = float(quaternion[2])
         pose.pose.orientation.w = float(quaternion[3])
         self.pose_pub.publish(pose)
+        self.frames_accepted += 1
+        self.last_detection_time = time.monotonic()
         error_msg = Float32()
         error_msg.data = reprojection_error
         self.error_pub.publish(error_msg)
+
+    def _publish_status(self):
+        if not self.detection_enabled:
+            return
+        now = time.monotonic()
+        message = String()
+        message.data = json.dumps({
+            'frames_received': self.frames_received,
+            'frames_accepted': self.frames_accepted,
+            'rejections': dict(self.rejections),
+            'last_image_age_sec': self.last_image_age,
+            'input_age_sec': None if self.last_input_time is None else now - self.last_input_time,
+            'detection_age_sec': (None if self.last_detection_time is None
+                                  else now - self.last_detection_time),
+        })
+        self.status_pub.publish(message)
 
 
 def main(args=None):

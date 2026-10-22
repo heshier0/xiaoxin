@@ -50,12 +50,27 @@ class _RecordingPublisher:
 
 
 def test_safe_rotation_is_released_after_collision_output_goes_silent():
+    node = _rotation_node()
+    raw_cmd = Twist()
+    raw_cmd.angular.z = 0.18
+    node._raw_cmd_cb(raw_cmd)
+    assert len(node._pub.messages) == 1
+    assert node._pub.messages[0].linear.x == 0.0
+    assert node._pub.messages[0].angular.z == 0.18
+
+
+def _rotation_node():
     node = object.__new__(RotationSafetyFilter)
     node._lock = threading.Lock()
     node._last_raw_cmd = Twist()
     node._last_collision_cmd = Twist()
     node._last_collision_time = time.monotonic() - 1.0
     node._last_scan = LaserScan()
+    node._last_scan.angle_min = -3.14159265
+    node._last_scan.angle_increment = 6.2831853 / 719
+    node._last_scan.range_min = 0.05
+    node._last_scan.range_max = 10.0
+    node._last_scan.ranges = [2.0] * 720
     node._last_scan_time = time.monotonic()
     node._docking_bypass = False
     node.collision_cmd_timeout = 0.6
@@ -69,14 +84,284 @@ def test_safe_rotation_is_released_after_collision_output_goes_silent():
     node.angle_step = 0.0872665
     node.min_valid_range = 0.05
     node.max_released_angular_speed = 0.30
+    node.front = 0.42507
+    node.rear = -0.29723
+    node.half_width = 0.352805
+    node.laser_flip_y = True
+    node.laser_offset_x = 0.29374
+    node.laser_offset_y = -0.003
+    node.laser_cos_yaw = 1.0
+    node.laser_sin_yaw = 0.0
     node._pub = _RecordingPublisher()
     node._log_throttled = lambda *_args: None
+    _hardware_ready(node)
 
-    raw_cmd = Twist()
-    raw_cmd.angular.z = 0.18
+    return node
 
-    node._raw_cmd_cb(raw_cmd)
 
-    assert len(node._pub.messages) == 1
-    assert node._pub.messages[0].linear.x == 0.0
-    assert node._pub.messages[0].angular.z == 0.18
+def _hardware_ready(node):
+    node._alarm_values = {key: 1 for key in
+                          ('urgent_stop', 'front_collision', 'back_collision')}
+    node._ultrasonic = (1000,) * 5
+    node._ultrasonic_time = time.monotonic()
+    node.ultrasonic_timeout = 0.5
+    node.front_ultrasonic_stop_m = 0.30
+    node.rear_ultrasonic_stop_m = 0.15
+    node._last_requested_cmd = Twist()
+    node._docking_bypass = False
+    node._docking_state = 'IDLE'
+    node._docking_state_time = 0.0
+    node._last_raw_time = 0.0
+    node.collision_cmd_timeout = 0.6
+    node.use_depth_obstacles = False
+
+
+def _safety_node():
+    node = object.__new__(RotationSafetyFilter)
+    node._lock = threading.Lock()
+    node._pub = _RecordingPublisher()
+    node._log_throttled = lambda *_args: None
+    _hardware_ready(node)
+    node._last_scan = None
+    node._last_scan_time = 0.0
+    node.scan_timeout = 0.35
+    return node
+
+
+def test_ultrasonic_stops_final_smoothed_command_on_sensor_callback():
+    node = _safety_node()
+    cmd = Twist()
+    cmd.linear.x = 0.3
+    node._publish_safe(cmd)
+    assert node._pub.messages[-1].linear.x == 0.3
+
+    node._ultrasonic_cb(types.SimpleNamespace(data=[134, 1000, 1000, 1000, -3]))
+    assert node._pub.messages[-1].linear.x == 0.0
+    node._publish_safe(cmd)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_bumper_latches_across_partial_and_invalid_alarm_packets():
+    node = _safety_node()
+    node._alarm_cb(types.SimpleNamespace(data='{"front_collision":{"value":0}}'))
+    for packet in ('{"charge_state":{"value":1}}',
+                   '{"front_collision":{"value":-1}}', '[]', 'invalid'):
+        node._alarm_cb(types.SimpleNamespace(data=packet))
+    cmd = Twist()
+    cmd.angular.z = 0.2
+    node._publish_safe(cmd)
+    assert node._pub.messages[-1].angular.z == 0.0
+    node._alarm_cb(types.SimpleNamespace(data='{"front_collision":{"value":1}}'))
+    node._publish_safe(cmd)
+    assert node._pub.messages[-1].angular.z == 0.2
+
+
+def test_watchdog_stops_when_ultrasonic_stream_goes_stale():
+    node = _safety_node()
+    cmd = Twist()
+    cmd.linear.x = 0.3
+    node._publish_safe(cmd)
+    node._ultrasonic_time -= 1.0
+    node._safety_watchdog()
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_docking_bypass_cannot_override_bumper_or_rear_ultrasonic():
+    node = _safety_node()
+    node.linear_epsilon = 0.012
+    node.angular_epsilon = 0.03
+    raw = Twist()
+    raw.linear.x = -0.035
+    node._alarm_values['back_collision'] = 0
+    node._process_collision_cmd(raw, Twist(), None, 0, True)
+    assert node._pub.messages[-1].linear.x == 0.0
+    node._alarm_values['back_collision'] = 1
+    node._ultrasonic = (1000, 82, 1000, 1000, 1000)
+    node._process_collision_cmd(raw, Twist(), None, 0, True)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_invalid_ranges_and_creep_cannot_bypass_final_stop():
+    node = _safety_node()
+    cmd = Twist()
+    cmd.linear.x = 0.005
+    node._ultrasonic = (-3, 1000, 1000, 1000, -3)
+    node._publish_safe(cmd)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_depth_obstacle_prevents_lidar_only_yaw_override():
+    node = _rotation_node()
+    node.use_depth_obstacles = True
+    node._depth_status_time = time.monotonic()
+    node._depth_status = {'healthy': True, 'output_points': 4}
+    raw = Twist()
+    raw.angular.z = 0.18
+    node._process_collision_cmd(raw, Twist(), node._last_scan, 0, False)
+    assert node._pub.messages[-1].angular.z == 0.0
+
+
+def test_empty_or_incomplete_scan_cannot_release_rotation():
+    node = _rotation_node()
+    for ranges in ([], [float('inf')] * 720, [2.0] * 20):
+        node._last_scan.ranges = ranges
+        assert not node._rotation_sweep_is_safe(node._last_scan, 0.18)
+
+
+def test_docking_bypass_never_accepts_forward_creep():
+    node = _rotation_node()
+    raw = Twist()
+    raw.linear.x = 0.005
+    raw.angular.z = 0.18
+    assert not node._is_docking_bypass_command(raw)
+
+
+def test_unknown_ultrasonic_requires_fresh_complete_primary_scan():
+    node = _rotation_node()
+    node._ultrasonic = (-3, 591, 54, 83, -3)
+    raw = Twist()
+    raw.linear.x = 0.1
+    node._publish_safe(raw)
+    assert node._pub.messages[-1].linear.x == 0.1
+    node._last_scan_time -= 1.0
+    node._publish_safe(raw)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_valid_near_ultrasonic_stops_even_with_clear_primary_scan():
+    node = _rotation_node()
+    node._ultrasonic = (134, 591, 54, 83, -3)
+    raw = Twist()
+    raw.linear.x = 0.1
+    node._publish_safe(raw)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def _contact_node():
+    node = _rotation_node()
+    node._docking_bypass = True
+    node._docking_state = 'BACK_IN_CONTACT'
+    node._docking_state_time = time.monotonic()
+    node._last_raw_time = time.monotonic()
+    node._ultrasonic = (-3, 284, 109, 122, -3)
+    return node
+
+
+def test_confirmed_low_speed_contact_reaches_dock_inside_normal_rear_threshold():
+    for phase in ('BACK_IN_CONTACT', 'CONTACT_CREEP'):
+        node = _contact_node()
+        node._docking_state = phase
+        raw = Twist()
+        raw.linear.x = -0.025
+        raw.angular.z = 0.02
+        node._process_collision_cmd(raw, Twist(), None, 0.0, True)
+        assert node._pub.messages[-1].linear.x == -0.025
+        assert node._pub.messages[-1].angular.z == 0.02
+
+
+def test_search_approach_and_turn_do_not_receive_contact_exemption():
+    for phase in ('IDLE', 'SEARCH_ARUCO', 'VISUAL_APPROACH', 'ODOM_APPROACH',
+                  'TURN_TO_DOCK', 'FAILED', 'CHARGING'):
+        node = _contact_node()
+        node._docking_state = phase
+        raw = Twist()
+        raw.linear.x = -0.025
+        node._publish_safe(raw)
+        assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_docking_rotation_still_checks_occupied_sweep():
+    node = _contact_node()
+    node._docking_state = 'TURN_TO_DOCK'
+    node._last_scan.ranges = [0.1] * 720
+    raw = Twist()
+    raw.angular.z = 0.18
+    node._process_collision_cmd(raw, Twist(), node._last_scan, 0.0, True)
+    assert node._pub.messages[-1].angular.z == 0.0
+
+
+def test_contact_exemption_cannot_override_any_hardware_stop():
+    for key in ('urgent_stop', 'front_collision', 'back_collision'):
+        node = _contact_node()
+        node._alarm_values[key] = 0
+        raw = Twist()
+        raw.linear.x = -0.025
+        node._process_collision_cmd(raw, Twist(), None, 0.0, True)
+        assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_contact_exemption_rejects_unknown_ranges_and_lost_heartbeats():
+    for fault in ('ultrasonic_stale', 'state_stale', 'command_stale', 'range_unknown'):
+        node = _contact_node()
+        if fault == 'ultrasonic_stale':
+            node._ultrasonic_time -= 1.0
+        elif fault == 'state_stale':
+            node._docking_state_time -= 1.0
+        elif fault == 'command_stale':
+            node._last_raw_time -= 1.0
+        else:
+            node._ultrasonic = (-3, 284, -3, 122, -3)
+        raw = Twist()
+        raw.linear.x = -0.025
+        node._publish_safe(raw)
+        assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_contact_watchdog_stops_after_controller_or_command_disappears():
+    for attribute in ('_docking_state_time', '_last_raw_time', '_ultrasonic_time'):
+        node = _contact_node()
+        raw = Twist()
+        raw.linear.x = -0.025
+        node._publish_safe(raw)
+        assert node._pub.messages[-1].linear.x == -0.025
+        setattr(node, attribute, getattr(node, attribute) - 1.0)
+        node._safety_watchdog()
+        assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_contact_exemption_enforces_velocity_limits():
+    for vx, vy, wz in ((0.01, 0.0, 0.0), (0.0, 0.0, 0.18),
+                       (-0.06, 0.0, 0.0), (-0.025, 0.02, 0.0),
+                       (-0.025, 0.0, 0.2), (-0.025, 0.0, float('nan'))):
+        node = _contact_node()
+        raw = Twist()
+        raw.linear.x = vx
+        raw.linear.y = vy
+        raw.angular.z = wz
+        node._publish_safe(raw)
+        assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_leaving_contact_clears_latched_reverse_command():
+    node = _contact_node()
+    raw = Twist()
+    raw.linear.x = -0.025
+    node._publish_safe(raw)
+    node._docking_state_cb(types.SimpleNamespace(data='CHARGING'))
+    assert node._last_requested_cmd.linear.x == 0.0
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_contact_checks_fresh_commands_when_collision_output_is_silent():
+    for collision in (None, Twist()):
+        node = _contact_node()
+        node._last_collision_cmd = collision
+        node._last_collision_time = time.monotonic() - 1.0
+        raw = Twist()
+        raw.linear.x = -0.05 - 1e-12
+        node._raw_cmd_cb(raw)
+        assert node._pub.messages[-1].linear.x == raw.linear.x
+        raw.linear.x = -0.10
+        node._raw_cmd_cb(raw)
+        assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_contact_cannot_override_depth_block():
+    node = _contact_node()
+    node.use_depth_obstacles = True
+    node._depth_status = {'healthy': True, 'output_points': 4}
+    node._depth_status_time = time.monotonic()
+    raw = Twist()
+    raw.linear.x = -0.025
+    node._process_collision_cmd(raw, Twist(), None, 0, True)
+    assert node._pub.messages[-1].linear.x == 0.0

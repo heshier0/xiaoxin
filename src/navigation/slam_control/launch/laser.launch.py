@@ -28,7 +28,10 @@ def generate_launch_description():
         package='tf2_ros',
         executable='static_transform_publisher',
         name='base_to_laser',
-        arguments=['0.29374', '-0.003', '0', '0', '0', '3.14159', 'base_link', 'laser_link'],
+        # 雷达倒装：绕 X 轴精确翻转 180°，避免近似欧拉角令左侧扫描高度变负。
+        arguments=['--x', '0.29374', '--y', '-0.003', '--z', '0',
+                   '--qx', '1', '--qy', '0', '--qz', '0', '--qw', '0',
+                   '--frame-id', 'base_link', '--child-frame-id', 'laser_link'],
         output='screen',
     )
 

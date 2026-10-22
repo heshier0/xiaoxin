@@ -1,4 +1,8 @@
 import ast
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,10 +12,27 @@ import pytest
 SOURCE = Path(__file__).with_name("yanglao2025_task_20260129.py")
 
 
+@pytest.fixture(autouse=True)
+def dispatch_database(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), 'TEST_DB_PATH', tmp_path / 'dispatch.sqlite3')
+
+
 @pytest.mark.parametrize("cloud_result", [
     "dns_error", "timeout", "http_error", "business_error", "success"])
 @pytest.mark.parametrize("interval_time", [5, "12", None, 0])
 def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_path, cloud_result, interval_time):
+    scope, events, photo_threads, lock, points = dispatch_harness(tmp_path, cloud_result)
+    scope['dispatch_robot_tasks'](points, 'task-1', interval_time)
+    assert photo_threads[0]['args'] == ('task-1', 'robot-1', 12 if interval_time == '12' else 5)
+    assert [name for name, _ in events] == [
+        'cloud', 'navigate', 'cloud', 'robot', 'photo',
+        'navigate', 'cloud', 'robot', 'photo', 'home']
+    assert [payload['task_point_name'] for name, payload in events if name == 'navigate'] == ['tag_11', 'tag_12']
+    assert [payload for name, payload in events if name == 'photo'] == [21007, 21008]
+    assert not lock.locked()
+
+
+def dispatch_harness(tmp_path, cloud_result='success', results=None, ack_ok=True):
     import json
     import threading
     import uuid
@@ -21,7 +42,8 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name in {"dispatch_robot_tasks", "point_requires_goal_yaw",
                                    "should_skip_failed_point", "submit_navigation_request",
-                                   "normalize_photo_interval"}]
+                                   "normalize_photo_interval", "navigation_failure_recoverable",
+                                   "execute_navigation_point", "acknowledge_navigation_result", "dispatch_store", "dispatch_mission"}]
     events = []
     photo_threads = []
     lock = threading.Lock()
@@ -41,7 +63,8 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
                 text=cloud_result,
                 json=lambda: {"code": 500 if cloud_result == "business_error" else 200,
                               "success": cloud_result == "success"})
-        return SimpleNamespace(status_code=200, json=lambda: {"status": "success"})
+        return SimpleNamespace(status_code=503 if url == "robot" and not ack_ok else 200,
+                               json=lambda: {"status": "success"})
 
     def get(url, **kwargs):
         return SimpleNamespace(status_code=200, json=lambda: {
@@ -51,21 +74,26 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
     scope.update({
         "requests": SimpleNamespace(post=post, get=get, RequestException=ConnectionError),
         "json": json, "uuid": uuid,
-        "time": SimpleNamespace(sleep=lambda _: None),
+        "time": SimpleNamespace(sleep=lambda _: None, time=lambda: 100),
         # 后台抓图不参与本测试，避免启动实际线程。
         "threading": SimpleNamespace(Thread=lambda **kwargs:
                                      photo_threads.append(kwargs) or SimpleNamespace(start=lambda: None)),
         "current_task_event": threading.Event(), "upload_photo_event": threading.Event(),
+        "return_home_requested": threading.Event(),
+        "get_home_pose_from_json": lambda _: {'x': 0, 'y': 0, 'theta': 0},
+        "wait_navigation_ready": lambda _: True,
         "TASK_DISPATCH_LOCK": lock,
         "ROBOT_NAV_STATE_URL": "nav_state", "ROBOT_DEPTH_STATUS_URL": "depth_status",
         "ROBOT_NAV_URL": "navigate", "ROBOT_JSON_PATH": robot_json,
         "get_robot_id": lambda: "robot-1", "periodic_upload_worker": lambda *_: None,
         "wait_robot_arrive": lambda attempt_id: {"attempt_id": attempt_id,
-                                                "status": "SUCCEEDED"},
+                                                "status": "SUCCEEDED",
+                                                **(results.pop(0) if results else {})},
         "take_and_upload_photo": lambda action_id, _: events.append(("photo", action_id)),
         "publish_head_position": lambda *_: True,
         "GlobalConfig": SimpleNamespace(v_total_travel=100, h_total_travel=100),
-        "go_home_for_charging": lambda *args, **kwargs: events.append(("home", kwargs)),
+        "go_home_for_charging": lambda *args, **kwargs:
+            events.append(("home", {**kwargs, 'lock_held': lock.locked()})),
     })
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), "exec"), scope)
     points = [{"pointName": name, "x": idx, "y": 0, "theta": 0,
@@ -73,27 +101,13 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
               for idx, (name, action_id) in enumerate(
                   [("tag_11", 21007), ("tag_12", 21008)], start=1)]
 
-    scope["dispatch_robot_tasks"](points, "task-1", interval_time)
-
-    assert photo_threads[0]["args"] == ("task-1", "robot-1", 12 if interval_time == "12" else 5)
-
-    assert [name for name, _ in events] == [
-        "cloud", "navigate", "cloud", "robot", "photo",
-        "navigate", "cloud", "robot", "photo", "home"]
-    assert [payload for name, payload in events if name == "cloud"] == [
-        {"taskId": "task-1", "taskStatus": 1},
-        {"taskId": "task-1", "taskStatus": 1, "taskPointIndex": 1, "pointName": "tag_11"},
-        {"taskId": "task-1", "taskStatus": 1, "taskPointIndex": 2, "pointName": "tag_12"},
-    ]
-    assert [payload["task_point_name"] for name, payload in events
-            if name == "navigate"] == ["tag_11", "tag_12"]
-    assert [payload for name, payload in events if name == "photo"] == [21007, 21008]
-    assert not lock.locked()
+    return scope, events, photo_threads, lock, points
 
 
 def reporting_functions():
     names = {"cloud_response_success", "update_task_state", "report_pending_task_result",
-             "retry_pending_task_results"}
+             "retry_pending_task_results", "dispatch_store", "send_pending_task_updates",
+             "navigation_result_consumed", "acknowledge_navigation_result"}
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     calls = []
@@ -104,9 +118,11 @@ def reporting_functions():
                                json=lambda: {"code": 200, "success": True})
 
     scope = {
-        "requests": SimpleNamespace(post=post),
+        "requests": SimpleNamespace(post=post, RequestException=ConnectionError),
+        "DISPATCH_DB_PATH": TEST_DB_PATH, 'sqlite3': sqlite3, 'contextmanager': contextmanager,
+        'TASK_REPORT_LOCK': threading.RLock(), 'json': json,
         "logger": SimpleNamespace(info=lambda *_: None, warning=lambda *_: None,
-                                  error=lambda *_: None),
+                                  error=lambda *_: None, exception=lambda *_: None),
         "UPDATE_TASK_STATE_URL": "cloud",
         "ROBOT_ACK_TASK_RESULT_URL": "robot",
         "TASK_STATUS_FAILED": 4,
@@ -248,23 +264,81 @@ def test_goal_yaw_required_only_for_action_or_explicit_request():
     assert not required({"exeAction": [{"action": 1}], "requireGoalYaw": False})
 
 
-def test_only_explicit_optional_failed_points_can_be_skipped():
-    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-    function = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and
-        node.name == "should_skip_failed_point")
+def test_known_failures_are_optional_by_default_but_safety_stops_are_not():
+    tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and
+                 node.name in {'should_skip_failed_point', 'navigation_failure_recoverable'}]
     scope = {}
-    exec(compile(ast.Module(body=[function], type_ignores=[]),
-                 str(SOURCE), "exec"), scope)
-    skip = scope["should_skip_failed_point"]
-
-    assert skip({"allowSkip": True}, {"status": "FAILED"})
-    assert not skip({}, {"status": "FAILED"})
-    assert not skip({"allowSkip": True}, {"status": "CANCELED"})
-    for code in ('RECOVERY_EXHAUSTED', 'RECOVERY_ERROR', 'NAVIGATION_HEALTH_UNAVAILABLE',
-                 'FINALIZE_LOCALIZATION_UNAVAILABLE'):
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), 'exec'), scope)
+    skip = scope['should_skip_failed_point']
+    for code in ('NAVIGATION_FAILED', 'RECOVERY_EXHAUSTED', 'PLANNER_TIMEOUT',
+                 'NAVIGATION_HEALTH_UNAVAILABLE', 'FINALIZE_NO_PROGRESS', 'RECOVERY_ERROR', 'NAV2_CANCEL_TIMEOUT'):
+        result = {'status': 'FAILED', 'reason_code': code}
+        assert skip({}, result)
+        assert skip({'allowSkip': True}, result)
+        assert not skip({'allowSkip': False}, result)
+    for code in ('EMERGENCY_STOP', 'UNRECOGNIZED_FAULT', None):
         assert not skip({'allowSkip': True}, {'status': 'FAILED', 'reason_code': code})
+    assert not skip({}, {'status': 'CANCELED', 'reason_code': 'TASK_CANCELED'})
+
+
+@pytest.mark.parametrize('code', ['RECOVERY_EXHAUSTED', 'PLANNER_TIMEOUT',
+                                  'NAVIGATION_HEALTH_UNAVAILABLE', 'FINALIZE_NO_PROGRESS'])
+def test_failed_point_continues_to_next_point_and_returns_home(tmp_path, code):
+    scope, events, _, lock, points = dispatch_harness(
+        tmp_path, results=[{'status': 'FAILED', 'reason_code': code}])
+    scope['dispatch_robot_tasks'](points, 'task-1')
+    assert [p['task_point_name'] for name, p in events if name == 'navigate'] == ['tag_11', 'tag_12']
+    assert [p for name, p in events if name == 'photo'] == [21008]
+    home = [p for name, p in events if name == 'home']
+    assert home[0]['skipped_points'] == ['tag_11']
+    assert home[0]['lock_held'] is True
+    assert not lock.locked()
+
+
+def test_required_point_failure_returns_home_without_continuing(tmp_path):
+    scope, events, _, lock, points = dispatch_harness(
+        tmp_path, results=[{'status': 'FAILED', 'reason_code': 'RECOVERY_EXHAUSTED'}])
+    points[0]['allowSkip'] = False
+    scope['dispatch_robot_tasks'](points, 'task-1')
+    assert len([1 for name, _ in events if name == 'navigate']) == 1
+    assert any(name == 'home' for name, _ in events)
+    assert not lock.locked()
+
+
+@pytest.mark.parametrize('reason', ['EMERGENCY_STOP', 'UNRECOGNIZED_FAULT'])
+def test_unsafe_failure_does_not_dispatch_or_return_home(tmp_path, reason):
+    scope, events, _, lock, points = dispatch_harness(
+        tmp_path, results=[{'status': 'FAILED', 'reason_code': reason}])
+    scope['dispatch_robot_tasks'](points, 'task-1')
+    assert len([1 for name, _ in events if name == 'navigate']) == 1
+    assert not any(name == 'home' for name, _ in events)
+    assert not lock.locked()
+
+
+def test_failed_health_gate_keeps_protective_stop(tmp_path):
+    scope, events, _, _, points = dispatch_harness(
+        tmp_path, results=[{'status': 'FAILED', 'reason_code': 'RECOVERY_EXHAUSTED'}])
+    scope['wait_navigation_ready'] = lambda _: False
+    scope['dispatch_robot_tasks'](points, 'task-1')
+    assert len([1 for name, _ in events if name == 'navigate']) == 1
+    assert not any(name == 'home' for name, _ in events)
+
+
+def test_ack_failure_does_not_abandon_mission(tmp_path):
+    scope, events, _, _, points = dispatch_harness(tmp_path, ack_ok=False)
+    scope['dispatch_robot_tasks'](points, 'task-1')
+    assert len([1 for name, _ in events if name == 'navigate']) == 2
+    assert any(name == 'home' for name, _ in events)
+
+
+def test_missing_home_pose_prevents_departure_and_empty_task_releases_lock(tmp_path):
+    scope, events, _, lock, points = dispatch_harness(tmp_path)
+    scope['get_home_pose_from_json'] = lambda _: None
+    scope['dispatch_robot_tasks'](points, 'task-1')
+    assert not any(name == 'navigate' for name, _ in events)
+    scope['dispatch_robot_tasks']([], 'task-2')
+    assert not lock.locked()
 
 
 def submission_scope(post, get=None):
@@ -345,3 +419,239 @@ def test_cancel_interrupts_localization_retry_before_resubmission():
     cancel = SimpleNamespace(is_set=lambda: False, wait=lambda _: True)
     assert submit('navigate', {'attempt_id': 'one'}, cancel)['error_code'] == 'TASK_CANCELED'
     assert len(posts) == 2
+
+
+def service_functions(*names):
+    scope, calls = reporting_functions()
+    tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), 'exec'), scope)
+    return scope, calls
+
+
+def test_ready_gate_requires_two_consecutive_current_checks():
+    scope, _ = service_functions('wait_navigation_ready')
+    clock = {'now': 0}
+    checks = iter([False, True, False, True, True])
+    scope['time'] = SimpleNamespace(monotonic=lambda: clock['now'])
+    scope['query_robot_nav_state'] = lambda: {'navigation': {'continuation': {'ready': next(checks)}}}
+    event = SimpleNamespace(is_set=lambda: False,
+                            wait=lambda seconds: clock.update(now=clock['now'] + seconds))
+    assert scope['wait_navigation_ready'](event, max_wait_time=10)
+    assert clock['now'] == 4
+
+
+@pytest.mark.parametrize('state', [{}, {'navigation': {'continuation': {'ready': False}}},
+                                   {'task_result': {'reason_code': 'EMERGENCY_STOP'},
+                                    'navigation': {'continuation': {'ready': True}}}])
+def test_ready_gate_does_not_release_missing_health_or_emergency(state):
+    scope, _ = service_functions('wait_navigation_ready')
+    clock = {'now': 0}
+    scope['time'] = SimpleNamespace(monotonic=lambda: clock['now'])
+    scope['query_robot_nav_state'] = lambda: state
+    event = SimpleNamespace(is_set=lambda: False,
+                            wait=lambda seconds: clock.update(now=clock['now'] + seconds))
+    assert not scope['wait_navigation_ready'](event, max_wait_time=3)
+
+
+def test_cloud_outbox_preserves_terminal_result_and_supersedes_old_progress():
+    scope, calls = reporting_functions()
+
+    def offline(*args, **kwargs):
+        raise ConnectionError('offline')
+
+    scope['requests'].post = offline
+    assert not scope['update_task_state']('task', 1, point={'task_point_index': 1})
+    assert not scope['update_task_state']('task', 2)
+    with scope['dispatch_store']() as db:
+        rows = db.execute('SELECT payload FROM pending_reports').fetchall()
+    assert [json.loads(row[0])['taskStatus'] for row in rows] == [2]
+    scope['requests'].post = lambda url, **kwargs: calls.append((url, kwargs)) or SimpleNamespace(
+        status_code=200, json=lambda: {'code': 200, 'success': True})
+    assert scope['send_pending_task_updates']()
+    assert [args['json']['taskStatus'] for _, args in calls] == [2]
+    with scope['dispatch_store']() as db:
+        assert db.execute('SELECT COUNT(*) FROM pending_reports').fetchone()[0] == 0
+
+
+def test_consumed_failed_point_only_retries_ack_without_reporting_whole_task_failed():
+    scope, calls = reporting_functions()
+    with scope['dispatch_store']() as db:
+        db.execute('INSERT INTO consumed_results VALUES (?)', ('point-1',))
+    result = {'attempt_id': 'point-1', 'task_id': 'task', 'task_kind': 'NAVIGATION',
+              'status': 'FAILED', 'reason_code': 'RECOVERY_EXHAUSTED', 'acknowledged': False}
+    assert scope['report_pending_task_result']({'task_result': result})
+    assert [url for url, _ in calls] == ['robot']
+    assert not scope['navigation_result_consumed']('point-1')
+
+
+def home_harness(results, ready=True):
+    import uuid
+    scope, calls = service_functions('go_home_for_charging', 'dispatch_mission',
+                                      'resume_interrupted_dispatch', 'navigation_failure_recoverable')
+    event = threading.Event()
+    event.wait = lambda _: event.is_set()
+    scope.update({'uuid': uuid, 'TASK_DISPATCH_LOCK': threading.Lock(),
+                  'current_task_event': event, 'return_home_requested': threading.Event(),
+                  'time': SimpleNamespace(time=lambda: 100, sleep=lambda _: None),
+                  'wait_navigation_ready': lambda _: ready and not event.is_set(),
+                  'query_robot_nav_state': lambda: {'state': 'IDLE'},
+                  'get_home_pose_from_json': lambda _: {'x': 0, 'y': 0, 'theta': 0},
+                  'ROBOT_GO_HOME_URL': 'home', 'ROBOT_CANCEL_NAV_URL': 'cancel',
+                  'wait_robot_arrive': lambda *args, **kwargs: results.pop(0)})
+    scope['logger'].exception = lambda *_: None
+
+    def submit(url, payload, cancel_event):
+        calls.append((url, payload))
+        assert scope['TASK_DISPATCH_LOCK'].locked()
+        return {'status': 'success'}
+
+    scope['submit_navigation_request'] = submit
+    return scope, calls
+
+
+def test_return_home_retries_navigation_failure_without_global_cancel():
+    scope, calls = home_harness([
+        {'status': 'FAILED', 'reason_code': 'RETURN_HOME_NAVIGATION_FAILED'},
+        {'status': 'SUCCEEDED'}])
+    assert scope['go_home_for_charging']('map.json', task_id='task', skipped_points=['tag_12'])
+    homes = [payload for url, payload in calls if url == 'home']
+    assert len(homes) == 2
+    assert homes[0]['attempt_id'] != homes[1]['attempt_id']
+    assert all(payload['partial_failure']['reason_code'] == 'PARTIAL_INSPECTION' for payload in homes)
+    assert not any(url == 'cancel' for url, _ in calls)
+    assert not scope['TASK_DISPATCH_LOCK'].locked()
+    assert scope['dispatch_mission']() is None
+    assert [args['json']['taskStatus'] for url, args in calls if url == 'cloud'] == [4]
+
+
+def test_return_home_exhaustion_persists_for_background_retry():
+    scope, _ = home_harness([{'status': 'FAILED', 'reason_code': 'RETURN_HOME_NAVIGATION_FAILED'}] * 3)
+    assert not scope['go_home_for_charging']('map.json', task_id='task')
+    assert scope['dispatch_mission']()['phase'] == 'WAITING_HOME'
+    assert not scope['TASK_DISPATCH_LOCK'].locked()
+
+
+def test_low_battery_return_request_does_not_take_over_active_mission():
+    scope, calls = home_harness([])
+    scope['TASK_DISPATCH_LOCK'].acquire()
+    assert not scope['go_home_for_charging']('map.json')
+    assert scope['return_home_requested'].is_set()
+    assert scope['TASK_DISPATCH_LOCK'].locked()
+    assert not calls
+
+
+@pytest.mark.parametrize('ready', [True, False])
+def test_return_home_respects_cancel_or_unhealthy_gate(ready):
+    scope, calls = home_harness([], ready=ready)
+    if ready:
+        scope['current_task_event'].set()
+        scope['TASK_DISPATCH_LOCK'].acquire()
+        assert not scope['go_home_for_charging']('map.json', cancel_event=scope['current_task_event'])
+        assert scope['TASK_DISPATCH_LOCK'].locked()
+    else:
+        assert not scope['go_home_for_charging']('map.json')
+        assert not scope['TASK_DISPATCH_LOCK'].locked()
+    assert not any(url == 'home' for url, _ in calls)
+
+
+@pytest.mark.parametrize('task_id', ['task', 123])
+def test_restart_returns_home_without_replaying_point_actions(task_id):
+    scope, calls = home_harness([{'status': 'SUCCEEDED'}])
+    scope['dispatch_mission']({'map': 'map.json', 'home': {'x': 0, 'y': 0}, 'task_id': task_id,
+                               'remaining': ['tag_12', 'tag_13'], 'phase': 'INSPECTION'})
+    scope['query_robot_nav_state'] = lambda: {'state': 'IDLE', 'task_result': {
+        'task_id': str(task_id), 'status': 'INTERRUPTED', 'reason_code': 'PROCESS_RESTARTED'}}
+    scope['TASK_DISPATCH_LOCK'].acquire()
+    scope['resume_interrupted_dispatch']()
+    assert len([1 for url, _ in calls if url == 'home']) == 1
+    assert not scope['TASK_DISPATCH_LOCK'].locked()
+    assert scope['dispatch_mission']() is None
+
+
+@pytest.mark.parametrize('status,reason', [('CANCELED', 'TASK_CANCELED'), ('INTERRUPTED', 'EMERGENCY_STOP')])
+def test_restart_never_overrides_cancel_or_emergency(status, reason):
+    scope, calls = home_harness([])
+    scope['dispatch_mission']({'map': 'map.json', 'home': {'x': 0, 'y': 0}, 'task_id': 'task',
+                               'remaining': ['tag_12'], 'phase': 'INSPECTION'})
+    scope['query_robot_nav_state'] = lambda: {'task_result': {
+        'task_id': 'task', 'status': status, 'reason_code': reason}}
+    scope['TASK_DISPATCH_LOCK'].acquire()
+    scope['resume_interrupted_dispatch']()
+    assert not any(url == 'home' for url, _ in calls)
+    assert not scope['TASK_DISPATCH_LOCK'].locked()
+
+
+def test_already_charging_does_not_undock_to_return_home_again():
+    scope, calls = home_harness([])
+    scope['query_robot_nav_state'] = lambda: {'state': 'CHARGING', 'charge_signal_active': True}
+    assert scope['go_home_for_charging']('map.json', task_id='task')
+    assert not any(url == 'home' for url, _ in calls)
+    assert scope['dispatch_mission']() is None
+
+
+
+def test_cancel_stops_dispatch_and_clears_checkpoint_before_network_request():
+    scope, calls = service_functions('dispatch_mission')
+    scope['dispatch_mission']({'map': 'map.json', 'phase': 'WAITING_HOME'})
+    scope['current_task_event'] = threading.Event()
+    scope['return_home_requested'] = threading.Event()
+    scope['return_home_requested'].set()
+    scope['ROBOT_CANCEL_NAV_URL'] = 'cancel'
+    scope['jsonify'] = lambda payload: payload
+
+    def post(url, **kwargs):
+        assert scope['current_task_event'].is_set()
+        assert not scope['return_home_requested'].is_set()
+        assert scope['dispatch_mission']() is None
+        return SimpleNamespace(status_code=200, json=lambda: {'status': 'success'})
+
+    scope['requests'].post = post
+    tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+    method = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'cancel_navigation')
+    method.decorator_list = []
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(SOURCE), 'exec'), scope)
+    assert scope['cancel_navigation']()['code'] == 0
+
+
+
+def test_three_consecutive_failures_return_home_before_wasting_remaining_route(tmp_path):
+    scope, events, _, _, points = dispatch_harness(tmp_path, results=[
+        {'status': 'FAILED', 'reason_code': 'RECOVERY_EXHAUSTED'}] * 3)
+    points.extend([{'pointName': 'tag_13', 'x': 3, 'y': 0, 'exeAction': []},
+                   {'pointName': 'tag_14', 'x': 4, 'y': 0, 'exeAction': []}])
+    scope['dispatch_robot_tasks'](points, 'task')
+    assert len([1 for name, _ in events if name == 'navigate']) == 3
+    assert [p['skipped_points'] for name, p in events if name == 'home'] == [
+        ['tag_11', 'tag_12', 'tag_13', 'tag_14']]
+
+
+def test_internal_timeout_cancel_does_not_disable_background_return_home():
+    scope, calls = home_harness([{'status': 'SUCCEEDED'}])
+    scope['dispatch_mission']({'map': 'map.json', 'home': {'x': 0, 'y': 0}, 'task_id': 'task',
+                               'remaining': ['tag_12'], 'phase': 'WAITING_HOME',
+                               'canceled_attempt': 'timed-out-point'})
+    scope['query_robot_nav_state'] = lambda: {'state': 'IDLE', 'task_result': {
+        'task_id': 'task', 'attempt_id': 'timed-out-point', 'status': 'CANCELED', 'reason_code': 'TASK_CANCELED'}}
+    scope['TASK_DISPATCH_LOCK'].acquire()
+    scope['resume_interrupted_dispatch']()
+    assert len([1 for url, _ in calls if url == 'home']) == 1
+    assert not scope['TASK_DISPATCH_LOCK'].locked()
+
+
+def test_startup_network_delay_preserves_background_return_then_recovers():
+    scope, calls = home_harness([{'status': 'SUCCEEDED'}], ready=False)
+    scope['dispatch_mission']({'map': 'map.json', 'home': {'x': 0, 'y': 0}, 'task_id': 'task',
+                               'remaining': ['tag_12'], 'phase': 'INSPECTION'})
+    scope['query_robot_nav_state'] = lambda: None
+    scope['TASK_DISPATCH_LOCK'].acquire()
+    scope['resume_interrupted_dispatch']()
+    assert scope['dispatch_mission']()['phase'] == 'WAITING_HOME'
+    assert not scope['TASK_DISPATCH_LOCK'].locked()
+    assert not any(url == 'home' for url, _ in calls)
+    scope['query_robot_nav_state'] = lambda: {'state': 'IDLE'}
+    scope['wait_navigation_ready'] = lambda _: True
+    scope['TASK_DISPATCH_LOCK'].acquire()
+    scope['resume_interrupted_dispatch']()
+    assert len([1 for url, _ in calls if url == 'home']) == 1
+    assert scope['dispatch_mission']() is None

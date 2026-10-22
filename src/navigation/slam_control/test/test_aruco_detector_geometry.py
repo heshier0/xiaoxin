@@ -13,6 +13,8 @@ if 'rclpy' not in sys.modules:
     rclpy.duration.Duration = type('Duration', (), {})
     rclpy.node.Node = type('Node', (), {})
     rclpy.qos.qos_profile_sensor_data = object()
+    rclpy.qos.QoSProfile = lambda **kw: types.SimpleNamespace(**kw)
+    rclpy.qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT=1)
     rclpy.time.Time = type('Time', (), {})
     sys.modules['rclpy'] = rclpy
 
@@ -126,3 +128,42 @@ def test_camera_pose_is_transformed_into_base_frame():
 
     assert np.allclose(rotation, np.eye(3))
     assert np.allclose(translation, [1.5, 1.8, 4.0])
+
+
+def test_old_image_is_rejected_before_expensive_detection(monkeypatch):
+    from collections import Counter
+    detector = object.__new__(ArucoDetector)
+    detector.detection_enabled = True
+    detector.camera_matrix = np.eye(3)
+    detector.camera_frame = 'camera'
+    detector.frames_received = 0
+    detector.rejections = Counter()
+    detector.get_clock = lambda: types.SimpleNamespace(
+        now=lambda: types.SimpleNamespace(nanoseconds=10_000_000_000))
+    detector.bridge = types.SimpleNamespace(
+        imgmsg_to_cv2=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError('旧图不应检测')))
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(
+        stamp=types.SimpleNamespace(sec=9, nanosec=0)))
+    detector._image_cb(msg)
+    assert detector.frames_received == 1
+    assert detector.rejections['stale_image'] == 1
+
+
+def test_perception_status_exposes_input_acceptance_and_rejection_counts():
+    from collections import Counter
+    detector = object.__new__(ArucoDetector)
+    detector.detection_enabled = True
+    detector.frames_received = 10
+    detector.frames_accepted = 2
+    detector.rejections = Counter(marker_missing=8)
+    detector.last_image_age = 0.05
+    detector.last_input_time = None
+    detector.last_detection_time = None
+    output = []
+    detector.status_pub = types.SimpleNamespace(publish=lambda msg: output.append(msg.data))
+    detector._publish_status()
+    import json
+    data = json.loads(output[0])
+    assert data['frames_accepted'] == 2
+    assert data['rejections'] == {'marker_missing': 8}
+    assert data['last_image_age_sec'] == 0.05

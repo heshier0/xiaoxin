@@ -129,4 +129,14 @@ install(DIRECTORY src/
   PATTERN "*.hpp"
 ) 
 
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_robot_alarm_snapshot
+    test/test_robot_alarm_snapshot.cpp
+    src/robot_unit/robot_alarm_info.cpp)
+  # 发布构建也必须执行断言，不能让报警回归测试变成空检查。
+  target_compile_options(test_robot_alarm_snapshot PRIVATE -UNDEBUG)
+  add_test(NAME robot_alarm_snapshot COMMAND test_robot_alarm_snapshot)
+endif()
+
 ament_package()

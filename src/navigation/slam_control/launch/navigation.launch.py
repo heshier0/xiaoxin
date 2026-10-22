@@ -306,7 +306,7 @@ def generate_launch_description():
         name='rotation_safety_filter',
         prefix=['taskset -c ', rotation_safety_cpu_affinity],
         ros_arguments=['--disable-external-lib-logs'],
-        parameters=[{
+        parameters=[configured_params, {
             'raw_cmd_topic': 'cmd_vel_pre_collision',
             'collision_cmd_topic': 'cmd_vel_collision',
             'output_cmd_topic': 'cmd_vel',

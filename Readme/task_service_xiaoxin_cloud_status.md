@@ -104,18 +104,21 @@ sequenceDiagram
 
 任务点导航请求携带 `task_id`、`task_point_index`、请求中的 `task_point_name`、`attempt_id` 和 `task_kind=NAVIGATION`。task_service 每 5 秒查询 `/nav_state`，等待与本次 `attempt_id` 相同的终态，最长 600 秒；到达必须以匹配到的 `SUCCEEDED` 为准。
 
-- `SUCCEEDED`：先将点位序号和请求中的 `pointName` 作为执行中进度上报，再确认 xiaoxin 结果，随后执行该点动作。云端上报异常、超时或返回失败只记录日志，仍确认本地导航结果并继续当前点动作和后续点位；正常调度中上报失败的该点进度不会保留给恢复流程补报。
-- 点位没有 `exeAction` 时默认只要求到达 XY；有动作时要求目标朝向。云端点位可用 `requireGoalYaw: true/false` 显式覆盖。
-- 仅当点位显式设置 `allowSkip: true` 且导航结果为 `FAILED` 时，确认该点失败并继续后续点位；取消不会跳过。返航成功后如有跳过点，整单以 `PARTIAL_INSPECTION` 和失败状态 4 上报，不能报为全部成功。
-- `FAILED` / `INTERRUPTED`：上报失败并停止后续点位。
-- `CANCELED`：按取消状态处理并确认结果。
-- 等待超时：请求取消导航，再上报 `NAVIGATION_TIMEOUT`；如果取消终态可取回，也会确认它。
+- `SUCCEEDED`：记录点位进度、确认结果，再执行点位动作。云端上报和 ACK 暂时失败不会结束巡检；待处理状态保存在 `/home/user/navigation_dispatch.sqlite3`。
+- 点位没有 `exeAction` 时默认只要求到达 XY；有动作时要求目标朝向。`requireGoalYaw: true/false` 可显式覆盖。
+- 点位默认允许跳过已知的导航失败，`allowSkip: false` 表示该点失败后提前返航；连续三个点失败也会提前返航。失败点不执行到点动作；未执行的后续点也计入部分巡检。取消、急停和未知故障不按普通点位失败跳过。
+- `RECOVERY_EXHAUSTED`、规划/清图超时、补位无进展及瞬时健康故障等结束当前点后，先等待 `/nav_state.navigation.continuation.ready` 连续两次为 true，才允许下一段。机器人端检查旧任务及 Nav2 动作已结束、命令与实际里程计静止、定位及扫描/里程计数据健康。等待上限 60 秒；健康未恢复时保留停车，并转入有检查点的返航等待。
+- `RECOVERY_ERROR` 或 `NAV2_CANCEL_TIMEOUT` 也不能直接放行，必须通过上述实时门控。未知错误码保持保护停车。单点等待 600 秒超时后只取消对应 `attempt_id`；不能证明旧动作结束时不下发新动作。
+- 普通导航首次故障优先尝试一次受保护的顺时针整圈探测，分四段 90°、逐段等待新扫描并验证实际转角；观测不足或旋转受阻时中止，继续按有限恢复及点位策略处理，不启用倒退或碰撞旁路。
+- 巡检和返航共用 `TASK_DISPATCH_LOCK`；低电量线程只提出提前返航请求，不再通过全局取消抢占动作。出发前固定并检查本轮地图和桩位，缺失时不出发。
+- 返航每轮最多三次受健康门控的尝试。已知暂时失败后进入 `WAITING_HOME`，30 秒后由原有后台线程再次评估返航，等待期间整单保持执行中；持续不健康、急停或未知故障不会获准运动。人工取消优先退出；已确认充电时不再离桩重复返航。
+- task_service 保存整轮检查点。服务重启后核对遗留动作，健康允许时提前返航，不重放可能已执行过的拍照等点位动作。新任务已接管、人工取消或急停时不自动接管旧任务。机器人服务自身仍将重启前的 `RUNNING` 记为 `INTERRUPTED/PROCESS_RESTARTED`。
 
-任务点全部到达后，task_service 以同一个 `task_id`、新的 `attempt_id` 启动 `RETURN_HOME`；确认充电后才上报最终成功（2）。返航失败、超时或缺少回航点时上报失败（4），并带失败原因。没有 `task_id` 的低电量自动返航不等待云端任务状态确认。
+所有巡检点已处理后，task_service 以相同 `task_id`、新的 `attempt_id` 启动 `RETURN_HOME`。真实充电成功后，有未完成点时上报 `PARTIAL_INSPECTION` / 状态 4，全部完成才上报状态 2。返航等待或失败不能报为充电成功。
 
-task_service 启动后会检查 xiaoxin 留下的结果；结果已确认时直接结束，未确认时最多重试 24 次、每次间隔 5 秒。若 task_service 自身重启而 xiaoxin 仍在运行，线程会等待当前结果成为终态后再补报；超过约 120 秒仍未完成则停止本轮重试，结果会继续保留在 xiaoxin 端。
+SQLite 还保存已经由调度器消费但 ACK 尚未成功的尝试。后台对它们仅重试 ACK，避免旧点位结果覆盖整轮终态。云端上报按任务保存最新待发送状态，终态会替换旧进度；后台持续重试。数据库不保存完整巡检历史。磁盘或数据库不可写时不能保证重启恢复，应检查服务日志。
 
-任务前置检查允许 `IDLE`、`CHARGING`、`ERROR` 且 `nav_task_active=false` 的状态；若发现未确认的旧终态，会先尝试补报和确认。真正下发时，xiaoxin 还会独立执行深度传感器和定位健康检查，未通过时返回错误/409。
+此变更需同时部署 `robot_server` 和实际运行的 task_service 脚本；旧机器人接口没有 `navigation.continuation` 时，新调度器不会凭空推断可继续。
 
 ## 云端任务状态与上报
 

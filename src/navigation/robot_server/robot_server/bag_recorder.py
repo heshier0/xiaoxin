@@ -27,8 +27,9 @@ NAVIGATION_TOPICS = (
     '/cmd_vel_nav', '/cmd_vel_pre_collision', '/cmd_vel_collision', '/cmd_vel',
     '/local_costmap/costmap_raw', '/global_costmap/costmap_raw',
     '/local_costmap/published_footprint', '/global_costmap/published_footprint',
-    '/plan', '/task_goal', '/alarm_state', '/battery_state', '/head_position',
-    '/docking/status', '/docking/status_v2', '/docking_collision_bypass',
+    '/plan', '/task_goal', '/alarm_state', '/ultrasonic_ranges', '/battery_state', '/head_position',
+    '/auto_dock/state', '/docking/marker_pose', '/docking/aruco_reprojection_error',
+    '/docking/perception_status', '/docking_collision_bypass',
     '/depth_obstacles/points', '/depth_obstacle_filter/status',
     '/bypass_events', '/parameter_events', '/diagnostics',
 )
@@ -127,9 +128,8 @@ class BagRecorder:
     def _command(self, output, qos, topics):
         return [
             'ros2', 'bag', 'record', '-o', str(output),
-            '--storage', 'sqlite3', '--compression-mode', 'file',
-            '--compression-format', 'zstd', '--compression-threads', '1',
-            '--compression-queue-size', '2', '--max-cache-size', '20000000',
+            # 实机 Zstd 文件压缩出现跨分卷流；原生 SQLite 分卷可独立读取。
+            '--storage', 'sqlite3', '--max-cache-size', '20000000',
             '--max-bag-duration', str(self.config.split_seconds),
             '--max-bag-size', str(self.config.split_bytes),
             '--qos-profile-overrides-path', str(qos), *topics,
@@ -227,11 +227,16 @@ class BagRecorder:
                     session.mkdir()
                     qos = session / 'qos_overrides.yaml'
                     # JSON 也是合法 YAML；静态地图和静态 TF 必须补取已发布的样本。
-                    write_json(qos, {name: {
+                    overrides = {name: {
                         'durability': 'transient_local', 'reliability': 'reliable',
                         'history': 'keep_last', 'depth': 100,
-                    } for name in ('/map', '/tf_static')})
+                    } for name in ('/map', '/tf_static')}
                     selected = list(dict.fromkeys(self.topics + list(topics or [])))
+                    overrides.update({name: {
+                        'durability': 'volatile', 'reliability': 'best_effort',
+                        'history': 'keep_last', 'depth': 100,
+                    } for name in selected if name.startswith('/cmd_vel')})
+                    write_json(qos, overrides)
                     self._session = session
                     self._manifest = {
                         'owner': OWNER, 'state': 'active', 'started_at': time.time(),
@@ -369,7 +374,7 @@ class BagRecorder:
                         self._event('dock_departed')
                     self._departed = True
                     self._charge_contact = None
-                elif self._departed and self._charge_contact is None:
+                elif self._charge_contact is None:
                     self._charge_contact = received
                     self._event('dock_contact')
 
@@ -426,7 +431,7 @@ class BagRecorder:
                 self.logger.error(self.last_error)
                 self._finish('storage_limit', failed=True)
             elif (not self._manifest['failed'] and self._home_succeeded
-                  and self._departed and self._charge_contact is not None):
+                  and self._charge_contact is not None):
                 self._finish('charge_contact')
             elif self._stop_at is not None and time.monotonic() >= self._stop_at:
                 if self._manifest['failed']:
@@ -454,7 +459,8 @@ class BagRecorder:
             destination.mkdir()
             for target in ('/global_costmap/global_costmap', '/local_costmap/local_costmap',
                            '/planner_server', '/controller_server', '/bt_navigator',
-                           '/x10/lslidar_driver_node', '/ekf_filter_node', '/map_server'):
+                           '/x10/lslidar_driver_node', '/ekf_filter_node', '/map_server',
+                           '/auto_docking_node', '/aruco_detector'):
                 path = destination / (target.strip('/').replace('/', '_') + '.yaml')
                 try:
                     result = subprocess.run(['ros2', 'param', 'dump', target],
@@ -469,6 +475,9 @@ class BagRecorder:
                     continue
                 share = Path(prefix) / 'share/slam_control'
                 if share.is_dir():
+                    docking = share / 'config/docking.yaml'
+                    if docking.is_file():
+                        shutil.copy2(docking, destination / 'docking.yaml')
                     for relative in ('params', 'behavior_trees'):
                         source = share / relative
                         if source.is_dir():

@@ -70,10 +70,9 @@ auto_docking_node:
     odom_approach_y_tol_m: 0.12
     odom_approach_yaw_tol_rad: 0.18
     odom_approach_timeout_sec: 24.0
-    # 已前进后被前向碰撞监控稳定停住，视为到达桩前安全转身线。
+    # 接近停滞后按当前桩位和倒车上限判断转身，不要求本阶段走满固定距离。
     odom_approach_stall_sec: 2.0
     odom_approach_progress_epsilon_m: 0.01
-    odom_approach_min_progress_m: 0.20
     search_angular_speed: 0.22
     search_switch_sec: 1.6
     search_timeout_sec: 20.0

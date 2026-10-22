@@ -48,10 +48,7 @@ void RobotAlarmInfo::on_modbus_read(uint16_t reg, uint8_t /*dev_id*/, const std:
     bool ultrasonic_updated = false;
     bool bed_wetting_updated = false;
 
-    alarm_state_.front_collision = -1;
-    alarm_state_.back_collision = -1;
-    alarm_state_.urgent_stop = -1;
-    alarm_state_.charge_state = -1;
+    // 寄存器分别上报，保留其它字段，防止充电或超声波消息清掉防撞、急停状态。
 
     ultrasonic_state_.valid = false;
     ultrasonic_state_.ranges.fill(0);
@@ -60,6 +57,11 @@ void RobotAlarmInfo::on_modbus_read(uint16_t reg, uint8_t /*dev_id*/, const std:
     bed_wetting_state_.web_wetting_vct.clear();
 
     int val = static_cast<int>(raw_val.at(0));
+    // 无效寄存器值不能覆盖已经确认的停车状态。
+    if ((reg == ALARM_STOP_FRONT_COLLISION || reg == ALARM_STOP_BACK_COLLISION ||
+         reg == ALARM_STOP_URGENT || reg == ALARM_CHARGE_STATE) && val != 0 && val != 1) {
+        return;
+    }
     switch (reg) {
     case ALARM_STOP_FRONT_COLLISION:
         alarm_state_.front_collision = val;
@@ -71,11 +73,11 @@ void RobotAlarmInfo::on_modbus_read(uint16_t reg, uint8_t /*dev_id*/, const std:
         break;
     case ALARM_STOP_URGENT:
         alarm_state_.urgent_stop = val;
-        if (val == 0) {
-            // button pressed
+        if (val == 0 && urgent_pressed_cb_) {
+            // 急停激活。
             urgent_pressed_cb_();
-        } else if (val == 1) {
-            // button released
+        } else if (val == 1 && urgent_released_cb_) {
+            // 急停解除。
             urgent_released_cb_();
         }
         updated = true;

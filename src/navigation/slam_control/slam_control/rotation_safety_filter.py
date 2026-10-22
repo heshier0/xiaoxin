@@ -1,3 +1,4 @@
+import json
 import math
 import threading
 import time
@@ -7,11 +8,11 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Int16MultiArray, String
 
 
 class RotationSafetyFilter(Node):
-    """Allow safe in-place yaw commands that were stopped by front-only zones."""
+    """在最终速度出口执行硬件停车，并检查原地旋转扫掠。"""
 
     def __init__(self):
         super().__init__('rotation_safety_filter')
@@ -21,6 +22,10 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('output_cmd_topic', 'cmd_vel')
         self.declare_parameter('scan_topic', '/scan')
         self.declare_parameter('docking_bypass_topic', '/docking_collision_bypass')
+        self.declare_parameter('ultrasonic_timeout', 0.5)
+        self.declare_parameter('front_ultrasonic_stop_m', 0.30)
+        self.declare_parameter('rear_ultrasonic_stop_m', 0.15)
+        self.declare_parameter('use_depth_obstacles', False)
         self.declare_parameter('linear_epsilon', 0.012)
         self.declare_parameter('angular_epsilon', 0.03)
         self.declare_parameter('blocked_linear_epsilon', 0.01)
@@ -68,6 +73,7 @@ class RotationSafetyFilter(Node):
 
         self._lock = threading.Lock()
         self._last_raw_cmd = Twist()
+        self._last_raw_time = 0.0
         self._last_collision_cmd = None
         self._last_collision_time = 0.0
         self._last_scan = None
@@ -75,6 +81,19 @@ class RotationSafetyFilter(Node):
         self._last_release_log = 0.0
         self._last_block_log = 0.0
         self._docking_bypass = False
+        self._docking_state = 'IDLE'
+        self._docking_state_time = 0.0
+        self._alarm_values = {key: -1 for key in
+                              ('urgent_stop', 'front_collision', 'back_collision')}
+        self._ultrasonic = None
+        self._ultrasonic_time = 0.0
+        self.ultrasonic_timeout = float(self.get_parameter('ultrasonic_timeout').value)
+        self.front_ultrasonic_stop_m = float(self.get_parameter('front_ultrasonic_stop_m').value)
+        self.rear_ultrasonic_stop_m = float(self.get_parameter('rear_ultrasonic_stop_m').value)
+        self._last_requested_cmd = Twist()
+        self.use_depth_obstacles = bool(self.get_parameter('use_depth_obstacles').value)
+        self._depth_status = None
+        self._depth_status_time = 0.0
 
         raw_topic = self.get_parameter('raw_cmd_topic').value
         collision_topic = self.get_parameter('collision_cmd_topic').value
@@ -87,6 +106,11 @@ class RotationSafetyFilter(Node):
         self.create_subscription(Twist, collision_topic, self._collision_cmd_cb, 10)
         self.create_subscription(LaserScan, scan_topic, self._scan_cb, qos_profile_sensor_data)
         self.create_subscription(Bool, docking_bypass_topic, self._docking_bypass_cb, 10)
+        self.create_subscription(String, '/auto_dock/state', self._docking_state_cb, 10)
+        self.create_subscription(String, '/alarm_state', self._alarm_cb, 10)
+        self.create_subscription(Int16MultiArray, '/ultrasonic_ranges', self._ultrasonic_cb, 10)
+        self.create_subscription(String, '/depth_obstacle_filter/status', self._depth_status_cb, 10)
+        self.create_timer(0.05, self._safety_watchdog)
 
         self.get_logger().info(
             'rotation_safety_filter active: raw=%s collision=%s output=%s scan=%s docking_bypass=%s'
@@ -96,13 +120,21 @@ class RotationSafetyFilter(Node):
         now = time.monotonic()
         with self._lock:
             self._last_raw_cmd = msg
+            self._last_raw_time = now
             collision_cmd = self._last_collision_cmd
             collision_age = now - self._last_collision_time
             scan = self._last_scan
             scan_age = now - self._last_scan_time
             docking_bypass = self._docking_bypass
+            docking_state = self._docking_state
 
-        if collision_cmd is None or collision_age <= self.collision_cmd_timeout:
+        if collision_cmd is not None and collision_age <= self.collision_cmd_timeout:
+            return
+        if docking_bypass and docking_state in ('BACK_IN_CONTACT', 'CONTACT_CREEP'):
+            # collision_monitor 的持续停车输出会静默，接触阶段仍逐条校验新命令。
+            self._process_collision_cmd(msg, Twist(), scan, scan_age, docking_bypass)
+            return
+        if collision_cmd is None:
             return
         if not self._should_consider_release(msg, collision_cmd):
             return
@@ -113,12 +145,118 @@ class RotationSafetyFilter(Node):
             self._last_scan = msg
             self._last_scan_time = time.monotonic()
 
+    def _alarm_cb(self, msg):
+        try:
+            data = json.loads(msg.data)
+            values = {key: data.get(key, {}).get('value') for key in self._alarm_values}
+        except (TypeError, ValueError, AttributeError):
+            return
+        with self._lock:
+            for key, value in values.items():
+                # 分包中的未知字段不能解除已经触发的防撞或急停。
+                if value in (0, 1):
+                    self._alarm_values[key] = value
+        self._safety_watchdog()
+
+    def _ultrasonic_cb(self, msg):
+        with self._lock:
+            self._ultrasonic = tuple(msg.data)
+            self._ultrasonic_time = time.monotonic()
+        self._safety_watchdog()
+
+    def _depth_status_cb(self, msg):
+        try:
+            status = json.loads(msg.data)
+            if not isinstance(status, dict):
+                status = None
+        except (TypeError, ValueError):
+            status = None
+        with self._lock:
+            self._depth_status = status
+            self._depth_status_time = time.monotonic()
+
+    def _depth_allows_override(self):
+        if not self.use_depth_obstacles:
+            return True
+        with self._lock:
+            status = self._depth_status
+            age = time.monotonic() - self._depth_status_time
+        # 激光扫掠不能证明深度障碍安全，禁止旋转或对桩旁路覆盖深度停车。
+        return bool(status and age < 1.5 and status.get('healthy') is True and
+                    status.get('output_points') == 0)
+
+    def _hardware_stop_reason(self, cmd, now):
+        if any(value == 0 for value in self._alarm_values.values()):
+            return 'bumper or emergency stop active'
+        if not all(math.isfinite(v) for v in (cmd.linear.x, cmd.linear.y, cmd.angular.z)):
+            return 'nonfinite velocity command'
+        if abs(cmd.linear.x) < 1e-6 and abs(cmd.angular.z) < 1e-6:
+            return ''
+        if (self._ultrasonic is None or len(self._ultrasonic) < 5 or
+                now - self._ultrasonic_time > self.ultrasonic_timeout):
+            return 'ultrasonic unavailable or stale'
+        if (self._docking_bypass and self._docking_state in
+                ('BACK_IN_CONTACT', 'CONTACT_CREEP')):
+            if now - self._docking_state_time > 0.75:
+                return 'docking state stale'
+            if now - self._last_raw_time > self.collision_cmd_timeout:
+                return 'docking velocity stale'
+            if not self._is_docking_bypass_command(cmd):
+                return 'docking contact velocity out of bounds'
+            if not all(1 < self._ultrasonic[i] < 32767 for i in (1, 2, 3)):
+                return 'docking rear ranges unknown'
+            # 已确认并转身后的低速接触不能沿用普通后向 15 cm 停车距离。
+            return ''
+        if abs(cmd.linear.x) < 1e-6:
+            return ''
+        indices = (0, 4) if cmd.linear.x > 0 else (1, 2, 3)
+        ranges = [self._ultrasonic[i] / 1000.0 for i in indices
+                  if 1 < self._ultrasonic[i] < 32767]
+        threshold = (self.front_ultrasonic_stop_m if cmd.linear.x > 0
+                     else self.rear_ultrasonic_stop_m)
+        if not ranges:
+            # 现场会持续上报负量程；它不是障碍距离，也不能独立证明通路安全。
+            if (now - self._last_scan_time > self.scan_timeout or
+                    not self._scan_is_usable(self._last_scan)):
+                return 'ultrasonic ranges unknown and scan unavailable'
+        elif min(ranges) < threshold:
+            return 'ultrasonic obstacle'
+        return ''
+
+    def _publish_safe(self, cmd):
+        # 所有出口（包括对桩旁路、旋转放行）共用同一个最终停车判断。
+        with self._lock:
+            self._last_requested_cmd = cmd
+            reason = self._hardware_stop_reason(cmd, time.monotonic())
+        self._pub.publish(Twist() if reason else cmd)
+        if reason:
+            self._log_throttled('_last_block_log', 'Final motion stop: %s' % reason)
+
+    def _safety_watchdog(self):
+        with self._lock:
+            reason = self._hardware_stop_reason(self._last_requested_cmd, time.monotonic())
+        if reason:
+            # 传感器更新或超时立即停车，不等待上游再发速度，也不经过平滑器。
+            self._pub.publish(Twist())
+
     def _docking_bypass_cb(self, msg):
         with self._lock:
             previous = self._docking_bypass
             self._docking_bypass = bool(msg.data)
         if previous != bool(msg.data):
             self.get_logger().warn('docking_collision_bypass = %s' % str(bool(msg.data)).lower())
+
+    def _docking_state_cb(self, msg):
+        with self._lock:
+            leaving_contact = (self._docking_state in ('BACK_IN_CONTACT', 'CONTACT_CREEP')
+                               and msg.data not in ('BACK_IN_CONTACT', 'CONTACT_CREEP'))
+            self._docking_state = msg.data
+            self._docking_state_time = time.monotonic()
+            if leaving_contact:
+                self._last_requested_cmd = Twist()
+        if leaving_contact:
+            self._pub.publish(Twist())
+        self._safety_watchdog()
 
     def _collision_cmd_cb(self, collision_cmd):
         now = time.monotonic()
@@ -135,8 +273,9 @@ class RotationSafetyFilter(Node):
 
     def _process_collision_cmd(
             self, raw_cmd, collision_cmd, scan, scan_age, docking_bypass):
-        if docking_bypass and self._is_docking_bypass_command(raw_cmd):
-            self._pub.publish(raw_cmd)
+        if (docking_bypass and self._is_docking_bypass_command(raw_cmd) and
+                self._depth_allows_override()):
+            self._publish_safe(raw_cmd)
             self._log_throttled(
                 '_last_release_log',
                 'Released raw docking command under docking_collision_bypass: vx=%.3f wz=%.3f'
@@ -144,7 +283,11 @@ class RotationSafetyFilter(Node):
             return
 
         if not self._should_consider_release(raw_cmd, collision_cmd):
-            self._pub.publish(collision_cmd)
+            self._publish_safe(collision_cmd)
+            return
+
+        if not self._depth_allows_override():
+            self._publish_safe(collision_cmd)
             return
 
         if scan is None or scan_age > self.scan_timeout:
@@ -155,7 +298,7 @@ class RotationSafetyFilter(Node):
             released = Twist()
             released.angular.z = self._clamp(raw_cmd.angular.z, -self.max_released_angular_speed,
                                              self.max_released_angular_speed)
-            self._pub.publish(released)
+            self._publish_safe(released)
             self._log_throttled(
                 '_last_release_log',
                 'Released in-place yaw command %.3f rad/s after sweep check' % released.angular.z)
@@ -164,12 +307,12 @@ class RotationSafetyFilter(Node):
         self._publish_blocked(collision_cmd, 'rotation sweep occupied')
 
     def _is_docking_bypass_command(self, raw_cmd):
-        reverse_or_rotate = (
-            raw_cmd.linear.x <= self.linear_epsilon and
-            (abs(raw_cmd.linear.x) >= self.linear_epsilon or
-             abs(raw_cmd.angular.z) >= self.angular_epsilon)
-        )
-        return reverse_or_rotate and abs(raw_cmd.linear.y) <= self.linear_epsilon
+        now = time.monotonic()
+        return (self._docking_state in ('BACK_IN_CONTACT', 'CONTACT_CREEP') and
+                0.0 <= now - self._docking_state_time <= 0.75 and
+                0.0 <= now - self._last_raw_time <= self.collision_cmd_timeout and
+                -0.05 - 1e-9 <= raw_cmd.linear.x < 0.0 and
+                abs(raw_cmd.linear.y) <= 1e-6 and abs(raw_cmd.angular.z) <= 0.08 + 1e-9)
 
     def _should_consider_release(self, raw_cmd, collision_cmd):
         raw_linear = abs(raw_cmd.linear.x)
@@ -183,7 +326,15 @@ class RotationSafetyFilter(Node):
             self.angular_epsilon, raw_angular * self.blocked_angular_ratio)
         return collision_linear <= self.blocked_linear_epsilon and angular_was_blocked
 
+    def _scan_is_usable(self, scan):
+        return (scan is not None and len(scan.ranges) >= 100 and
+                abs(scan.angle_increment) * (len(scan.ranges) - 1) >= 6.0 and
+                sum(math.isfinite(r) and max(scan.range_min, self.min_valid_range) < r <= scan.range_max
+                    for r in scan.ranges) >= 100)
+
     def _rotation_sweep_is_safe(self, scan, angular_z):
+        if not self._scan_is_usable(scan):
+            return False
         total_angle = max(self.min_prediction_angle, abs(angular_z) * self.prediction_time)
         steps = max(1, int(math.ceil(total_angle / self.angle_step)))
         direction = 1.0 if angular_z >= 0.0 else -1.0
@@ -212,7 +363,7 @@ class RotationSafetyFilter(Node):
         return self.rear <= local_x <= self.front and abs(local_y) <= self.half_width
 
     def _publish_blocked(self, collision_cmd, reason):
-        self._pub.publish(collision_cmd)
+        self._publish_safe(collision_cmd)
         self._log_throttled('_last_block_log', 'Kept collision stop for yaw: %s' % reason)
 
     def _log_throttled(self, attr, text):

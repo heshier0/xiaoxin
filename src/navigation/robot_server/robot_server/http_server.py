@@ -68,7 +68,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261020-layered-recovery"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261021-clockwise-probe"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -445,6 +445,7 @@ class DockingClient:
     def __init__(self, node_name='docking_client'):
         self.node = Node(node_name)
         self.last_status = None
+        self._last_status_time = 0.0
         self._lock = threading.Lock()
 
         self.node.create_subscription(String, '/auto_dock/state', self._status_cb, 10)
@@ -455,6 +456,13 @@ class DockingClient:
     def _status_cb(self, msg: String):
         with self._lock:
             self.last_status = msg.data
+            self._last_status_time = time.monotonic()
+
+    def can_yield_motion(self):
+        """状态心跳新鲜且对桩已结束时，才允许导航重新接管。"""
+        with self._lock:
+            return (self.last_status in {'IDLE', 'FAILED', 'CHARGING'} and
+                    0.0 <= time.monotonic() - self._last_status_time <= 1.5)
 
     def get_status(self):
         with self._lock:
@@ -2316,7 +2324,8 @@ class NavigationServer:
         urgent_stop = data.get("urgent_stop", {}).get("value")
         if urgent_stop in (0, 1):
             self._bag_recorder.emergency(urgent_stop == 0)
-        if urgent_stop == 0:
+        if any(data.get(key, {}).get("value") == 0
+               for key in ("urgent_stop", "front_collision", "back_collision")):
             self.task_manager.emergency_stop()
         try:
             raw_value = int(data.get("charge_state", {}).get("value"))
@@ -4264,7 +4273,9 @@ class NavigationServer:
             return None
         if (
             max_age is not None and
-            time.monotonic() - received_at > max(0.0, float(max_age))
+            (not 0.0 <= time.monotonic() - received_at <= max(0.0, float(max_age)) or
+             not -0.05 <= time.time() - (
+                 msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9) <= float(max_age))
         ):
             return None
         return (
@@ -4838,6 +4849,7 @@ class NavigationServer:
                 'last_finished_at': navigation_status['last_finished_at'],
                 'recovery': self.task_manager.recovery_snapshot(),
                 'health': self.task_manager.health_snapshot(),
+                'continuation': self.task_manager.continuation_snapshot(),
                 'nav2_active': motion['nav_action_active'],
                 'cmd_vel_active': motion['cmd_vel_active'],
                 'authoritative': True,

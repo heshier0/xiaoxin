@@ -25,11 +25,8 @@ from std_srvs.srv import Empty
 #from rcl_interfaces.srv import GetParameters, SetParametersAtomically
 #from rclpy.parameter import Parameter
 
-from robot_server.http_server import NavigationServer, RobotState, logger
+from robot_server.http_server import NavigationServer, RobotState, NAVIGATION_BUILD_ID, logger
 from robot_server.localization_health import evaluate_amcl_freshness
-
-
-NAV_V2_BUILD_ID = "xiaoxin-nav-v2-20261020-layered-recovery"
 
 
 def _env_float(name, default):
@@ -146,7 +143,7 @@ class NavigationServerV2(NavigationServer):
         logger.info(
             'Navigation v2 build: %s; localization=AMCL; '
             'Cartographer=mapping-only; depth=shadow; recovery=task-manager-layered',
-            NAV_V2_BUILD_ID)
+            NAVIGATION_BUILD_ID)
 
     @staticmethod
     def _yaw_from_quaternion(q):

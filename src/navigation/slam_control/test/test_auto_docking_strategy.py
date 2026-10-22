@@ -104,13 +104,13 @@ def test_odom_approach_requires_recent_pose_in_lane():
         1.50, 0.01, 0.05, 0.65, 0.70, 0.12, 0.18) is None
 
 
-def test_odom_approach_turns_only_after_safe_progress_stalls():
+def test_odom_approach_detects_stall_independently_of_travel_distance():
     assert odom_approach_stall_action(
-        0.295, 0.295, 2.1, 0.01, 0.20, 2.0) == 'turn'
+        0.295, 0.295, 2.1, 0.01, 2.0) == 'blocked'
     assert odom_approach_stall_action(
-        0.05, 0.05, 2.1, 0.01, 0.20, 2.0) == 'fail'
+        0.05, 0.05, 2.1, 0.01, 2.0) == 'blocked'
     assert odom_approach_stall_action(
-        0.25, 0.23, 0.1, 0.01, 0.20, 2.0) == 'progress'
+        0.25, 0.23, 0.1, 0.01, 2.0) == 'progress'
 
 
 def test_ekf_predicts_marker_motion_from_wheel_odometry():
@@ -307,3 +307,183 @@ def pytest_approx(value):
     import pytest
 
     return pytest.approx(value, abs=1e-6)
+
+
+def marker_test_node(monkeypatch):
+    from slam_control.auto_docking_node import AutoDockingNode
+    now = [10.0]
+    monkeypatch.setattr('slam_control.auto_docking_node.time.monotonic', lambda: now[0])
+    node = object.__new__(AutoDockingNode)
+    node.state = DockingState.SEARCH_ARUCO
+    node.base_frame = 'base_link'
+    node.filter = RelativePoseEkf(0.0008, 0.0015, 0.0015, 0.004)
+    node.visual_hold_sec = 0.2
+    node.last_marker_stamp = 0
+    node.last_visual_time = float('-inf')
+    node.visual_lock_started = None
+    node.visual_lock_samples = 0
+    node.odom_angular = 0.0
+    node.get_clock = lambda: types.SimpleNamespace(
+        now=lambda: types.SimpleNamespace(nanoseconds=int(now[0] * 1e9)))
+    node._stop = lambda: None
+    node._transition = lambda state: setattr(node, 'state', state)
+    return node, now
+
+
+def marker_message(stamp, x=1.2, y=0.0):
+    nanoseconds = int(stamp * 1e9)
+    return types.SimpleNamespace(
+        header=types.SimpleNamespace(frame_id='base_link', stamp=types.SimpleNamespace(
+            sec=nanoseconds // 1_000_000_000, nanosec=nanoseconds % 1_000_000_000)),
+        pose=types.SimpleNamespace(
+            position=types.SimpleNamespace(x=x, y=y),
+            orientation=types.SimpleNamespace(x=0.0, y=-math.sqrt(0.5), z=0.0,
+                                              w=math.sqrt(0.5))))
+
+
+def test_marker_reacquisition_requires_stable_fresh_observations(monkeypatch):
+    node, now = marker_test_node(monkeypatch)
+    node._marker_cb(marker_message(now[0]))
+    assert node.state == DockingState.SEARCH_ARUCO
+    now[0] = 10.1
+    node._marker_cb(marker_message(now[0]))
+    assert node.state == DockingState.SEARCH_ARUCO
+    now[0] = 10.22
+    node._marker_cb(marker_message(now[0]))
+    assert node.state == DockingState.VISUAL_APPROACH
+
+
+def test_stale_duplicate_future_and_invalid_marker_do_not_refresh_lock(monkeypatch):
+    node, now = marker_test_node(monkeypatch)
+    for msg in (marker_message(9.0), marker_message(11.0),
+                marker_message(10.0, x=float('nan'))):
+        node._marker_cb(msg)
+    assert node.last_visual_time == float('-inf')
+    node._marker_cb(marker_message(10.0))
+    now[0] = 10.1
+    node._marker_cb(marker_message(10.0))
+    assert node.last_visual_time == 10.0
+    assert node.visual_lock_samples == 1
+
+
+def test_marker_lock_restarts_after_gap_jump_or_ongoing_rotation(monkeypatch):
+    for fault in ('gap', 'jump', 'rotating'):
+        node, now = marker_test_node(monkeypatch)
+        node._marker_cb(marker_message(now[0]))
+        now[0] = 10.1
+        node._marker_cb(marker_message(now[0]))
+        now[0] = 10.4 if fault == 'gap' else 10.22
+        if fault == 'rotating':
+            node.odom_angular = 0.2
+        node._marker_cb(marker_message(now[0], y=0.4 if fault == 'jump' else 0.0))
+        assert node.state == DockingState.SEARCH_ARUCO
+        assert node.visual_lock_samples == 1
+
+
+def test_search_stops_while_confirming_marker_but_resumes_after_loss(monkeypatch):
+    node, now = marker_test_node(monkeypatch)
+    node.state_started = 9.0
+    node.search_timeout_sec = 20.0
+    node.search_look_ahead_sec = 0.3
+    node.search_switch_time = 9.0
+    node.search_switch_sec = 1.6
+    node.search_direction = 1.0
+    node.search_angular_speed = 0.22
+    node.search_center_yaw = None
+    node._current_yaw = lambda: None
+    stopped, commands = [], []
+    node._stop = lambda: stopped.append(True)
+    node._publish_cmd = lambda **kw: commands.append(kw)
+    node._marker_cb(marker_message(now[0]))
+    node._handle_search()
+    assert stopped and not commands
+    now[0] = 10.4
+    node._handle_search()
+    assert len(commands) == 1
+
+
+def docking_pose_node():
+    from slam_control.auto_docking_node import AutoDockingNode
+    node = object.__new__(AutoDockingNode)
+    node.filter = RelativePoseEkf(0.0008, 0.0015, 0.0015, 0.004)
+    node.target_marker_x_m = 0.65
+    node.target_marker_y_m = 0.0
+    node.target_normal_yaw_rad = math.pi
+    node.turn_x_tol_m = 0.18
+    node.turn_y_tol_m = 0.12
+    node.turn_max_marker_x_m = 2.2
+    node.odom_approach_y_tol_m = 0.12
+    node.odom_approach_yaw_tol_rad = 0.18
+    node.blind_reverse_distance_m = 0.30
+    node.reverse_contact_extra_m = 0.18
+    node.max_reverse_distance_m = 1.20
+    return node
+
+
+def test_turn_geometry_rejects_unaligned_too_close_or_unreachable_dock():
+    node = docking_pose_node()
+    for pose in (None, (1.1, 0.2, math.pi), (1.1, 0.0, math.pi + 0.3),
+                 (0.40, 0.0, math.pi), (1.6, 0.0, math.pi),
+                 (float('nan'), 0.0, math.pi)):
+        node.filter.state = pose
+        assert not node._dock_turn_pose_is_safe()
+    node.filter.state = (1.08, 0.025, math.pi + 0.07)
+    assert node._dock_turn_pose_is_safe()
+
+
+def test_early_stop_uses_dock_pose_instead_of_twenty_cm_gate(monkeypatch):
+    import time
+    for offset, expected in ((0.025, 'turn'), (0.2, DockingState.FAILED)):
+        node = docking_pose_node()
+        node.filter.state = (1.08, offset, math.pi)
+        node.state_started = time.monotonic() - 5
+        node.odom_approach_target_yaw = 0.0
+        node.odom_approach_distance = 0.6
+        node.odom_approach_last_progress = 0.172
+        node.odom_approach_last_progress_time = time.monotonic() - 2.1
+        node.odom_approach_progress_epsilon_m = 0.01
+        node.odom_approach_stall_sec = 2.0
+        node._distance_from_motion_start = lambda: 0.172
+        node._stop = lambda: None
+        events = []
+        node._begin_turn = lambda _state: events.append('turn')
+        node._transition = lambda state: events.append(state)
+        node.get_logger = lambda: types.SimpleNamespace(info=lambda *_: None, error=lambda *_: None)
+        node._handle_odom_approach()
+        assert events == [expected]
+
+
+def test_charge_contact_stops_before_debounce_confirmation(monkeypatch):
+    node = docking_pose_node()
+    now = [10.0]
+    monkeypatch.setattr('slam_control.auto_docking_node.time.monotonic', lambda: now[0])
+    node.state = DockingState.BACK_IN_CONTACT
+    node.last_predict_time = 9.95
+    node._charging_active = lambda: True
+    node.charge_active_since = 9.9
+    node.charge_confirm_sec = 1.0
+    node._last_state_publish_time = 10.0
+    stops, states = [], []
+    node._stop = lambda: stops.append(True)
+    node._transition = lambda state: states.append(state)
+    node._control_loop()
+    assert stops == [True] and not states
+    now[0] = 11.0
+    node._control_loop()
+    assert states == [DockingState.CHARGING]
+
+
+def test_missing_odometry_prevents_final_contact_motion(monkeypatch):
+    node = docking_pose_node()
+    monkeypatch.setattr('slam_control.auto_docking_node.time.monotonic', lambda: 10.0)
+    node.state = DockingState.BACK_IN_CONTACT
+    node.state_started = 5.0
+    node.last_predict_time = 9.95
+    node.last_odom_time = 8.0
+    node._charging_active = lambda: False
+    stops, states = [], []
+    node._stop = lambda: stops.append(True)
+    node._transition = lambda state: states.append(state)
+    node.get_logger = lambda: types.SimpleNamespace(error=lambda *_: None)
+    node._control_loop()
+    assert stops and states == [DockingState.FAILED]

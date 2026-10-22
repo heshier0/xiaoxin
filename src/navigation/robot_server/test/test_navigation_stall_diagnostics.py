@@ -74,3 +74,20 @@ def test_alarm_adapter_forwards_only_valid_charge_contact():
         scope['_alarm_state_callback'](server, SimpleNamespace(
             data=json.dumps({'charge_state': {'value': value}})))
     assert calls == [True, False]
+
+
+def test_bumpers_interrupt_navigation_as_emergency_stop():
+    server_file = SOURCE.with_name('http_server.py')
+    tree = ast.parse(server_file.read_text(encoding='utf-8'))
+    function = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == '_alarm_state_callback')
+    interrupted = []
+    server = SimpleNamespace(
+        _bag_recorder=SimpleNamespace(emergency=lambda *_: None),
+        task_manager=SimpleNamespace(emergency_stop=lambda: interrupted.append(True)))
+    scope = {'json': json}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(server_file), 'exec'), scope)
+    for key in ('front_collision', 'back_collision', 'urgent_stop'):
+        scope['_alarm_state_callback'](server, SimpleNamespace(
+            data=json.dumps({key: {'value': 0}})))
+    assert len(interrupted) == 3

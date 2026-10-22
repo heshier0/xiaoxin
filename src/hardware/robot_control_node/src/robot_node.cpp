@@ -670,7 +670,7 @@ RobotNode::RobotNode() : Node("robot_controller") {
                     item["value"] = v;
                     if (v == 0) item["state"] = meaning0;
                     else if (v == 1) item["state"] = meaning1;
-                    else item["state"] = meaning1;
+                    else item["state"] = "unknown";
                     j[key] = item;
                 };
                 add_state("front_collision", st.front_collision, "blocked", "normal");

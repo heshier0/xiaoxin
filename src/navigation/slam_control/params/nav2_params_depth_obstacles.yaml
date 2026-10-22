@@ -227,8 +227,11 @@ local_costmap:
         plugin: "nav2_costmap_2d::ObstacleLayer"  # 障碍物层（由 VoxelLayer 改为 ObstacleLayer）
         enabled: True                      # 是否启用障碍物层
         footprint_clearing_enabled: True
+        # 倒装扫描在 z=0 附近保留数值容差，避免半侧回波被高度边界删除。
+        min_obstacle_height: -0.01
         observation_sources: scan          # 观测源名称列表
         scan:
+          min_obstacle_height: -0.01
           topic: /scan                     # 激光雷达话题
           max_obstacle_height: 2.0         # 障碍物最大高度（米）
           clearing: True                     # 是否用射线清除自由空间
@@ -247,9 +250,9 @@ local_costmap:
         footprint_clearing_enabled: True
         origin_z: 0.0
         z_resolution: 0.08
-        z_voxels: 12
+        z_voxels: 16
         max_obstacle_height: 1.2
-        mark_threshold: 2
+        mark_threshold: 0
         observation_sources: depth_points
         depth_points:
           topic: /depth_obstacles/points
@@ -293,8 +296,11 @@ global_costmap:
         plugin: "nav2_costmap_2d::ObstacleLayer"  # 动态障碍物层
         enabled: True                      # 是否启用
         footprint_clearing_enabled: True
+        # 倒装扫描在 z=0 附近保留数值容差，避免半侧回波被高度边界删除。
+        min_obstacle_height: -0.01
         observation_sources: scan          # 观测源
         scan:
+          min_obstacle_height: -0.01
           topic: /scan                     # 激光话题
           max_obstacle_height: 2.0         # 障碍物最大高度（米）
           clearing: True                     # 射线清除
@@ -429,43 +435,42 @@ collision_monitor:
     source_timeout: 0.8                    # 传感器数据超时（秒）
     base_shift_correction: True              # 是否根据 base 位移修正多边形
     stop_pub_timeout: 0.5                  # 停车指令发布超时（秒）
-    # 可选组合：["SlowdownFront", "StopFrontCenter", "StopNearWide"]
-    polygons: ["SlowdownFront", "StopNearWide", "StopFrontCenter"]  # 监控多边形列表（按顺序评估）
+    # 停车区覆盖含 padding 的完整车宽，侧前方障碍不能只减速。
+    polygons: ["StopFront", "SlowdownFront"]
+    StopFront:
+      type: "polygon"
+      points: [0.75, 0.353, 0.75, -0.353, 0.38, -0.353, 0.38, 0.353]
+      action_type: "stop"
+      max_points: 3
+      visualize: False
+      enabled: True
     SlowdownFront:
-      type: "polygon"                      # 区域类型：多边形
-      # 备选顶点： [0.95, 0.28, 0.95, -0.28, 0.26, -0.28, 0.26, 0.28]
-      points: [0.86, 0.24, 0.86, -0.24, 0.40, -0.24, 0.40, 0.24]  # 前方减速区顶点，起点略在 footprint 前沿外
-      action_type: "slowdown"              # 触发动作：减速
-      slowdown_ratio: 0.68                 # 减速比例（乘以原速度），避免被压得过慢
-      max_points: 3                        # 触发所需最少障碍点数，降低噪声误触发
-      visualize: False                      # 是否发布可视化
-      polygon_pub_topic: "collision_slowdown_polygon"  # 多边形可视化话题
-      enabled: True                        # 是否启用该区域
-    StopFrontCenter:
-      type: "polygon"                      # 区域类型
-      # 备选顶点： [0.66, 0.12, 0.66, -0.12, 0.46, -0.12, 0.46, 0.12]
-      points: [0.60, 0.12, 0.60, -0.12, 0.41, -0.12, 0.41, 0.12]  # 正前方急停区顶点，避免覆盖自身 footprint
-      action_type: "stop"                  # 触发动作：停车
-      max_points: 5                        # 触发所需最少障碍点数
-      visualize: False                      # 是否可视化
-      polygon_pub_topic: "collision_stop_center_polygon"  # 可视化话题
-      enabled: True                        # 是否启用
-    StopNearWide:
-      type: "polygon"                      # 区域类型
-      points: [0.56, 0.28, 0.56, -0.28, 0.40, -0.28, 0.40, 0.28]  # 近场宽减速区顶点，避免覆盖自身 footprint
-      action_type: "slowdown"              # 触发动作：减速
-      slowdown_ratio: 0.55                 # 减速比例，避免低速停滞
-      max_points: 2                        # 触发所需最少障碍点数
-      visualize: False                      # 是否可视化
-      polygon_pub_topic: "collision_stop_near_polygon"  # 可视化话题
-      enabled: True                        # 是否启用
-    observation_sources: ["scan"]          # 观测源列表
+      type: "polygon"
+      points: [1.10, 0.353, 1.10, -0.353, 0.75, -0.353, 0.75, 0.353]
+      action_type: "slowdown"
+      slowdown_ratio: 0.55
+      max_points: 3
+      visualize: False
+      enabled: True
+    observation_sources: ["scan", "depth_points"]
     scan:
-      type: "scan"                         # 观测类型：激光扫描
-      topic: "/scan"                       # 激光话题
-      enabled: True                        # 是否启用该观测源
+      type: "scan"
+      topic: "/scan"
+      enabled: True
+
+    # 深度数据同时进入平滑后的停车链，不能只写入代价地图。
+    depth_points:
+      type: "pointcloud"
+      topic: "/depth_obstacles/points"
+      min_height: 0.12
+      max_height: 1.20
+      enabled: True
 
 # 监听 /cmd_vel_nav，平滑后发布到 /cmd_vel
+rotation_safety_filter:
+  ros__parameters:
+    use_depth_obstacles: True
+
 velocity_smoother:
   ros__parameters:
     use_sim_time: False                    # 是否使用仿真时钟

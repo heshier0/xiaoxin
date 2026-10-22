@@ -83,16 +83,22 @@ def test_recording_uses_lossless_split_and_original_input_topics(recorder):
     instance, calls = recorder
     path = instance.start()
     command = calls[0]
-    for option, value in [('--compression-mode', 'file'), ('--compression-format', 'zstd'),
-                          ('--compression-threads', '1'), ('--max-bag-duration', '60'),
+    assert '--compression-mode' not in command
+    for option, value in [('--max-bag-duration', '60'),
                           ('--max-bag-size', '100000000')]:
         assert command[command.index(option) + 1] == value
-    for topic in ['/foot_state', '/wheel_odom', '/alarm_state', '/imu/data_nav',
+    for topic in ['/foot_state', '/wheel_odom', '/alarm_state', '/ultrasonic_ranges', '/imu/data_nav',
                   '/global_costmap/costmap_raw', '/local_costmap/costmap_raw']:
         assert topic in command
+    assert '/docking/marker_pose' in command
+    assert '/auto_dock/state' in command
+    assert '/docking/perception_status' in command
+    assert '/docking/status' not in command
     assert '/global_costmap/costmap' not in command
     assert not any(topic in command for topic in bag.RAW_DEPTH_TOPICS)
     qos = json.loads((Path(path).parent / 'qos_overrides.yaml').read_text())
+    assert qos['/cmd_vel']['durability'] == 'volatile'
+    assert qos['/cmd_vel']['reliability'] == 'best_effort'
     assert qos['/map']['durability'] == 'transient_local'
     assert qos['/tf_static']['durability'] == 'transient_local'
 
@@ -163,10 +169,9 @@ def test_normal_round_closes_on_new_contact_and_successful_return(recorder):
     assert 'dock_departed' in events and 'dock_contact' in events
 
 
-@pytest.mark.parametrize('old_charge', [True, False])
-def test_charge_before_start_is_not_this_round_contact(recorder, old_charge):
+def test_charge_before_start_is_not_this_round_contact(recorder):
     instance, _ = recorder
-    instance.charge(old_charge)
+    instance.charge(True)
     path = Path(instance.start())
     instance.charge(True)
     instance.result('SUCCEEDED', {'task_kind': 'RETURN_HOME'})
@@ -410,6 +415,24 @@ def test_config_snapshot_keeps_collecting_after_a_parameter_timeout(recorder, mo
     monkeypatch.setenv('AMENT_PREFIX_PATH', '')
     # 绕过 fixture 的空快照实现，直接验证独立模块的方法。
     bag.BagRecorder._snapshot(instance, session)
-    assert len(calls) == 8
+    assert len(calls) == 10
+    assert calls[-2][-1] == '/auto_docking_node'
+    assert calls[-1][-1] == '/aruco_detector'
     assert (session / 'config/sha256.json').exists()
     assert '超时' in (session / 'config/global_costmap_global_costmap.yaml').read_text()
+
+
+def test_manual_return_from_off_dock_closes_on_new_contact(recorder):
+    instance, _ = recorder
+    instance.charge(False)
+    path = Path(instance.start('go_home', {'task_kind': 'RETURN_HOME'}))
+    instance._tick()
+    assert not instance._departed
+    instance.charge(True)
+    instance._tick()
+    assert instance._process is not None
+    instance.result('SUCCEEDED', {'task_kind': 'RETURN_HOME'})
+    instance._tick()
+    manifest = json.loads((path.parent / 'recording.json').read_text())
+    assert manifest['reason'] == 'charge_contact'
+    assert not manifest['failed']

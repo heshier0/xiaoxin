@@ -64,8 +64,8 @@ def test_depth_voxel_layer_rejects_low_noise_and_clears_quickly():
         'depth_voxel_layer']
     source = depth['depth_points']
     assert depth['z_resolution'] == 0.08
-    assert depth['z_voxels'] == 12
-    assert depth['mark_threshold'] == 2
+    assert depth['z_voxels'] * depth['z_resolution'] >= depth['max_obstacle_height']
+    assert depth['mark_threshold'] == 0
     assert source['obstacle_min_range'] == 0.45
     assert source['obstacle_max_range'] == 2.2
     assert source['raytrace_max_range'] == 2.5
