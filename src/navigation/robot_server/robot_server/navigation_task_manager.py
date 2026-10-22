@@ -455,7 +455,8 @@ class NavigationTaskManager:
                                 yaw_error,
                                 accept_distance,
                                 server.single_final_yaw_tolerance)
-                            nav_result = self.TaskResult.FAILED
+                            nav_result = (self.TaskResult.CANCELED if finalize_result == self.TaskResult.CANCELED
+                                          else self.TaskResult.FAILED)
                 except Exception as e:
                     logger.warning("Post-success distance validation failed: %s", e)
                     self._set_navigation_failure('FINALIZE_ERROR', str(e))
@@ -945,6 +946,8 @@ class NavigationTaskManager:
         while True:
             if self._recovery_canceled():
                 return self.TaskResult.CANCELED, 'canceled'
+            if deadline is not None and time.monotonic() >= deadline:
+                return self.TaskResult.FAILED, 'recovery_budget_exhausted'
             healthy, reason = self._recovery_health()
             if not healthy:
                 self.navigator.cancelTask()
@@ -972,11 +975,12 @@ class NavigationTaskManager:
                 return self.TaskResult.FAILED, 'stalled'
             time.sleep(0.2)
 
-    def _wait_navigation_with_recovery(self, x, y, theta):
+    def _wait_navigation_with_recovery(self, x, y, theta, deadline=None, behavior_tree=None):
         """单点和队列共用顺时针探测、停车等待与重规划，不执行盲退。"""
-        result, cause = self._wait_navigation_attempt(None)
+        result, cause = self._wait_navigation_attempt(deadline)
         # 恢复预算从故障开始，不能因正常长距离行驶提前清图或旋转。
-        deadline = time.monotonic() + 180.0
+        recovery_deadline = time.monotonic() + 180.0
+        deadline = min(deadline, recovery_deadline) if deadline is not None else recovery_deadline
         health_retries = 0
         level = 0
         try:
@@ -1054,7 +1058,8 @@ class NavigationTaskManager:
                     cause = 'no_global_path'
                     continue
                 accepted = self._dispatch_nav2_action(
-                    lambda: self.navigator.goToPoseByPoint(x, y, theta))
+                    lambda: self.navigator.goToPoseByPoint(
+                        x, y, theta, **({'behavior_tree': behavior_tree} if behavior_tree else {})))
                 if accepted is None:
                     return self.TaskResult.CANCELED
                 if not accepted:
@@ -1172,9 +1177,10 @@ class NavigationTaskManager:
                 return nav_result
             if nav_result != self.TaskResult.SUCCEEDED:
                 logger.error("Go-home navigation failed: %s", nav_result)
-                self._go_home_failure = (
-                    "RETURN_HOME_NAVIGATION_FAILED",
-                    "Robot did not reach the docking approach pose.")
+                if getattr(self, '_go_home_failure', None) is None:
+                    self._go_home_failure = (
+                        "RETURN_HOME_NAVIGATION_FAILED",
+                        "Robot did not reach the docking approach pose.")
                 return nav_result
             if not server.docking_client:
                 logger.error("Docking client is unavailable after go-home navigation.")
@@ -1517,7 +1523,7 @@ class NavigationTaskManager:
         yaw_align_distance = max(float(accept_distance), float(yaw_align_distance))
 
         while time.time() < deadline:
-            if self._get_state() == self.RobotState.CANCELLING:
+            if self._recovery_canceled():
                 self._stop_direct_cmd()
                 return self.TaskResult.CANCELED
 
@@ -1615,14 +1621,17 @@ class NavigationTaskManager:
                     return self.TaskResult.CANCELED
                 if not accepted:
                     logger.warning("Single goal position-tighten goal rejected by Nav2")
+                    self._set_navigation_failure(
+                        'FINALIZE_NAVIGATION_FAILED', 'Precise XY navigation request rejected.')
                     return self.TaskResult.FAILED
-                nav_wait = self._wait_current_task_result(
+                nav_wait = self._wait_precision_navigation(
                     "single_goal_xy_finalize",
-                    timeout_sec=min(self.single_final_nav_wait_timeout,
-                                    max(0.0, deadline - time.time())),
-                    drift_recovery=True)
+                    target_x, target_y, target_theta, accept_distance, deadline)
                 if nav_wait == self.TaskResult.CANCELED:
                     return self.TaskResult.CANCELED
+                if nav_wait != self.TaskResult.SUCCEEDED:
+                    self._stop_direct_cmd()
+                    return self.TaskResult.FAILED
                 if nav_wait == self.TaskResult.SUCCEEDED:
                     x_check, y_check, theta_check = self.navigator.getCurrentPose()
                     dist_check = self._distance_xy(
@@ -1658,14 +1667,6 @@ class NavigationTaskManager:
                     logger.warning(
                         "Single goal Nav2 final-goal success is outside tolerance; "
                         "continuing finalize instead of accepting target pose.")
-                if nav_wait != self.TaskResult.SUCCEEDED:
-                    logger.warning(
-                        "Single goal XY tighten Nav2 finished with %s; re-measuring pose",
-                        nav_wait)
-                    self._set_navigation_failure(
-                        'FINALIZE_NAVIGATION_FAILED', 'Precise XY navigation failed.')
-                    self._stop_direct_cmd()
-                    return self.TaskResult.FAILED
                 time.sleep(0.15)
                 continue
 
@@ -1703,6 +1704,43 @@ class NavigationTaskManager:
             accept_distance,
             self.single_final_yaw_tolerance)
         self._stop_direct_cmd()
+        return self.TaskResult.FAILED
+
+    def _wait_precision_navigation(self, context, x, y, theta, tolerance, deadline):
+        """精修失败先核对实际位置，仍未到达时在剩余预算内复用导航恢复。"""
+        result = self._wait_current_task_result(
+            context, timeout_sec=min(self.single_final_nav_wait_timeout,
+                                     max(0.0, deadline - time.time())), drift_recovery=True)
+        if result == self.TaskResult.CANCELED or self._recovery_canceled():
+            return self.TaskResult.CANCELED
+        if result == self.TaskResult.SUCCEEDED:
+            return result
+        if not self._cancel_queue_nav_and_wait(context, timeout_sec=3.0):
+            self._set_navigation_failure('NAV2_CANCEL_TIMEOUT', 'Precise navigation action did not stop.')
+            return self.TaskResult.FAILED
+        self._stop_direct_cmd()
+        healthy, reason = self.server._check_navigation_pose_health(require_good=False)
+        if not healthy:
+            self._set_navigation_failure('FINALIZE_LOCALIZATION_UNAVAILABLE', reason)
+            return self.TaskResult.FAILED
+        px, py, yaw = self.navigator.getCurrentPose()
+        if not all(math.isfinite(v) for v in (px, py, yaw)):
+            self._set_navigation_failure('FINALIZE_LOCALIZATION_UNAVAILABLE', 'Nonfinite precise navigation pose.')
+            return self.TaskResult.FAILED
+        if self._distance_xy(px, py, x, y) <= tolerance:
+            # Nav2 失败不等于位置未到达；朝向仍由外层对齐并验证稳定保持。
+            return self.TaskResult.SUCCEEDED
+        if getattr(self.server, 'layered_recovery_enabled', False) and time.time() < deadline:
+            result = self._wait_navigation_with_recovery(
+                float(x), float(y), float(theta),
+                deadline=time.monotonic() + max(0.0, deadline - time.time()),
+                behavior_tree=self.precise_behavior_tree)
+            if result == self.TaskResult.CANCELED or self._recovery_canceled():
+                return self.TaskResult.CANCELED
+            if result == self.TaskResult.SUCCEEDED:
+                return result
+        if self._navigation_failure is None:
+            self._set_navigation_failure('FINALIZE_NAVIGATION_FAILED', 'Precise XY navigation failed.')
         return self.TaskResult.FAILED
 
     def _wait_current_task_result(self, context, timeout_sec=None, drift_recovery=True):
@@ -1928,21 +1966,23 @@ class NavigationTaskManager:
             "Go-home back-in docking yaw")
 
     def _ensure_nav2_idle(self, context, timeout_sec=3.0):
-        try:
-            self.navigator.cancelTask()
-        except Exception as e:
-            logger.warning("%s: cancelTask failed while entering direct docking: %s", context, e)
-        get_motion_snapshot = getattr(self.server, "_get_motion_snapshot", None)
-        if get_motion_snapshot is None:
-            return True
-        deadline = time.time() + max(0.0, float(timeout_sec))
-        while time.time() < deadline:
-            motion = get_motion_snapshot()
-            if not motion["motion_action_active"] and not motion["cmd_vel_active"]:
-                return True
-            time.sleep(0.1)
-        logger.warning("%s: Nav2/direct cmd still settling; continuing with docking takeover", context)
-        return True
+        stopped = self._cancel_queue_nav_and_wait(context, timeout_sec=timeout_sec)
+        self._stop_direct_cmd()
+        get_motion = getattr(self.server, '_get_motion_snapshot', None)
+        if stopped and callable(get_motion):
+            deadline = time.monotonic() + max(0.0, timeout_sec)
+            while time.monotonic() < deadline:
+                if self._recovery_canceled():
+                    return False
+                motion = get_motion()
+                if not motion['motion_action_active'] and not motion['cmd_vel_active']:
+                    break
+                time.sleep(0.1)
+            else:
+                stopped = False
+        if not stopped:
+            self._go_home_failure = ('NAV2_CANCEL_TIMEOUT', 'Previous navigation action did not stop.')
+        return stopped
 
     def _direct_drive_distance(
             self, distance, speed, label, completion_distance=None,
@@ -2445,7 +2485,8 @@ class NavigationTaskManager:
                 "Go-home enters front-camera docking zone: dist=%.3f <= %.3f",
                 dist_to_tag,
                 self.home_dock_direct_control_radius)
-            self._ensure_nav2_idle("go_home_direct_zone", timeout_sec=3.0)
+            if not self._ensure_nav2_idle("go_home_direct_zone", timeout_sec=3.0):
+                return self.TaskResult.CANCELED if self._recovery_canceled() else self.TaskResult.FAILED
             if self._align_front_camera_yaw(target_theta):
                 return self.TaskResult.SUCCEEDED
             logger.warning(
@@ -2515,7 +2556,8 @@ class NavigationTaskManager:
             else:
                 staging_reached = True
 
-            self._ensure_nav2_idle(f"go_home_virtual_approach_{attempt}_handoff", timeout_sec=3.0)
+            if not self._ensure_nav2_idle(f"go_home_virtual_approach_{attempt}_handoff", timeout_sec=3.0):
+                return self.TaskResult.CANCELED if self._recovery_canceled() else self.TaskResult.FAILED
             if self._align_front_camera_yaw(target_theta):
                 return self.TaskResult.SUCCEEDED
             if staging_reached:
@@ -3225,13 +3267,15 @@ class NavigationTaskManager:
                         "Queue segment %d/%d %s position-tighten goal rejected by Nav2",
                         idx, total, tag_label)
                     return self.TaskResult.FAILED
-                nav_wait = self._wait_current_task_result(
+                nav_wait = self._wait_precision_navigation(
                     f"queue_segment_{idx}_xy_finalize",
-                    timeout_sec=min(self.single_final_nav_wait_timeout,
-                                    max(0.0, deadline - time.time())),
-                    drift_recovery=True)
+                    target_x, target_y, target_theta,
+                    self.queue_segment_arrival_tolerance, deadline)
                 if nav_wait == self.TaskResult.CANCELED:
                     return self.TaskResult.CANCELED
+                if nav_wait != self.TaskResult.SUCCEEDED:
+                    self._stop_direct_cmd()
+                    return self.TaskResult.FAILED
                 x_check, y_check, _ = self.navigator.getCurrentPose()
                 dist_check = self._distance_xy(x_check, y_check, target_x, target_y)
                 xy_no_progress = (

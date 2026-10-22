@@ -127,8 +127,8 @@ class FakeServer:
         self.home_dock_final_timeout = 1.0
         self.home_dock_yaw_tolerance = 0.10
         self.home_dock_direct_align_timeout = 1.0
-        self.home_dock_direct_align_min_speed = 0.035
-        self.home_dock_direct_align_max_speed = 0.18
+        self.home_dock_direct_align_min_speed = 0.04
+        self.home_dock_direct_align_max_speed = 0.22
         self.home_dock_direct_control_radius = 1.20
         self.home_dock_direct_step = 0.025
         self.queue_departure_min_distance = 0.15
@@ -180,9 +180,9 @@ class FakeServer:
         self.queue_segment_final_timeout = 1.0
         self.queue_segment_final_stable_hold = 0.0
         self.queue_segment_xy_fail_tolerance = 0.80
-        self.queue_final_align_min_speed = 0.035
-        self.queue_final_align_max_speed = 0.16
-        self.queue_final_direct_yaw_gain = 0.35
+        self.queue_final_align_min_speed = 0.04
+        self.queue_final_align_max_speed = 0.20
+        self.queue_final_direct_yaw_gain = 0.42
         self.queue_final_align_expected_speed = 0.12
         self.queue_final_align_timeout_margin = 5.0
         self.queue_final_align_max_timeout = 24.0
@@ -209,9 +209,9 @@ class FakeServer:
         self.single_final_yaw_tolerance = 0.08
         self.single_final_refine_timeout = 1.0
         self.single_final_nav_wait_timeout = 0.5
-        self.single_final_align_min_speed = 0.02
-        self.single_final_align_max_speed = 0.08
-        self.single_final_direct_yaw_gain = 0.14
+        self.single_final_align_min_speed = 0.04
+        self.single_final_align_max_speed = 0.20
+        self.single_final_direct_yaw_gain = 0.42
         self.charge_signal_active = False
 
     def _check_navigation_pose_health(self, require_good=False):
@@ -1929,7 +1929,7 @@ def test_continuous_navigation_progress_is_not_cut_off_by_recovery_budget(monkey
     monkeypatch.setattr(manager, '_recovery_health', lambda **kw: (True, ''))
     manager.navigator.getCurrentPose = lambda: ((now['value'] - 100) * 0.2, 0, 0)
     manager.navigator.isTaskComplete = lambda: now['value'] >= 165
-    result, cause = manager._wait_navigation_attempt(110)
+    result, cause = manager._wait_navigation_attempt(None)
     assert result == TaskResult.SUCCEEDED and cause == 'nav2_result'
     assert now['value'] >= 165 and manager.navigator.cancel_count == 0
 
@@ -2305,3 +2305,134 @@ def test_clockwise_probe_requires_cancel_confirmation(monkeypatch):
     with pytest.raises(TimeoutError, match='did not stop'):
         manager._clockwise_recovery_scan(280)
     assert manager._navigation_failure[0] == 'NAV2_CANCEL_TIMEOUT'
+
+
+def test_precision_failed_action_remeasures_xy_then_aligns_yaw(monkeypatch):
+    manager = make_manager((0.144, 0, 1.318))
+    recovery_clock(monkeypatch)
+    manager.server.layered_recovery_enabled = True
+    aligned = []
+
+    def wait(*args, **kwargs):
+        manager.navigator.pose = (0.126, 0, 1.318)
+        return TaskResult.FAILED
+
+    def align(*args, **kwargs):
+        aligned.append(True)
+        manager.navigator.pose = (0.126, 0, 0.02)
+        return True
+
+    monkeypatch.setattr(manager, '_wait_current_task_result', wait)
+    monkeypatch.setattr(manager, '_direct_align_yaw', align)
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
+                        lambda *a, **kw: pytest.fail('位置已到达，不应再平移恢复'))
+    assert manager._finalize_single_goal_pose(0, 0, 0) == TaskResult.SUCCEEDED
+    assert aligned == [True]
+    assert manager.navigator.cancel_count >= 1
+
+
+@pytest.mark.parametrize('queue', [False, True])
+def test_precision_failure_uses_shared_recovery_with_precise_tree_and_remaining_budget(monkeypatch, queue):
+    manager = make_manager((0.2, 0, 0.3))
+    now = recovery_clock(monkeypatch)
+    manager.server.layered_recovery_enabled = True
+    manager.server.queue_segment_final_timeout = 20
+    manager.server.single_final_refine_timeout = 20
+    calls = []
+    monkeypatch.setattr(manager, '_wait_current_task_result', lambda *a, **kw: TaskResult.FAILED)
+
+    def recover(x, y, theta, **kwargs):
+        calls.append(kwargs)
+        assert 100 < kwargs['deadline'] <= 120
+        assert kwargs['behavior_tree'] == 'nav_precision.xml'
+        manager.navigator.pose = (0.04, 0, 0.02)
+        return TaskResult.SUCCEEDED
+
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery', recover)
+    result = (manager._finalize_queue_segment_pose_impl(1, 1, 0, 0, 0) if queue
+              else manager._finalize_single_goal_pose(0, 0, 0))
+    assert result == TaskResult.SUCCEEDED
+    assert len(calls) == 1
+    assert now['value'] < 120
+
+
+@pytest.mark.parametrize('fault', ['cancel', 'action_active', 'pose_unhealthy', 'pose_nan', 'expired'])
+def test_precision_never_recovers_before_safe_handoff_or_after_deadline(monkeypatch, fault):
+    manager = make_manager((0.2, 0, 0))
+    now = recovery_clock(monkeypatch)
+    manager.server.layered_recovery_enabled = True
+    monkeypatch.setattr(manager, '_wait_current_task_result', lambda *a, **kw: TaskResult.FAILED)
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
+                        lambda *a, **kw: pytest.fail('不满足交接条件时禁止重发目标'))
+    if fault == 'cancel':
+        manager._cancel_requested.set()
+    elif fault == 'action_active':
+        manager.navigator.isTaskComplete = lambda: False
+    elif fault == 'pose_unhealthy':
+        manager.server._check_navigation_pose_health = lambda **kw: (False, 'pose_stale')
+    elif fault == 'pose_nan':
+        manager.navigator.pose = (float('nan'), 0, 0)
+    result = manager._wait_precision_navigation(
+        'test', 0, 0, 0, 0.14, now['value'] if fault == 'expired' else now['value'] + 10)
+    assert result == (TaskResult.CANCELED if fault == 'cancel' else TaskResult.FAILED)
+
+
+def test_recovery_deadline_stops_even_continuous_motion(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    now = recovery_clock(monkeypatch)
+    manager.navigator.isTaskComplete = lambda: False
+    manager.navigator.getCurrentPose = lambda: ((now['value'] - 100) * 0.2, 0, 0)
+    monkeypatch.setattr(manager, '_recovery_health', lambda **kw: (True, ''))
+    assert manager._wait_navigation_attempt(101) == (TaskResult.FAILED, 'recovery_budget_exhausted')
+    assert now['value'] < 102
+
+
+def test_precision_recovery_redispatch_keeps_tree_and_deadline(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    prepare_recovery(manager, monkeypatch)
+    deadlines = []
+    results = iter([(TaskResult.FAILED, 'nav2_result'), (TaskResult.SUCCEEDED, 'nav2_result')])
+    monkeypatch.setattr(manager, '_wait_navigation_attempt',
+                        lambda deadline: deadlines.append(deadline) or next(results))
+    monkeypatch.setattr(manager, '_recovery_target_has_path', lambda *a: True)
+    assert manager._wait_navigation_with_recovery(
+        2, 0, 0, deadline=115, behavior_tree='nav_precision.xml') == TaskResult.SUCCEEDED
+    assert deadlines == [115, 115]
+    assert manager.navigator.goals[0][1] == {'behavior_tree': 'nav_precision.xml'}
+
+
+@pytest.mark.parametrize('fault', ['action', 'motion', 'cancel'])
+def test_docking_handoff_refuses_unsettled_navigation(monkeypatch, fault):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    if fault == 'action':
+        manager.navigator.isTaskComplete = lambda: False
+    if fault == 'motion':
+        manager.server._get_motion_snapshot = lambda: {'motion_action_active': True, 'cmd_vel_active': False}
+    if fault == 'cancel':
+        manager.server.state = RobotState.CANCELLING
+    manager.server.home_dock_approach_enabled = False
+    monkeypatch.setattr(manager, '_align_front_camera_yaw', lambda *a: pytest.fail('旧运动未结束不能对桩'))
+    assert manager._prepare_home_docking_pose({'x': 0, 'y': 0, 'theta': 0}) == (
+        TaskResult.CANCELED if fault == 'cancel' else TaskResult.FAILED)
+
+
+def test_precision_cancellation_is_preserved_by_task_runner(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    monkeypatch.setattr(manager, '_finalize_single_goal_pose', lambda *a, **kw: TaskResult.CANCELED)
+    manager.run_navigation_task('SINGLE', {'x': 0, 'y': 0, 'theta': 0})
+    assert manager.get_task_result()['status'] == 'CANCELED'
+
+
+def test_go_home_preserves_specific_handoff_failure(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+
+    def prepare(_):
+        manager._go_home_failure = ('NAV2_CANCEL_TIMEOUT', 'still running')
+        return TaskResult.FAILED
+
+    monkeypatch.setattr(manager, '_prepare_home_docking_pose', prepare)
+    assert manager._complete_go_home_docking({}) == TaskResult.FAILED
+    assert manager._go_home_failure[0] == 'NAV2_CANCEL_TIMEOUT'

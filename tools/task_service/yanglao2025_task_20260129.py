@@ -645,6 +645,8 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                           'remaining': skipped_points or [],
                           'phase': 'WAITING_HOME' if retryable else 'PROTECTED',
                           'retry_after': time.time() + 30.0, 'canceled_attempt': canceled_attempt})
+        logger.warning('返航等待状态=%s，原因=%s；下一次运动仍须通过实时门控',
+                       'WAITING_HOME' if retryable else 'PROTECTED', task_result.get('reason_code'))
         if task_id:
             update_task_state(task_id, 3 if cancel_event.is_set() else
                               1 if retryable else TASK_STATUS_FAILED, task_result)
@@ -994,10 +996,13 @@ def navigation_failure_recoverable(result):
         return code == 'PROCESS_RESTARTED'
     return result.get('status') == 'FAILED' and code in {
         'NAVIGATION_FAILED', 'RECOVERY_EXHAUSTED', 'PLANNER_TIMEOUT',
-        'FINALIZE_NO_PROGRESS', 'NAVIGATION_TIMEOUT', 'NAVIGATION_SERVICE_UNAVAILABLE',
+        'FINALIZE_NO_PROGRESS', 'FINALIZE_NAVIGATION_FAILED', 'FINALIZE_ERROR',
+        'NAVIGATION_TIMEOUT', 'NAVIGATION_SERVICE_UNAVAILABLE',
         'NAVIGATION_HEALTH_UNAVAILABLE', 'HEALTH_RECOVERY_EXHAUSTED',
         'SCAN_REFRESH_TIMEOUT', 'FINALIZE_LOCALIZATION_UNAVAILABLE',
-        'RETURN_HOME_NAVIGATION_FAILED', 'DOCK_ARUCO_SEARCH_TIMEOUT',
+        'RETURN_HOME_NAVIGATION_FAILED', 'RETURN_HOME_EXCEPTION', 'DOCK_ARUCO_SEARCH_TIMEOUT',
+        'DOCKING_TIMEOUT', 'DOCKING_FAILED', 'DOCKING_LOCALIZATION_FAILED',
+        'DOCKING_CLIENT_UNAVAILABLE', 'DOCKING_CANCEL_FAILED',
         'RETURN_HOME_REQUESTED', 'RETURN_HOME_TIMEOUT', 'COSTMAP_REFRESH_TIMEOUT',
         'RECOVERY_ERROR', 'NAV2_CANCEL_TIMEOUT', 'NAVIGATION_REQUEST_REJECTED',
         'robot_busy', 'localization_not_ready', 'startup_localization_pending', 'relocalization_pending',
@@ -1063,8 +1068,16 @@ def resume_interrupted_dispatch():
     """启动时已占住调度锁；核对遗留动作后提前回桩，避免重复执行业务动作。"""
     try:
         mission = dispatch_mission()
-        if not mission or mission.get('phase') == 'PROTECTED':
+        if not mission:
             return
+        if mission.get('phase') == 'PROTECTED':
+            state = query_robot_nav_state() or {}
+            result = state.get('task_result') or {}
+            # 升级后重核对旧分类，只有同一任务的已知瞬时故障可恢复返航。
+            if (not mission.get('task_id') or
+                    str(result.get('task_id')) != str(mission.get('task_id')) or
+                    not navigation_failure_recoverable(result)):
+                return
         if mission.get('phase') == 'INSPECTION' and not mission.get('remaining'):
             mission['remaining'] = ['PROCESS_RESTARTED']
         mission['phase'] = 'WAITING_HOME'
@@ -1086,6 +1099,12 @@ def resume_interrupted_dispatch():
         if ((result.get('status') == 'CANCELED' and not internal_cancel) or
                 result.get('reason_code') == 'EMERGENCY_STOP'):
             dispatch_mission(clear=True)
+            return
+        if (result.get('status') in {'FAILED', 'INTERRUPTED'} and
+                not navigation_failure_recoverable(result)):
+            mission['phase'] = 'PROTECTED'
+            dispatch_mission(mission)
+            logger.error('恢复任务保留保护状态，原因=%s', result.get('reason_code'))
             return
         logger.warning('恢复未完成任务的返航，核对旧动作且不重放点位动作')
         go_home_for_charging(mission['map'], task_id=mission.get('task_id'),
@@ -1413,6 +1432,8 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                             'RETURN_HOME_REQUESTED', 'NAVIGATION_TIMEOUT', 'NAVIGATION_SERVICE_UNAVAILABLE'}:
                         mission['canceled_attempt'] = attempt_id
                     dispatch_mission(mission)
+                    logger.warning('点位 %s 停止后续调度：原因=%s，检查点=%s',
+                                   point_name, task_result.get('reason_code'), mission['phase'])
                 if taskId:
                     update_task_state(taskId, 1 if navigation_failure_recoverable(task_result) else
                                       TASK_STATUS_FAILED, task_result)
