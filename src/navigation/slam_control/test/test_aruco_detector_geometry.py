@@ -130,7 +130,7 @@ def test_camera_pose_is_transformed_into_base_frame():
     assert np.allclose(translation, [1.5, 1.8, 4.0])
 
 
-def test_old_image_is_rejected_before_expensive_detection(monkeypatch):
+def test_legacy_detector_processes_image_without_new_age_gate(monkeypatch):
     from collections import Counter
     detector = object.__new__(ArucoDetector)
     detector.detection_enabled = True
@@ -138,15 +138,16 @@ def test_old_image_is_rejected_before_expensive_detection(monkeypatch):
     detector.camera_frame = 'camera'
     detector.frames_received = 0
     detector.rejections = Counter()
-    detector.get_clock = lambda: types.SimpleNamespace(
-        now=lambda: types.SimpleNamespace(nanoseconds=10_000_000_000))
-    detector.bridge = types.SimpleNamespace(
-        imgmsg_to_cv2=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError('旧图不应检测')))
-    msg = types.SimpleNamespace(header=types.SimpleNamespace(
-        stamp=types.SimpleNamespace(sec=9, nanosec=0)))
+    detector.get_clock = lambda: types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=10_000_000_000))
+    detector.bridge = types.SimpleNamespace(imgmsg_to_cv2=lambda *_a, **_k: np.zeros((8, 8, 3), dtype=np.uint8))
+    calls = []
+    detector._detect = lambda gray: calls.append(True) or ([], None)
+    msg = types.SimpleNamespace(header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=9, nanosec=0)))
     detector._image_cb(msg)
-    assert detector.frames_received == 1
-    assert detector.rejections['stale_image'] == 1
+    assert calls == [True]
+    assert detector.rejections['marker_missing'] == 1
+    assert detector.rejections['stale_image'] == 0
+
 
 
 def test_perception_status_exposes_input_acceptance_and_rejection_counts():

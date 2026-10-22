@@ -259,25 +259,23 @@ def test_confirmed_low_speed_contact_reaches_dock_inside_normal_rear_threshold()
         assert node._pub.messages[-1].angular.z == 0.02
 
 
-def test_search_approach_and_turn_do_not_receive_contact_exemption():
-    for phase in ('IDLE', 'SEARCH_ARUCO', 'VISUAL_APPROACH', 'ODOM_APPROACH',
-                  'TURN_TO_DOCK', 'FAILED', 'CHARGING'):
+def test_navigation_and_terminal_states_do_not_receive_docking_bypass():
+    for phase in ('IDLE', 'FAILED', 'CHARGING', 'LEAVE_CHARGER'):
         node = _contact_node()
         node._docking_state = phase
-        raw = Twist()
-        raw.linear.x = -0.025
+        raw = Twist();raw.linear.x = -0.025
         node._publish_safe(raw)
         assert node._pub.messages[-1].linear.x == 0.0
 
 
-def test_docking_rotation_still_checks_occupied_sweep():
-    node = _contact_node()
-    node._docking_state = 'TURN_TO_DOCK'
+
+def test_legacy_docking_rotation_bypasses_lidar_obstacle():
+    node = _contact_node();node._docking_state = 'TURN_TO_DOCK'
     node._last_scan.ranges = [0.1] * 720
-    raw = Twist()
-    raw.angular.z = 0.18
-    node._process_collision_cmd(raw, Twist(), node._last_scan, 0.0, True)
-    assert node._pub.messages[-1].angular.z == 0.0
+    raw = Twist();raw.angular.z = 0.18
+    node._process_collision_cmd(raw, Twist(), node._last_scan, 0, True)
+    assert node._pub.messages[-1].angular.z == 0.18
+
 
 
 def test_contact_exemption_cannot_override_any_hardware_stop():
@@ -290,25 +288,21 @@ def test_contact_exemption_cannot_override_any_hardware_stop():
         assert node._pub.messages[-1].linear.x == 0.0
 
 
-def test_contact_exemption_rejects_unknown_ranges_and_lost_heartbeats():
-    for fault in ('ultrasonic_stale', 'state_stale', 'command_stale', 'range_unknown'):
+def test_docking_bypasses_ranges_but_requires_live_state_and_command():
+    for fault in ('ultrasonic_stale', 'range_unknown', 'state_stale', 'command_stale'):
         node = _contact_node()
-        if fault == 'ultrasonic_stale':
-            node._ultrasonic_time -= 1.0
-        elif fault == 'state_stale':
-            node._docking_state_time -= 1.0
-        elif fault == 'command_stale':
-            node._last_raw_time -= 1.0
-        else:
-            node._ultrasonic = (-3, 284, -3, 122, -3)
-        raw = Twist()
-        raw.linear.x = -0.025
+        if fault == 'ultrasonic_stale':node._ultrasonic_time -= 1.0
+        elif fault == 'range_unknown':node._ultrasonic = (-3,) * 5
+        elif fault == 'state_stale':node._docking_state_time -= 1.0
+        else:node._last_raw_time -= 1.0
+        raw = Twist();raw.linear.x = -0.025
         node._publish_safe(raw)
-        assert node._pub.messages[-1].linear.x == 0.0
+        assert node._pub.messages[-1].linear.x == (-0.025 if fault in ('ultrasonic_stale','range_unknown') else 0.0)
+
 
 
 def test_contact_watchdog_stops_after_controller_or_command_disappears():
-    for attribute in ('_docking_state_time', '_last_raw_time', '_ultrasonic_time'):
+    for attribute in ('_docking_state_time', '_last_raw_time'):
         node = _contact_node()
         raw = Twist()
         raw.linear.x = -0.025
@@ -356,12 +350,38 @@ def test_contact_checks_fresh_commands_when_collision_output_is_silent():
         assert node._pub.messages[-1].linear.x == 0.0
 
 
-def test_contact_cannot_override_depth_block():
-    node = _contact_node()
-    node.use_depth_obstacles = True
-    node._depth_status = {'healthy': True, 'output_points': 4}
-    node._depth_status_time = time.monotonic()
-    raw = Twist()
-    raw.linear.x = -0.025
+def test_legacy_docking_bypasses_depth_obstacle_but_navigation_does_not():
+    node = _contact_node();node.use_depth_obstacles = True
+    node._depth_status = {'healthy': True, 'output_points': 4};node._depth_status_time = time.monotonic()
+    raw = Twist();raw.linear.x = -0.025
+    node._process_collision_cmd(raw, Twist(), None, 0, True)
+    assert node._pub.messages[-1].linear.x == -0.025
+
+
+
+def test_legacy_docking_forward_approach_bypasses_front_obstacle():
+    node = _contact_node();node._docking_state = 'VISUAL_APPROACH'
+    node._ultrasonic = (50, 50, 50, 50, 50)
+    raw = Twist();raw.linear.x = 0.1
+    node._process_collision_cmd(raw, Twist(), None, 0, True)
+    assert node._pub.messages[-1].linear.x == 0.1
+    node._alarm_values['front_collision'] = 0
     node._process_collision_cmd(raw, Twist(), None, 0, True)
     assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_legacy_bypass_covers_only_live_bounded_docking_phases():
+    for phase, vx, wz in [('SEARCH_ARUCO', 0, 0.22), ('VISUAL_APPROACH', 0.1, 0.18),
+                          ('ODOM_APPROACH', 0.035, 0), ('TURN_TO_DOCK', 0, 0.28),
+                          ('BACK_IN_CONTACT', -0.05, 0), ('CONTACT_CREEP', -0.025, 0),
+                          ('RETRY_FORWARD', 0.1, 0), ('TURN_TO_MARKER', 0, -0.28)]:
+        node = _contact_node();node._docking_state = phase
+        node._last_scan = None;node._ultrasonic = (50,) * 5
+        raw = Twist();raw.linear.x = vx;raw.angular.z = wz
+        node._raw_cmd_cb(raw)
+        assert node._pub.messages[-1].linear.x == vx
+        assert node._pub.messages[-1].angular.z == wz
+        node._docking_bypass = False
+        node._process_collision_cmd(raw, Twist(), None, 0, False)
+        assert node._pub.messages[-1].linear.x == 0.0
+        assert node._pub.messages[-1].angular.z == 0.0

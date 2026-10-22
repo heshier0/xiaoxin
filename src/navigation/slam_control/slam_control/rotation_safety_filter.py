@@ -12,7 +12,12 @@ from std_msgs.msg import Bool, Int16MultiArray, String
 
 
 class RotationSafetyFilter(Node):
-    """在最终速度出口执行硬件停车，并检查原地旋转扫掠。"""
+    """普通导航维持避障，对桩低速动作按旧流程旁路导航障碍检查。"""
+
+    DOCKING_MOTION_STATES = frozenset({
+        'SEARCH_ARUCO', 'VISUAL_APPROACH', 'ODOM_APPROACH', 'TURN_TO_DOCK',
+        'BACK_IN_CONTACT', 'CONTACT_CREEP', 'RETRY_FORWARD', 'TURN_TO_MARKER',
+    })
 
     def __init__(self):
         super().__init__('rotation_safety_filter')
@@ -128,11 +133,11 @@ class RotationSafetyFilter(Node):
             docking_bypass = self._docking_bypass
             docking_state = self._docking_state
 
-        if collision_cmd is not None and collision_age <= self.collision_cmd_timeout:
-            return
-        if docking_bypass and docking_state in ('BACK_IN_CONTACT', 'CONTACT_CREEP'):
-            # collision_monitor 的持续停车输出会静默，接触阶段仍逐条校验新命令。
+        if docking_bypass and docking_state in self.DOCKING_MOTION_STATES:
+            # 对桩期间由旧流程控制接近、转身和接触，不等待碰撞监控持续输出。
             self._process_collision_cmd(msg, Twist(), scan, scan_age, docking_bypass)
+            return
+        if collision_cmd is not None and collision_age <= self.collision_cmd_timeout:
             return
         if collision_cmd is None:
             return
@@ -192,21 +197,18 @@ class RotationSafetyFilter(Node):
             return 'nonfinite velocity command'
         if abs(cmd.linear.x) < 1e-6 and abs(cmd.angular.z) < 1e-6:
             return ''
+        if self._docking_bypass and self._docking_state in self.DOCKING_MOTION_STATES:
+            if not 0.0 <= now - self._docking_state_time <= 0.75:
+                return 'docking state stale'
+            if not 0.0 <= now - self._last_raw_time <= self.collision_cmd_timeout:
+                return 'docking velocity stale'
+            if not self._is_docking_bypass_command(cmd):
+                return 'docking velocity out of bounds'
+            # 仅对桩阶段旁路近障碍；急停和防撞条已在所有出口之前检查。
+            return ''
         if (self._ultrasonic is None or len(self._ultrasonic) < 5 or
                 now - self._ultrasonic_time > self.ultrasonic_timeout):
             return 'ultrasonic unavailable or stale'
-        if (self._docking_bypass and self._docking_state in
-                ('BACK_IN_CONTACT', 'CONTACT_CREEP')):
-            if now - self._docking_state_time > 0.75:
-                return 'docking state stale'
-            if now - self._last_raw_time > self.collision_cmd_timeout:
-                return 'docking velocity stale'
-            if not self._is_docking_bypass_command(cmd):
-                return 'docking contact velocity out of bounds'
-            if not all(1 < self._ultrasonic[i] < 32767 for i in (1, 2, 3)):
-                return 'docking rear ranges unknown'
-            # 已确认并转身后的低速接触不能沿用普通后向 15 cm 停车距离。
-            return ''
         if abs(cmd.linear.x) < 1e-6:
             return ''
         indices = (0, 4) if cmd.linear.x > 0 else (1, 2, 3)
@@ -248,8 +250,8 @@ class RotationSafetyFilter(Node):
 
     def _docking_state_cb(self, msg):
         with self._lock:
-            leaving_contact = (self._docking_state in ('BACK_IN_CONTACT', 'CONTACT_CREEP')
-                               and msg.data not in ('BACK_IN_CONTACT', 'CONTACT_CREEP'))
+            leaving_contact = (self._docking_state in self.DOCKING_MOTION_STATES
+                               and msg.data not in self.DOCKING_MOTION_STATES)
             self._docking_state = msg.data
             self._docking_state_time = time.monotonic()
             if leaving_contact:
@@ -273,8 +275,7 @@ class RotationSafetyFilter(Node):
 
     def _process_collision_cmd(
             self, raw_cmd, collision_cmd, scan, scan_age, docking_bypass):
-        if (docking_bypass and self._is_docking_bypass_command(raw_cmd) and
-                self._depth_allows_override()):
+        if docking_bypass and self._is_docking_bypass_command(raw_cmd):
             self._publish_safe(raw_cmd)
             self._log_throttled(
                 '_last_release_log',
@@ -307,12 +308,20 @@ class RotationSafetyFilter(Node):
         self._publish_blocked(collision_cmd, 'rotation sweep occupied')
 
     def _is_docking_bypass_command(self, raw_cmd):
+        """旁路仅限状态与命令均新鲜的对桩低速动作。"""
         now = time.monotonic()
-        return (self._docking_state in ('BACK_IN_CONTACT', 'CONTACT_CREEP') and
-                0.0 <= now - self._docking_state_time <= 0.75 and
-                0.0 <= now - self._last_raw_time <= self.collision_cmd_timeout and
-                -0.05 - 1e-9 <= raw_cmd.linear.x < 0.0 and
-                abs(raw_cmd.linear.y) <= 1e-6 and abs(raw_cmd.angular.z) <= 0.08 + 1e-9)
+        if (self._docking_state not in self.DOCKING_MOTION_STATES or
+                not 0.0 <= now - self._docking_state_time <= 0.75 or
+                not 0.0 <= now - self._last_raw_time <= self.collision_cmd_timeout or
+                not all(math.isfinite(v) for v in (raw_cmd.linear.x, raw_cmd.linear.y, raw_cmd.angular.z)) or
+                abs(raw_cmd.linear.y) > 1e-6):
+            return False
+        vx, wz = raw_cmd.linear.x, abs(raw_cmd.angular.z)
+        if self._docking_state in ('SEARCH_ARUCO', 'TURN_TO_DOCK', 'TURN_TO_MARKER'):
+            return abs(vx) <= 1e-6 and wz <= 0.28 + 1e-9
+        if self._docking_state in ('BACK_IN_CONTACT', 'CONTACT_CREEP'):
+            return -0.05 - 1e-9 <= vx <= 0.0 and wz <= 0.08 + 1e-9
+        return -0.04 - 1e-9 <= vx <= 0.10 + 1e-9 and wz <= 0.28 + 1e-9
 
     def _should_consider_release(self, raw_cmd, collision_cmd):
         raw_linear = abs(raw_cmd.linear.x)

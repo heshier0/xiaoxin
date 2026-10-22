@@ -1163,66 +1163,13 @@ class NavigationTaskManager:
                 'Charging succeeded, but post-dock localization hook failed: %s', error)
 
     def _complete_go_home_docking(self, pose):
-        """视觉搜索失败后重新接近，所有尝试共用已有的返航时间预算。"""
-        deadline = time.monotonic() + self.home_dock_final_timeout
-        attempts = min(2, max(0, int(self.home_dock_approach_retries))) + 1
-        for attempt in range(attempts):
-            if self._recovery_canceled():
-                return self.TaskResult.CANCELED
-            if time.monotonic() >= deadline:
-                self._go_home_failure = ('DOCKING_TIMEOUT', 'Go-home recovery budget exhausted.')
-                return self.TaskResult.FAILED
-            self._go_home_failure = None
-            result = self._attempt_go_home_docking(pose, deadline)
-            if (result != self.TaskResult.FAILED or not self._go_home_failure or
-                    self._go_home_failure[0] != 'DOCK_ARUCO_SEARCH_TIMEOUT' or
-                    attempt + 1 >= attempts):
-                return result
-            # 服务确认停止后才允许 Nav2 接管，不直接盲退。
-            if not self.server.docking_client.cancel_docking():
-                self._go_home_failure = ('DOCKING_CANCEL_FAILED', 'Docking controller did not stop.')
-                return self.TaskResult.FAILED
-            self._stop_direct_cmd()
-            previous = self._get_latest_odom_pose(max_age=0.35)
-            stable_since = None
-            stop_deadline = min(deadline, time.monotonic() + 3.0)
-            while time.monotonic() < stop_deadline:
-                if self._recovery_canceled():
-                    return self.TaskResult.CANCELED
-                self._stop_direct_cmd()
-                current = self._get_latest_odom_pose(max_age=0.35)
-                if (previous is not None and current is not None and
-                        math.hypot(current[0] - previous[0], current[1] - previous[1]) <= 0.003 and
-                        abs(self._normalize_angle(current[2] - previous[2])) <= 0.01):
-                    if stable_since is None:
-                        stable_since = time.monotonic()
-                    elif time.monotonic() - stable_since >= 0.3:
-                        break
-                else:
-                    stable_since = None
-                previous = current
-                time.sleep(0.05)
-            else:
-                self._go_home_failure = ('DOCKING_STOP_TIMEOUT', 'Odometry did not confirm docking stopped.')
-                return self.TaskResult.FAILED
-            healthy, reason = self._recovery_health()
-            if not healthy:
-                self._go_home_failure = ('DOCKING_LOCALIZATION_FAILED', reason)
-                return self.TaskResult.FAILED
-            self.server._set_state(self.RobotState.NAVIGATING)
-            logger.warning('对桩搜索失败，重新导航到接近点：%d/%d', attempt + 1, attempts - 1)
-        return self.TaskResult.FAILED
-
-    def _attempt_go_home_docking(self, pose, deadline):
+        """旧版返航：先到桩前，再独立计时完成视觉对齐与倒车接触。"""
         server = self.server
         local_frame_held = False
         try:
-            nav_result = self._prepare_home_docking_pose(pose, deadline=deadline)
+            nav_result = self._prepare_home_docking_pose(pose)
             if nav_result == self.TaskResult.CANCELED:
                 return nav_result
-            if time.monotonic() >= deadline:
-                self._go_home_failure = ('DOCKING_TIMEOUT', 'Go-home recovery budget exhausted.')
-                return self.TaskResult.FAILED
             if nav_result != self.TaskResult.SUCCEEDED:
                 logger.error("Go-home navigation failed: %s", nav_result)
                 self._go_home_failure = (
@@ -1252,6 +1199,7 @@ class NavigationTaskManager:
                     "Docking controller rejected the start request.")
                 return self.TaskResult.FAILED
 
+            t0 = time.monotonic()
             docking_started = False
             last_docking_status = None
             stale_charging_logged = False
@@ -1261,9 +1209,8 @@ class NavigationTaskManager:
                 "BACK_IN_CONTACT", "CONTACT_CREEP", "RETRY_FORWARD",
                 "TURN_TO_MARKER",
             }
-            while time.monotonic() < deadline:
+            while time.monotonic() - t0 < self.home_dock_final_timeout:
                 if self._cancel_requested.is_set():
-                    server.docking_client.cancel_docking()
                     return self.TaskResult.CANCELED
                 docking_status = server.docking_client.get_status()
                 if docking_status in active_states:
@@ -1300,9 +1247,18 @@ class NavigationTaskManager:
                 "Docking did not confirm charging before the timeout.")
             return self.TaskResult.FAILED
         finally:
-            if local_frame_held:
-                server._end_docking_localization()
-            server._set_docking_collision_bypass(False, "go_home_finished")
+            try:
+                if server._get_state() == self.RobotState.DOCKING and server.docking_client:
+                    if not server.docking_client.cancel_docking():
+                        self._go_home_failure = ('DOCKING_CANCEL_FAILED', 'Docking controller did not stop.')
+                self._stop_direct_cmd()
+                if local_frame_held:
+                    server._end_docking_localization()
+            finally:
+                server._set_docking_collision_bypass(False, "go_home_finished")
+
+
+
 
     def _prepare_queue_waypoints(self, queue_request):
         if isinstance(queue_request, dict):
@@ -2460,12 +2416,8 @@ class NavigationTaskManager:
         accept = float(getattr(self, 'home_dock_staging_accept_distance', 0.45))
         return self._distance_xy(current_x, current_y, approach_x, approach_y) <= accept
 
-    def _align_front_camera_yaw(self, target_theta, deadline=None):
+    def _align_front_camera_yaw(self, target_theta):
         timeout_sec = self._go_home_camera_yaw_timeout(target_theta)
-        if deadline is not None:
-            timeout_sec = min(timeout_sec, deadline - time.monotonic())
-            if timeout_sec <= 0:
-                return False
         max_speed = max(0.24, float(self.home_dock_direct_align_max_speed))
         self.server._set_docking_collision_bypass(True, "go_home_camera_yaw")
         try:
@@ -2479,7 +2431,7 @@ class NavigationTaskManager:
         finally:
             self.server._set_docking_collision_bypass(False, "go_home_camera_yaw_done")
 
-    def _prepare_home_docking_pose(self, pose, deadline=None):
+    def _prepare_home_docking_pose(self, pose):
         target_x = float(pose['x'])
         target_y = float(pose['y'])
         target_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
@@ -2494,15 +2446,13 @@ class NavigationTaskManager:
                 dist_to_tag,
                 self.home_dock_direct_control_radius)
             self._ensure_nav2_idle("go_home_direct_zone", timeout_sec=3.0)
-            if self._align_front_camera_yaw(target_theta, deadline):
+            if self._align_front_camera_yaw(target_theta):
                 return self.TaskResult.SUCCEEDED
             logger.warning(
                 "Front-camera yaw alignment failed in charger zone; continuing to ArUco search")
             return self.TaskResult.SUCCEEDED
 
         for attempt in range(1, attempts + 1):
-            if deadline is not None and time.monotonic() >= deadline:
-                return self.TaskResult.FAILED
             if self._get_state() == self.RobotState.CANCELLING:
                 self.navigator.cancelTask()
                 return self.TaskResult.CANCELED
@@ -2513,9 +2463,6 @@ class NavigationTaskManager:
                     approach_x, approach_y, approach_theta)
                 approach_heading_timeout = self._go_home_approach_heading_timeout(
                     approach_nav_yaw)
-                if deadline is not None:
-                    approach_heading_timeout = min(
-                        approach_heading_timeout, max(0.0, deadline - time.monotonic()))
                 if not self._direct_align_yaw(
                         approach_nav_yaw,
                         self.home_dock_yaw_tolerance,
@@ -2535,8 +2482,6 @@ class NavigationTaskManager:
                     approach_x, approach_y, approach_theta,
                     approach_nav_yaw,
                     target_x, target_y, target_theta)
-                if deadline is not None and time.monotonic() >= deadline:
-                    return self.TaskResult.FAILED
                 accepted = self._dispatch_nav2_action(
                     lambda: self.navigator.goToPoseByPoint(
                         approach_x, approach_y, approach_nav_yaw,
@@ -2547,8 +2492,6 @@ class NavigationTaskManager:
                     logger.error("Go-home virtual approach goal was rejected by Nav2.")
                     return self.TaskResult.FAILED
                 nav_timeout = self._go_home_approach_nav_timeout(approach_x, approach_y)
-                if deadline is not None:
-                    nav_timeout = min(nav_timeout, max(0.0, deadline - time.monotonic()))
                 approach_result = self._wait_current_task_result(
                     f"go_home_virtual_approach_{attempt}",
                     timeout_sec=nav_timeout)
@@ -2573,7 +2516,7 @@ class NavigationTaskManager:
                 staging_reached = True
 
             self._ensure_nav2_idle(f"go_home_virtual_approach_{attempt}_handoff", timeout_sec=3.0)
-            if self._align_front_camera_yaw(target_theta, deadline):
+            if self._align_front_camera_yaw(target_theta):
                 return self.TaskResult.SUCCEEDED
             if staging_reached:
                 logger.warning(

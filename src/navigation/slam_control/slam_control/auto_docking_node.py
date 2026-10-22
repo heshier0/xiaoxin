@@ -369,9 +369,6 @@ class AutoDockingNode(Node):
         self.last_predict_time = time.monotonic()
         self.last_visual_time = float('-inf')
         self.last_odom_time = float('-inf')
-        self.last_marker_stamp = 0
-        self.visual_lock_started = None
-        self.visual_lock_samples = 0
         self.aligned_since = None
         self.turn_target_yaw = None
         self.turn_aligned_since = None
@@ -426,7 +423,10 @@ class AutoDockingNode(Node):
             % (str(bool(self.calibration_confirmed)).lower(), self.cmd_vel_topic))
 
     def _marker_cb(self, msg):
+        # 恢复旧版单帧接近；非对桩阶段不消费迟到的标记消息。
         if self.state not in (DockingState.SEARCH_ARUCO, DockingState.VISUAL_APPROACH):
+            return
+        if not all(math.isfinite(v) for v in (msg.pose.position.x, msg.pose.position.y)) or msg.pose.position.x <= 0:
             return
         if msg.header.frame_id and msg.header.frame_id != str(self.base_frame):
             self.get_logger().warning(
@@ -437,34 +437,12 @@ class AutoDockingNode(Node):
             normal_yaw = marker_normal_yaw(msg.pose.orientation)
         except ValueError:
             return
-        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
-        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
-        measurement = (msg.pose.position.x, msg.pose.position.y, normal_yaw)
-        # 新鲜度按图像采样时间判断，积压帧和重复帧不能延长视觉锁定。
-        if (stamp <= self.last_marker_stamp or not 0.0 <= age <= float(self.visual_hold_sec)
-                or not all(math.isfinite(v) for v in measurement) or measurement[0] <= 0):
+        if not math.isfinite(normal_yaw):
             return
-        now = time.monotonic()
+        self.filter.update((msg.pose.position.x, msg.pose.position.y, normal_yaw))
+        self.last_visual_time = time.monotonic()
         if self.state == DockingState.SEARCH_ARUCO:
-            continuous = now - self.last_visual_time <= float(self.visual_hold_sec)
-            if self.filter.state is not None:
-                continuous &= (
-                    math.hypot(measurement[0] - self.filter.state[0],
-                               measurement[1] - self.filter.state[1]) <= 0.15 and
-                    abs(normalize_angle(measurement[2] - self.filter.state[2])) <= 0.25)
-            if not continuous or abs(self.odom_angular) > 0.05:
-                self.visual_lock_started = now
-                self.visual_lock_samples = 0
-                self.filter.reset()
-            self.visual_lock_samples += 1
-            self._stop()
-        self.filter.update(measurement)
-        self.last_visual_time = now
-        self.last_marker_stamp = stamp
-        if self.state == DockingState.SEARCH_ARUCO:
-            if (self.visual_lock_samples >= 3 and signal_stable_since(
-                    self.visual_lock_started, now, float(self.visual_hold_sec))):
-                self._transition(DockingState.VISUAL_APPROACH)
+            self._transition(DockingState.VISUAL_APPROACH)
 
     def _odom_cb(self, msg):
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
@@ -584,8 +562,6 @@ class AutoDockingNode(Node):
             last_state = None if self.filter.state is None else self.filter.state.copy()
             self.filter.reset()
             self.last_visual_time = float('-inf')
-            self.visual_lock_started = None
-            self.visual_lock_samples = 0
             self.search_amplitude = float(self.search_initial_amplitude_rad)
             self.search_center_yaw, self.search_direction = search_center_from_marker(
                 self._current_yaw(), last_state)
@@ -720,10 +696,6 @@ class AutoDockingNode(Node):
             self._stop()
             self.get_logger().error('ArUco search timeout')
             self._transition(DockingState.FAILED)
-            return
-        if now - self.last_visual_time <= float(self.visual_hold_sec):
-            # 重获码后先停车确认，不能在扫掠中凭单帧立即恢复接近。
-            self._stop()
             return
         if now - self.state_started < float(self.search_look_ahead_sec):
             self._stop()

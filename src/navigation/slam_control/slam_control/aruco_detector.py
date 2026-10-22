@@ -234,9 +234,6 @@ class ArucoDetector(Node):
         self.last_input_time = time.monotonic()
         stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
         self.last_image_age = (self.get_clock().now().nanoseconds - stamp) / 1e9
-        if not 0.0 <= self.last_image_age <= 0.2:
-            self.rejections['stale_image'] += 1
-            return
         image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         corners, ids = self._detect(gray)
@@ -295,9 +292,6 @@ class ArucoDetector(Node):
             return
 
         self.last_image_age = (self.get_clock().now().nanoseconds - stamp) / 1e9
-        if not 0.0 <= self.last_image_age <= 0.2:
-            self.rejections['processing_delay'] += 1
-            return
 
         camera_rotation, _ = cv2.Rodrigues(rvec)
         camera_rotation, camera_translation = correct_optical_rotation(

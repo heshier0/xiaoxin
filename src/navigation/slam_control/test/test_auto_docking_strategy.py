@@ -63,7 +63,8 @@ install_message_module('nav_msgs.msg', Odometry=type('Odometry', (), {}))
 install_message_module(
     'sensor_msgs.msg', BatteryState=BatteryState, LaserScan=LaserScan)
 install_message_module(
-    'std_msgs.msg', Bool=type('Bool', (), {}), String=type('String', (), {}))
+    'std_msgs.msg', Bool=type('Bool', (), {}), String=type('String', (), {}),
+    Int16MultiArray=type('Int16MultiArray', (), {}))
 install_message_module('std_srvs.srv', Trigger=type('Trigger', (), {}))
 
 from slam_control.auto_docking_node import (
@@ -341,46 +342,33 @@ def marker_message(stamp, x=1.2, y=0.0):
                                               w=math.sqrt(0.5))))
 
 
-def test_marker_reacquisition_requires_stable_fresh_observations(monkeypatch):
+def test_legacy_marker_reacquisition_enters_approach_on_one_valid_observation(monkeypatch):
     node, now = marker_test_node(monkeypatch)
     node._marker_cb(marker_message(now[0]))
-    assert node.state == DockingState.SEARCH_ARUCO
-    now[0] = 10.1
-    node._marker_cb(marker_message(now[0]))
-    assert node.state == DockingState.SEARCH_ARUCO
-    now[0] = 10.22
+    assert node.state == DockingState.VISUAL_APPROACH
+    assert node.last_visual_time == now[0]
+
+
+
+def test_legacy_marker_uses_receipt_time_and_rejects_invalid_geometry(monkeypatch):
+    node, now = marker_test_node(monkeypatch)
+    node._marker_cb(marker_message(9.0, x=float('nan')))
+    assert node.last_visual_time == float('-inf')
+    node._marker_cb(marker_message(9.0))
+    assert node.state == DockingState.VISUAL_APPROACH
+    assert node.last_visual_time == now[0]
+
+
+
+def test_legacy_marker_does_not_wait_for_search_rotation_to_settle(monkeypatch):
+    node, now = marker_test_node(monkeypatch)
+    node.odom_angular = 0.2
     node._marker_cb(marker_message(now[0]))
     assert node.state == DockingState.VISUAL_APPROACH
 
 
-def test_stale_duplicate_future_and_invalid_marker_do_not_refresh_lock(monkeypatch):
-    node, now = marker_test_node(monkeypatch)
-    for msg in (marker_message(9.0), marker_message(11.0),
-                marker_message(10.0, x=float('nan'))):
-        node._marker_cb(msg)
-    assert node.last_visual_time == float('-inf')
-    node._marker_cb(marker_message(10.0))
-    now[0] = 10.1
-    node._marker_cb(marker_message(10.0))
-    assert node.last_visual_time == 10.0
-    assert node.visual_lock_samples == 1
 
-
-def test_marker_lock_restarts_after_gap_jump_or_ongoing_rotation(monkeypatch):
-    for fault in ('gap', 'jump', 'rotating'):
-        node, now = marker_test_node(monkeypatch)
-        node._marker_cb(marker_message(now[0]))
-        now[0] = 10.1
-        node._marker_cb(marker_message(now[0]))
-        now[0] = 10.4 if fault == 'gap' else 10.22
-        if fault == 'rotating':
-            node.odom_angular = 0.2
-        node._marker_cb(marker_message(now[0], y=0.4 if fault == 'jump' else 0.0))
-        assert node.state == DockingState.SEARCH_ARUCO
-        assert node.visual_lock_samples == 1
-
-
-def test_search_stops_while_confirming_marker_but_resumes_after_loss(monkeypatch):
+def test_legacy_search_resumes_until_a_valid_marker_arrives(monkeypatch):
     node, now = marker_test_node(monkeypatch)
     node.state_started = 9.0
     node.search_timeout_sec = 20.0
@@ -391,15 +379,13 @@ def test_search_stops_while_confirming_marker_but_resumes_after_loss(monkeypatch
     node.search_angular_speed = 0.22
     node.search_center_yaw = None
     node._current_yaw = lambda: None
-    stopped, commands = [], []
-    node._stop = lambda: stopped.append(True)
+    commands = []
     node._publish_cmd = lambda **kw: commands.append(kw)
+    node._handle_search()
+    assert commands and abs(commands[-1]['angular']) == 0.22
     node._marker_cb(marker_message(now[0]))
-    node._handle_search()
-    assert stopped and not commands
-    now[0] = 10.4
-    node._handle_search()
-    assert len(commands) == 1
+    assert node.state == DockingState.VISUAL_APPROACH
+
 
 
 def docking_pose_node():

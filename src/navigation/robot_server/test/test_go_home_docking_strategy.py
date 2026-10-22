@@ -1036,7 +1036,7 @@ def test_complete_go_home_docking_accepts_failure_only_after_active_state(monkey
     home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
     statuses = iter(("CHARGING", "FAILED", "SEARCH_ARUCO", "FAILED"))
     manager.server.docking_client = types.SimpleNamespace(
-        start_docking=lambda: True,
+        start_docking=lambda: True, cancel_docking=lambda: True,
         get_status=lambda: next(statuses),
     )
 
@@ -1056,7 +1056,7 @@ def test_complete_go_home_docking_rejects_transient_charging_status(monkeypatch)
     manager = make_manager((0.25, 0.08, math.pi))
     statuses = iter(("SEARCH_ARUCO", "CHARGING", "FAILED"))
     manager.server.docking_client = types.SimpleNamespace(
-        start_docking=lambda: True,
+        start_docking=lambda: True, cancel_docking=lambda: True,
         get_status=lambda: next(statuses),
     )
     monkeypatch.setattr(
@@ -2058,114 +2058,48 @@ def test_replanning_waits_for_healthy_data(monkeypatch):
 
 
 @pytest.mark.parametrize('succeed', [True, False])
-def test_dock_search_failure_reapproaches_with_bounded_attempts(monkeypatch, succeed):
+def test_legacy_dock_search_has_one_attempt_per_return_home(monkeypatch, succeed):
     manager = make_manager((0, 0, 0))
     recovery_clock(monkeypatch)
-    manager.server.home_dock_approach_retries = 2
-    manager.server.home_dock_final_timeout = 180.0
     events = []
-    statuses = iter(('SEARCH_ARUCO', 'FAILED', 'SEARCH_ARUCO', 'CHARGING') if succeed
-                    else ('SEARCH_ARUCO', 'FAILED') * 3)
+    statuses = iter(('SEARCH_ARUCO', 'CHARGING') if succeed else ('SEARCH_ARUCO', 'FAILED'))
     manager.server.docking_client = types.SimpleNamespace(
         start_docking=lambda: events.append('start') or True,
         cancel_docking=lambda: events.append('cancel') or True,
         get_status=lambda: next(statuses))
     manager.server.charge_signal_active = True
-    manager._get_latest_odom_pose = lambda **_kw: (0.0, 0.0, 0.0)
-
-    def prepare(_pose, **_kwargs):
-        assert not manager.server.docking_bypass
-        events.append('prepare')
-        return TaskResult.SUCCEEDED
-
-    monkeypatch.setattr(manager, '_prepare_home_docking_pose', prepare)
-    monkeypatch.setattr(manager, '_stop_direct_cmd', lambda: None)
-    monkeypatch.setattr(manager, '_recovery_health', lambda: (True, ''))
-    result = manager._complete_go_home_docking({})
-    assert result == (TaskResult.SUCCEEDED if succeed else TaskResult.FAILED)
-    assert events == (['prepare', 'start', 'cancel', 'prepare', 'start'] if succeed
-                      else ['prepare', 'start', 'cancel', 'prepare', 'start',
-                            'cancel', 'prepare', 'start'])
+    monkeypatch.setattr(manager, '_prepare_home_docking_pose', lambda pose: events.append('prepare') or TaskResult.SUCCEEDED)
+    assert manager._complete_go_home_docking({}) == (TaskResult.SUCCEEDED if succeed else TaskResult.FAILED)
+    assert events == (['prepare', 'start'] if succeed else ['prepare', 'start', 'cancel'])
     assert not manager.server.docking_bypass
 
 
-def test_go_home_budget_includes_approach_and_stops_before_docking(monkeypatch):
+
+def test_legacy_docking_budget_starts_after_approach(monkeypatch):
     manager = make_manager((0, 0, 0))
     now = recovery_clock(monkeypatch)
     manager.server.home_dock_final_timeout = 1.0
-    calls = []
-
-    def prepare(_pose, deadline):
-        now['value'] += 2.0
+    statuses = iter(('SEARCH_ARUCO', 'CHARGING'))
+    def prepare(pose):
+        now['value'] += 200.0
         return TaskResult.SUCCEEDED
-
+    manager.server.docking_client = types.SimpleNamespace(start_docking=lambda: True, get_status=lambda: next(statuses))
+    manager.server.charge_signal_active = True
     monkeypatch.setattr(manager, '_prepare_home_docking_pose', prepare)
-    manager.server.docking_client = types.SimpleNamespace(
-        start_docking=lambda: calls.append(True) or True)
-    assert manager._complete_go_home_docking({}) == TaskResult.FAILED
-    assert manager._go_home_failure[0] == 'DOCKING_TIMEOUT'
-    assert not calls
+    assert manager._complete_go_home_docking({}) == TaskResult.SUCCEEDED
 
 
-def test_dock_retry_requires_stop_confirmation(monkeypatch):
-    manager = make_manager((0, 0, 0))
-    manager.server.home_dock_approach_retries = 2
-    manager.server.home_dock_final_timeout = 180.0
-    calls = []
-
-    def attempt(*_args):
-        calls.append(True)
-        manager._go_home_failure = ('DOCK_ARUCO_SEARCH_TIMEOUT', 'lost marker')
-        return TaskResult.FAILED
-
-    monkeypatch.setattr(manager, '_attempt_go_home_docking', attempt)
-    manager.server.docking_client = types.SimpleNamespace(cancel_docking=lambda: False)
-    assert manager._complete_go_home_docking({}) == TaskResult.FAILED
-    assert len(calls) == 1
-    assert manager._go_home_failure[0] == 'DOCKING_CANCEL_FAILED'
 
 
-@pytest.mark.parametrize('fault', ['moving', 'stale', 'canceled'])
-def test_dock_retry_does_not_move_without_confirmed_rest(monkeypatch, fault):
-    manager = make_manager((0, 0, 0))
-    now = recovery_clock(monkeypatch)
-    manager.server.home_dock_approach_retries = 2
-    manager.server.home_dock_final_timeout = 180.0
-    calls = []
-
-    def attempt(*_args):
-        calls.append(True)
-        manager._go_home_failure = ('DOCK_ARUCO_SEARCH_TIMEOUT', 'lost marker')
-        return TaskResult.FAILED
-
-    def odom(**_kwargs):
-        if fault == 'canceled':
-            manager._cancel_requested.set()
-        return None if fault == 'stale' else (now['value'], 0.0, 0.0)
-
-    monkeypatch.setattr(manager, '_attempt_go_home_docking', attempt)
-    manager._get_latest_odom_pose = odom
-    manager.server.docking_client = types.SimpleNamespace(cancel_docking=lambda: True)
-    result = manager._complete_go_home_docking({})
-    assert result == (TaskResult.CANCELED if fault == 'canceled' else TaskResult.FAILED)
-    assert len(calls) == 1
-    if fault != 'canceled':
-        assert manager._go_home_failure[0] == 'DOCKING_STOP_TIMEOUT'
 
 
-def test_nonvisual_docking_failure_is_not_reapproached(monkeypatch):
-    manager = make_manager((0, 0, 0))
-    manager.server.home_dock_approach_retries = 2
-    calls = []
 
-    def attempt(*_args):
-        calls.append(True)
-        manager._go_home_failure = ('DOCKING_FAILED', 'back-in failed')
-        return TaskResult.FAILED
 
-    monkeypatch.setattr(manager, '_attempt_go_home_docking', attempt)
-    assert manager._complete_go_home_docking({}) == TaskResult.FAILED
-    assert len(calls) == 1
+
+
+
+
+
 
 
 @pytest.mark.parametrize('fault', ['none', 'busy', 'action', 'command', 'nav2', 'health', 'moving', 'nan', 'emergency', 'docking'])

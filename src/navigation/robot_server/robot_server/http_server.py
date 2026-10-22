@@ -68,7 +68,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261021-clockwise-probe"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261022-legacy-docking"
 logger.propagate = True # 确保日志向上层传播
 
 
