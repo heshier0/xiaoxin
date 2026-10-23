@@ -108,13 +108,13 @@ controller_server:
     laser_offset_y: -0.003                 # 激光雷达相对 base_link 的 y 偏移（米）
     laser_yaw: 0.0                         # 激光雷达相对 base_link 的航向偏角（弧度）
     laser_flip_y: true                     # 是否翻转激光 y 轴（适配安装朝向）
-    doorway_align_min_forward_speed: 0.06          # 过门对准阶段最小前向速度（m/s）
+    doorway_align_min_forward_speed: 0.10          # 过门对准阶段最小前向速度（m/s）
     doorway_align_min_forward_clearance: 0.50      # 过门对准所需最小前方净空（米）
     doorway_exit_commit_hold_sec: 1.8              # 出门后保持过门状态的时长（秒）
     doorway_transit_min_opening: 0.72              # 判定可通过的门洞最小宽度（米）
     doorway_transit_min_front_clearance: 0.43      # 过门时前方最小净空（米）
-    doorway_transit_speed: 0.09                    # 过门巡航线速度（m/s）
-    doorway_transit_max_angular_speed: 0.07        # 过门最大角速度（rad/s）
+    doorway_transit_speed: 0.15                    # 过门巡航线速度（m/s）
+    doorway_transit_max_angular_speed: 0.12        # 过门最大角速度（rad/s）
     doorway_transit_hold_sec: 2.8                  # 过门模式最短保持时长（秒）
 
     # 暂不考虑进出门混合控制时，关闭混合门控逻辑
@@ -154,7 +154,7 @@ controller_server:
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"  # 路径跟踪控制器
 
-      desired_linear_vel: 0.30             # 开阔路段巡航速度；弯道、障碍区和门口仍由下游限速
+      desired_linear_vel: 0.50             # 开阔路段巡航速度；弯道、障碍区和门口仍由下游限速
       lookahead_dist: 0.85                 # 默认前瞻距离（米），拉长前瞻减少左右追线
       min_lookahead_dist: 0.60             # 最小前瞻距离（米），避免直线段追得过近
       max_lookahead_dist: 1.20             # 最大前瞻距离（米）
@@ -164,7 +164,7 @@ controller_server:
       use_interpolation: true                # 路径点之间是否插值
       
       # 只在最后一小段明显减速，避免普通行驶中线速度忽高忽低
-      min_approach_linear_velocity: 0.050  # 接近终点最小线速度（m/s）
+      min_approach_linear_velocity: 0.083  # 接近终点最小线速度（m/s）
       approach_velocity_scaling_dist: 0.35 # 开始按距离减速的半径（米）
 
       # 保持 RPP 碰撞预测贴近近场门洞开口；此前 0.50m 投影碰撞视野在较宽门洞易误停
@@ -173,13 +173,13 @@ controller_server:
 
       # 仅当两侧门框形成可通行中心线后，controller_server 才打开此开关；下游紧急前停仍有效
       doorway_transit_active: false          # 过门模式是否激活（运行时由 controller_server 切换）
-      doorway_transit_max_linear_vel: 0.10   # 过门模式最大线速度（m/s）
-      doorway_transit_max_angular_vel: 0.10  # 过门模式最大角速度（rad/s）
+      doorway_transit_max_linear_vel: 0.17   # 过门模式最大线速度（m/s）
+      doorway_transit_max_angular_vel: 0.17  # 过门模式最大角速度（rad/s）
 
       use_regulated_linear_velocity_scaling: true   # 是否按曲率调节线速度
       use_cost_regulated_linear_velocity_scaling: true  # 是否按代价地图调节线速度
       regulated_linear_scaling_min_radius: 0.45  # 曲率限速对应的最小转弯半径（米），减少轻微曲率降速
-      regulated_linear_scaling_min_speed: 0.080  # 曲率/代价限速后的最低线速度（m/s）
+      regulated_linear_scaling_min_speed: 0.133  # 曲率/代价限速后的最低线速度（m/s）
 
       cost_scaling_dist: 0.35              # 代价限速开始作用的距离（米），减少贴边代价导致的速度波动
       cost_scaling_gain: 1.0               # 代价限速增益
@@ -193,15 +193,15 @@ controller_server:
       use_rotate_to_heading: true            # 是否启用起步路径朝向修正
       rotate_to_goal_heading: false          # 终点不由 RPP 原地旋转，避免到点前停转
       rotate_to_heading_min_angle: 0.35      # 触发 rotate-to-heading 的最小角偏差（弧度）
-      rotate_to_heading_angular_vel: 0.20
-      max_angular_accel: 1.50               # 首帧约 0.10 rad/s，越过底盘原地旋转起步死区
+      rotate_to_heading_angular_vel: 0.33
+      max_angular_accel: 2.50               # 与巡航速度同比提高，保持起步转向响应
       #goal_rotation_mode_exit_tolerance_multiplier: 1.8  # 退出终点旋转模式的容差倍数
 
 local_costmap:
   local_costmap:
     ros__parameters:
       transform_tolerance: 1.0            # TF 变换超时容差（秒）
-      update_frequency: 5.0                # 5Hz 下每次更新最多前进约 6cm，覆盖当前 0.30m/s 巡航速度
+      update_frequency: 5.0                # 5Hz 下每次更新最多前进约 10cm，覆盖当前 0.50m/s 巡航速度
       publish_frequency: 2.0               # 降低完整代价地图发布带来的线程和 DDS 压力
       
       global_frame: odom                   # 局部代价地图坐标系（滚动窗口通常用 odom）
@@ -389,9 +389,9 @@ behavior_server:
     transform_tolerance: 2.0               # TF 容差（秒）
     use_sim_time: False                    # 是否使用仿真时钟
     simulate_ahead_time: 2.0               # 行为仿真前瞻时间（秒）
-    max_rotational_vel: 0.3                # 旋转行为最大角速度（rad/s）
-    min_rotational_vel: 0.05               # 旋转行为最小角速度（rad/s）
-    rotational_acc_lim: 0.5                # 旋转角加速度限制（rad/s²）
+    max_rotational_vel: 0.50               # 旋转行为最大角速度（rad/s）
+    min_rotational_vel: 0.083              # 旋转行为最小角速度（rad/s）
+    rotational_acc_lim: 0.83               # 旋转角加速度限制（rad/s²）
 
 robot_state_publisher:
   ros__parameters:
@@ -456,13 +456,13 @@ velocity_smoother:
     
     # 历史上限：max_velocity: [0.2, 0.0, 0.3]
     # 须 ≥ RPP desired_linear_vel；略留角速度余量
-    max_velocity: [0.32, 0.0, 0.52]        # 为 0.30m/s 巡航保留少量平滑余量
+    max_velocity: [0.53, 0.0, 0.87]        # 为 0.50m/s 巡航及同比角速度保留少量平滑余量
     # 历史：min_velocity: [0.0, 0.0, -0.3]
-    min_velocity: [-0.05, 0.0, -0.5]     # 允许低速倒车恢复与反向旋转
+    min_velocity: [-0.08, 0.0, -0.83]      # 允许同比提高后的倒车恢复与反向旋转
     # 历史：max_accel: [0.5, 0.0, 0.5]
-    max_accel: [0.45, 0.0, 0.90]           # 最大加速度
+    max_accel: [0.75, 0.0, 1.50]           # 最大加速度
     # 历史：max_decel: [-0.5, 0.0, -0.5]
-    max_decel: [-0.70, 0.0, -1.00]         # 最大减速度（负值）
+    max_decel: [-1.17, 0.0, -1.67]         # 最大减速度（负值）
    
     odom_topic: "/odom"                      # 闭环模式使用的里程计话题
     odom_duration: 0.1                       # 里程计数据有效窗口（秒）

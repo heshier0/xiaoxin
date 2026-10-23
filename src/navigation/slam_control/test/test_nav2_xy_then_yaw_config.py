@@ -135,12 +135,23 @@ def test_velocity_smoother_preserves_the_guarded_reverse_command():
         with params_file.open("r", encoding="utf-8") as stream:
             params = yaml.safe_load(stream)
         smoother = params["velocity_smoother"]["ros__parameters"]
+        controller = params["controller_server"]["ros__parameters"]
+        follow_path = controller["FollowPath"]
+        behavior = params["behavior_server"]["ros__parameters"]
         min_velocity = smoother["min_velocity"]
-        assert min_velocity[0] <= -0.05
-        assert smoother["max_velocity"][0] == 0.32
-        assert params["controller_server"]["ros__parameters"]["FollowPath"][
-            "desired_linear_vel"
-        ] == 0.30
+        assert min_velocity == [-0.08, 0.0, -0.83]
+        assert smoother["max_velocity"] == [0.53, 0.0, 0.87]
+        assert smoother["max_accel"] == [0.75, 0.0, 1.50]
+        assert smoother["max_decel"] == [-1.17, 0.0, -1.67]
+        assert follow_path["desired_linear_vel"] == 0.50
+        assert follow_path["doorway_transit_max_linear_vel"] == 0.17
+        assert follow_path["doorway_transit_max_angular_vel"] == 0.17
+        assert controller["doorway_align_min_forward_speed"] == 0.10
+        assert controller["doorway_transit_speed"] == 0.15
+        assert controller["doorway_transit_max_angular_speed"] == 0.12
+        assert behavior["max_rotational_vel"] == 0.50
+        assert behavior["min_rotational_vel"] == 0.083
+        assert behavior["rotational_acc_lim"] == 0.83
 
 
 def test_single_navigation_preserves_global_dynamic_obstacles_during_controller_recovery():
@@ -174,22 +185,22 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
         "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
     )
     assert "primary_controller" not in follow_path
-    assert follow_path["desired_linear_vel"] == 0.30
+    assert follow_path["desired_linear_vel"] == 0.50
     assert follow_path["lookahead_dist"] == 0.85
     assert follow_path["min_lookahead_dist"] == 0.60
     assert follow_path["max_lookahead_dist"] == 1.20
     assert follow_path["lookahead_time"] == 3.5
-    assert follow_path["min_approach_linear_velocity"] == 0.05
+    assert follow_path["min_approach_linear_velocity"] == 0.083
     assert follow_path["approach_velocity_scaling_dist"] == 0.35
     assert follow_path["regulated_linear_scaling_min_radius"] == 0.45
-    assert follow_path["regulated_linear_scaling_min_speed"] == 0.08
+    assert follow_path["regulated_linear_scaling_min_speed"] == 0.133
     assert follow_path["cost_scaling_dist"] == 0.35
     assert follow_path["cost_scaling_gain"] == 1.0
     assert follow_path["use_rotate_to_heading"] is True
     assert follow_path["rotate_to_goal_heading"] is False
     assert follow_path["rotate_to_heading_min_angle"] == 0.35
-    assert follow_path["rotate_to_heading_angular_vel"] == 0.20
-    assert follow_path["max_angular_accel"] == 1.50
+    assert follow_path["rotate_to_heading_angular_vel"] == 0.33
+    assert follow_path["max_angular_accel"] == 2.50
 
 
 def test_go_home_reuses_the_single_rpp_controller():

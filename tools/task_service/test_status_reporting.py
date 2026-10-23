@@ -86,6 +86,7 @@ def dispatch_harness(tmp_path, cloud_result='success', results=None, ack_ok=True
         "TASK_DISPATCH_LOCK": lock,
         "ROBOT_NAV_STATE_URL": "nav_state", "ROBOT_DEPTH_STATUS_URL": "depth_status",
         "ROBOT_NAV_URL": "navigate", "ROBOT_JSON_PATH": robot_json,
+        "NAVIGATION_POINT_MAX_ATTEMPTS": 3,
         "get_robot_id": lambda: "robot-1", "periodic_upload_worker": lambda *_: None,
         "wait_robot_arrive": lambda attempt_id: {"attempt_id": attempt_id,
                                                 "status": "SUCCEEDED",
@@ -788,6 +789,21 @@ def test_data_wait_does_not_resubmit_until_gate_passes(tmp_path):
     assert len(checks) == 2
     assert [p['task_point_index'] for name, p in events if name == 'navigate'] == [1, 1]
     assert [p for name, p in events if name == 'photo'] == [21007]
+
+
+def test_system_failure_stops_mission_after_three_point_attempts(tmp_path):
+    scope, events, _, _, points = dispatch_harness(tmp_path, results=[
+        {'status': 'FAILED', 'reason_code': 'RECOVERY_EXHAUSTED'}] * 4)
+
+    scope['dispatch_robot_tasks'](points, 'task')
+
+    requests = [p for name, p in events if name == 'navigate']
+    assert len(requests) == 3
+    assert {p['task_point_name'] for p in requests} == {'tag_11'}
+    assert len({p['attempt_id'] for p in requests}) == 3
+    assert not any(name == 'photo' for name, _ in events)
+    assert not any(name == 'home' for name, _ in events)
+    assert scope['dispatch_mission']()['phase'] == 'WAITING_HOME'
 
 
 def test_emergency_during_data_wait_never_retries_or_returns_home(tmp_path):

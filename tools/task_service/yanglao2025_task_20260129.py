@@ -107,6 +107,7 @@ PGM_TARGET_DIR = Path("/home/user/robot_xiaoxin_ws/maps")
 SERVER_HOST = "0.0.0.0"
 SERVER_PORT = 4333
 NAV_STATE_QUERY_INTERVAL = 5
+NAVIGATION_POINT_MAX_ATTEMPTS = 3
 ROBOT_STAY_TIME = 20
 UPLOAD_MAP_INFO_URL = "https://yanglao2025.woosiyuan.com/robot/uploadRobotMapInfo"
 JAVA_TASK_URL = "https://yanglao2025.woosiyuan.com/robot/setClientTask"
@@ -1004,6 +1005,7 @@ def navigation_failure_recoverable(result):
         'DOCKING_CLIENT_UNAVAILABLE', 'DOCKING_CANCEL_FAILED',
         'RETURN_HOME_REQUESTED', 'RETURN_HOME_TIMEOUT', 'COSTMAP_REFRESH_TIMEOUT',
         'RECOVERY_ERROR', 'NAV2_CANCEL_TIMEOUT', 'NAVIGATION_REQUEST_REJECTED',
+        'POINT_RETRY_EXHAUSTED',
         'robot_busy', 'localization_not_ready', 'startup_localization_pending', 'relocalization_pending',
     }
 
@@ -1181,19 +1183,30 @@ def acknowledge_navigation_result(attempt_id):
 
 
 def execute_navigation_point(nav_data, cancel_event):
-    """系统故障等待恢复后重试同一目标，每次真正重试使用新的尝试编号。"""
+    """系统故障等待恢复后有限重试同一目标，每次真正重试使用新的尝试编号。"""
     payload = dict(nav_data)
-    while True:
+    attempt = 0
+    while attempt < NAVIGATION_POINT_MAX_ATTEMPTS:
         if cancel_event.is_set():
             return {'status': 'CANCELED', 'reason_code': 'TASK_CANCELED', 'attempt_id': payload['attempt_id']}
         if return_home_requested.is_set():
             return {'status': 'FAILED', 'reason_code': 'RETURN_HOME_REQUESTED', 'attempt_id': payload['attempt_id']}
+        attempt += 1
         result = _execute_navigation_point_once(payload, cancel_event)
         result.setdefault('attempt_id', payload['attempt_id'])
         if not navigation_failure_waits_for_data(result):
             return result
         if result.get('accepted') is not False:
             acknowledge_navigation_result(payload['attempt_id'])
+        if attempt >= NAVIGATION_POINT_MAX_ATTEMPTS:
+            last_reason_code = result.get('reason_code')
+            logger.error('点位 %s 连续尝试 %s 次仍失败，停止本轮巡检并准备返航：%s',
+                         payload.get('task_point_name'), attempt, last_reason_code)
+            return {**result,
+                    'reason_code': 'POINT_RETRY_EXHAUSTED',
+                    'reason': f'Point navigation failed after {attempt} attempts; last failure: {last_reason_code}.',
+                    'last_reason_code': last_reason_code,
+                    'attempt_count': attempt}
         logger.warning('点位 %s 等待导航数据恢复，暂不跳点：%s',
                        payload.get('task_point_name'), result.get('reason_code'))
         while True:

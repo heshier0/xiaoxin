@@ -109,7 +109,7 @@ sequenceDiagram
 - `SUCCEEDED`：记录点位进度、确认结果，再执行点位动作。云端上报和 ACK 暂时失败不会结束巡检；待处理状态保存在 `/home/user/navigation_dispatch.sqlite3`。
 - 点位没有 `exeAction` 时默认只要求到达 XY；有动作时要求目标朝向。`requireGoalYaw: true/false` 可显式覆盖。
 - 只有 `PERSISTENT_OBSTACLE`、`GOAL_UNREACHABLE` 两种有效数据下的持续受阻终态允许暂缓。`allowSkip: true` 或未配置时，先继续原路线，原路线结束后按原任务索引逆序补访一次；补访仍失败则保留未完成并继续返航。`allowSkip: false` 表示该点持续受阻后提前返航，不进入补访。连续三个暂缓点不会提前终止原路线。
-- `NAV2_DATA_UNAVAILABLE`、`NAV2_SYSTEM_ERROR`、旧 `RECOVERY_EXHAUSTED`、规划/清图超时及精修暂时失败等不再作为跳点依据。调度器确认旧动作结束，等待 `/nav_state.navigation.continuation.ready` 连续两次为 true 后，使用新 `attempt_id` 重试当前点。每轮健康等待最多 60 秒，未恢复则继续等待当前点；取消、急停、低电量返航请求及任务被接管可结束等待。未知故障保持保护停车。
+- `NAV2_DATA_UNAVAILABLE`、`NAV2_SYSTEM_ERROR`、旧 `RECOVERY_EXHAUSTED`、规划/清图超时及精修暂时失败等不作为跳点依据。调度器确认旧动作结束，等待 `/nav_state.navigation.continuation.ready` 连续两次为 true 后，使用新 `attempt_id` 重试当前点。同一任务同一点最多尝试三次（含首次）；三次仍失败则记录 `POINT_RETRY_EXHAUSTED`，停止剩余巡检并进入安全返航等待。每轮健康等待最多 60 秒；取消、急停、低电量返航请求及任务被接管可提前结束等待。未知故障保持保护停车。
 - 健康门控同时检查扫描、里程计、定位、命令与实际静止状态，以及控制器自身 TF/地图状态和两张代价地图的实际更新状态；仅原始扫描或地图消息时间戳新鲜不算恢复。旧动作无法确认结束时不能下发新动作。
 - `tag1 → tag2 → tag3 → tag4` 中 tag2、tag3 暂缓时，实际顺序为 `tag1 → tag2尝试 → tag3尝试 → tag4 → tag3补访 → tag2补访 → 回桩`。补访保留原任务索引，导航成功后才执行该点动作；失败尝试不执行动作，已完成点不重复执行。低电量请求、取消和急停优先于补访。
 - 补访请求在原单点接口的 `pose` 中携带 `revisit: true`（必须为布尔值）。机器人占有该次任务后，在离桩或下发运动前等待消费链稳定，并用新扫描和有效地图重新规划。仍无路则直接记录 `GOAL_UNREACHABLE`，不重复清图、旋转和整轮恢复；有新路径才进入正常导航。系统/数据异常仍等待恢复后重试当前补访点，不能以超时代替无路判断。
