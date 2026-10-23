@@ -216,7 +216,10 @@ local_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint 多边形（米）
       footprint_padding: 0.055             # 每侧外扩 5.5cm，覆盖手臂尺寸、测量和定位误差
       
-      plugins: ["obstacle_layer", "inflation_layer"]
+      plugins: ["obstacle_layer", "inflation_layer", "data_health_layer"]
+      # 最后一层报告所有输入图层的真实更新状态，不修改地图。
+      data_health_layer:
+        plugin: "xiaoxin_navigation::CostmapHealthLayer"
       
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"  # 膨胀层插件
@@ -286,7 +289,10 @@ global_costmap:
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint
       footprint_padding: 0.055             # 与局部及旋转安全外廓一致
  
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]  # 图层插件列表
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer", "data_health_layer"]  # 图层插件列表
+      # 最后一层报告所有输入图层的真实更新状态，不修改地图。
+      data_health_layer:
+        plugin: "xiaoxin_navigation::CostmapHealthLayer"
      
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"  # 静态地图层

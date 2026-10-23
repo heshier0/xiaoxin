@@ -1,0 +1,5 @@
+<library path="xiaoxin_costmap_health_layer">
+  <class type="xiaoxin_navigation::CostmapHealthLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Report actual costmap update and transform readiness without changing cells.</description>
+  </class>
+</library>

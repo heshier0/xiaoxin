@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include <limits>
+#include <chrono>
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
@@ -744,6 +745,48 @@ protected:
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   rclcpp::Time transform_time_;
 };
+
+TEST_F(TransformGlobalPlanTest, missing_future_transform_is_data_error_without_blocking)
+{
+  configure_costmap(10u, 0.1);
+  configure_controller(5.0);
+  geometry_msgs::msg::PoseStamped pose;
+  setup_transforms(pose.pose.position);
+  pose.header.frame_id = COSTMAP_FRAME;
+  pose.header.stamp = transform_time_ + rclcpp::Duration::from_seconds(1.0);
+  nav_msgs::msg::Path path;
+  path.header.frame_id = PATH_FRAME;
+  path.poses.push_back(pose);
+  ctrl_->setPlan(path);
+  const auto start = std::chrono::steady_clock::now();
+  try {
+    ctrl_->transformGlobalPlanWrapper(pose);
+    FAIL() << "缺少指定时刻变换时不能继续控制";
+  } catch (const nav2_core::PlannerException & error) {
+    EXPECT_EQ(std::string(error.what()).find("NAV2_DATA_UNAVAILABLE:"), 0u);
+  }
+  // 原实现会在持有地图锁的控制调用中等待约 300ms。
+  EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), 0.1);
+}
+
+TEST_F(TransformGlobalPlanTest, missing_path_transform_never_produces_zero_pose_path)
+{
+  configure_costmap(10u, 0.1);
+  configure_controller(5.0);
+  geometry_msgs::msg::PoseStamped pose;
+  pose.header.frame_id = PATH_FRAME;
+  pose.header.stamp = node_->get_clock()->now();
+  nav_msgs::msg::Path path;
+  path.header.frame_id = PATH_FRAME;
+  path.poses.push_back(pose);
+  ctrl_->setPlan(path);
+  try {
+    ctrl_->transformGlobalPlanWrapper(pose);
+    FAIL() << "局部变换失败必须停止，不能返回默认零坐标";
+  } catch (const nav2_core::PlannerException & error) {
+    EXPECT_EQ(std::string(error.what()).find("NAV2_DATA_UNAVAILABLE:"), 0u);
+  }
+}
 
 // This tests that not only should nothing get pruned on a costmap
 // that contains the entire global_plan, and also that it doesn't skip to the end of the path

@@ -20,6 +20,7 @@
 #include <limits>
 #include <cmath>
 #include <algorithm>
+#include <sstream>
 
 #include "lifecycle_msgs/msg/state.hpp"
 #include "nav2_core/exceptions.hpp"
@@ -354,6 +355,26 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
 
   odom_sub_ = std::make_unique<nav_2d_utils::OdomSubscriber>(node);
   vel_publisher_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 1);
+  data_health_publisher_ = create_publisher<std_msgs::msg::String>("~/navigation_data_health", 1);
+  // 从控制器自己的 TF 缓冲和地图检查消费链，不能借用其它节点的健康状态。
+  data_health_timer_ = create_wall_timer(500ms, [this]() {
+    if (!data_health_publisher_->is_activated()) {return;}
+    geometry_msgs::msg::PoseStamped pose;
+    const bool pose_ok = costmap_ros_->getRobotPose(pose);
+    const double pose_age = pose_ok ? (now() - rclcpp::Time(pose.header.stamp)).seconds() : 9999.0;
+    const bool tf_ok = pose_ok && pose_age >= -0.05 && pose_age <= 0.5 &&
+      costmap_ros_->getTfBuffer()->canTransform(
+      "map", pose.header.frame_id, tf2_ros::fromMsg(pose.header.stamp));
+    std::ostringstream body;
+    body.precision(16);
+    body << "{\"stamp\":" << now().seconds()
+         << ",\"costmap_current\":" << (costmap_ros_->isCurrent() ? "true" : "false")
+         << ",\"pose_age_sec\":" << pose_age
+         << ",\"tf_ready\":" << (tf_ok ? "true" : "false") << "}";
+    std_msgs::msg::String message;
+    message.data = body.str();
+    data_health_publisher_->publish(message);
+  });
   scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
       "/scan",
       rclcpp::SystemDefaultsQoS(),
@@ -391,6 +412,7 @@ ControllerServer::on_activate(const rclcpp_lifecycle::State & /*state*/)
     it->second->activate();
   }
   vel_publisher_->on_activate();
+  data_health_publisher_->on_activate();
   action_server_->activate();
 
   auto node = shared_from_this();
@@ -426,6 +448,7 @@ ControllerServer::on_deactivate(const rclcpp_lifecycle::State & /*state*/)
 
   publishZeroVelocity();
   vel_publisher_->on_deactivate();
+  data_health_publisher_->on_deactivate();
   dyn_params_handler_.reset();
 
   // destroy bond connection
@@ -457,6 +480,8 @@ ControllerServer::on_cleanup(const rclcpp_lifecycle::State & /*state*/)
   scan_sub_.reset();
   costmap_thread_.reset();
   vel_publisher_.reset();
+  data_health_timer_.reset();
+  data_health_publisher_.reset();
   speed_limit_sub_.reset();
   ultrasonic_sub_.reset();
 
@@ -562,6 +587,7 @@ void ControllerServer::computeControl()
     progress_checker_->reset();
 
     last_valid_cmd_time_ = now();
+    waiting_for_navigation_data_ = false;
     rclcpp::WallRate loop_rate(controller_frequency_);
     while (rclcpp::ok()) {
       if (action_server_ == nullptr || !action_server_->is_server_active()) {
@@ -576,9 +602,19 @@ void ControllerServer::computeControl()
         return;
       }
 
-      // Don't compute a trajectory until costmap is valid (after clear costmap)
-      rclcpp::Rate r(100);
+      // 数据等待期间零速且响应取消，不把停等时间算作有效运动或碰撞失败。
+      rclcpp::WallRate r(10);
       while (!costmap_ros_->isCurrent()) {
+        publishZeroVelocity();
+        if (!rclcpp::ok() || !action_server_->is_server_active() ||
+          action_server_->is_cancel_requested())
+        {
+          action_server_->terminate_all();
+          return;
+        }
+        waiting_for_navigation_data_ = true;
+        last_valid_cmd_time_ = now();
+        progress_checker_->reset();
         r.sleep();
       }
 
@@ -795,10 +831,16 @@ void ControllerServer::computeAndPublishVelocity()
   geometry_msgs::msg::PoseStamped pose;
 
   if (!getRobotPose(pose)) {
-    throw nav2_core::PlannerException("Failed to obtain robot pose");
+    waiting_for_navigation_data_ = true;
+    last_valid_cmd_time_ = now();
+    progress_checker_->reset();
+    publishZeroVelocity();
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+      "NAV2_DATA_UNAVAILABLE: Failed to obtain robot pose");
+    return;
   }
 
-  const bool progress_ok = progress_checker_->check(pose);
+  bool progress_ok = progress_checker_->check(pose);
 
   nav_2d_msgs::msg::Twist2D twist = getThresholdedTwist(odom_sub_->getTwist());
 
@@ -811,7 +853,20 @@ void ControllerServer::computeAndPublishVelocity()
       nav_2d_utils::twist2Dto3D(twist),
       goal_checkers_[current_goal_checker_].get());
       last_valid_cmd_time_ = now();
+      if (waiting_for_navigation_data_) {
+        progress_checker_->reset();
+        progress_ok = true;
+        waiting_for_navigation_data_ = false;
+      }
     } catch (nav2_core::PlannerException & e) {
+    if (std::string(e.what()).find("NAV2_DATA_UNAVAILABLE:") == 0) {
+      waiting_for_navigation_data_ = true;
+      last_valid_cmd_time_ = now();
+      progress_checker_->reset();
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "%s", e.what());
+      publishZeroVelocity();
+      return;
+    }
     if (failure_tolerance_ > 0 || failure_tolerance_ == -1.0) {
       RCLCPP_WARN_THROTTLE(
         this->get_logger(), *this->get_clock(), 1000, "%s", e.what());

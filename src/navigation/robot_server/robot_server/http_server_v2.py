@@ -771,8 +771,9 @@ class NavigationServerV2(NavigationServer):
         }
 
     def _check_navigation_pose_health(self, require_good=False):
-        return self._amcl_runtime_health(
+        healthy, reason = self._amcl_runtime_health(
             require_converged=False, refresh_stale=True)
+        return self._nav2_pipeline_health() if healthy else (False, reason)
 
     def _enforce_pose_health_or_lock(self, context):
         if self._localization_switching.is_set():

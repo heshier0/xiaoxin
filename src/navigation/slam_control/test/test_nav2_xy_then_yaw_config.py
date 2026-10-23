@@ -206,7 +206,7 @@ def test_default_local_costmap_does_not_require_depth_points():
     local = params["local_costmap"]["local_costmap"]["ros__parameters"]
     global_params = params["global_costmap"]["global_costmap"]["ros__parameters"]
 
-    assert local["plugins"] == ["obstacle_layer", "inflation_layer"]
+    assert local["plugins"] == ["obstacle_layer", "inflation_layer", "data_health_layer"]
     assert local["depth_voxel_layer"]["enabled"] is False
     assert "depth_voxel_layer" not in global_params["plugins"]
 
@@ -220,6 +220,7 @@ def test_opt_in_depth_costmap_is_non_blocking():
         "obstacle_layer",
         "depth_voxel_layer",
         "inflation_layer",
+        "data_health_layer",
     ]
     depth = local["depth_voxel_layer"]
     assert depth["plugin"] == "nav2_costmap_2d::VoxelLayer"
@@ -236,6 +237,7 @@ def test_opt_in_depth_costmap_is_non_blocking():
         "obstacle_layer",
         "depth_obstacle_layer",
         "inflation_layer",
+        "data_health_layer",
     ]
     global_depth = global_costmap["depth_obstacle_layer"]
     assert global_depth["plugin"] == "nav2_costmap_2d::ObstacleLayer"
@@ -255,7 +257,7 @@ def test_navigation_cpu_affinities_reserve_three_cores_for_nav2():
     text = NAVIGATION_LAUNCH_FILE.read_text(encoding="utf-8")
 
     expected_defaults = {
-        "nav2_cpu_affinity": "0-2",
+        "nav2_cpu_affinity": "0,2,7",
         "collision_monitor_cpu_affinity": "3",
         "rotation_safety_cpu_affinity": "5",
         "auto_docking_cpu_affinity": "5",
@@ -264,8 +266,8 @@ def test_navigation_cpu_affinities_reserve_three_cores_for_nav2():
         assert f"'{name}',\n        default_value='{default}'" in text
         assert f"prefix=['taskset -c ', {name}]" in text
 
-    assert len({0, 1, 2}) >= 3
-    assert {0, 1, 2}.isdisjoint({3, 4, 6})
+    assert len({0, 2, 7}) >= 3
+    assert {0, 2, 7}.isdisjoint({1, 3, 4, 5, 6})
 
 
 def test_cartographer_defaults_to_two_cpu_cores():

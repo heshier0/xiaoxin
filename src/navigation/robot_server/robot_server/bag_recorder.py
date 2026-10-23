@@ -26,6 +26,8 @@ NAVIGATION_TOPICS = (
     '/cmd_vel_controller', '/cmd_vel_recovery', '/cmd_vel_alignment',
     '/cmd_vel_nav', '/cmd_vel_pre_collision', '/cmd_vel_collision', '/cmd_vel',
     '/local_costmap/costmap_raw', '/global_costmap/costmap_raw',
+    '/controller_server/navigation_data_health',
+    '/local_costmap/navigation_data_health', '/global_costmap/navigation_data_health',
     '/local_costmap/published_footprint', '/global_costmap/published_footprint',
     '/plan', '/task_goal', '/alarm_state', '/ultrasonic_ranges', '/battery_state', '/head_position',
     '/auto_dock/state', '/docking/marker_pose', '/docking/aruco_reprojection_error',

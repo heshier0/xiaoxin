@@ -146,10 +146,10 @@ def generate_launch_description():
         description='log level')
     declare_nav2_cpu_affinity_cmd = DeclareLaunchArgument(
         'nav2_cpu_affinity',
-        default_value='0-2',
+        default_value='0,2,7',
         description=(
-            'CPU affinity for the multithreaded Nav2 component container; '
-            'kept separate from collision_monitor and Cartographer.'))
+            'CPU affinity for Nav2; keep CPU1 free for odometry/IMU/EKF, '
+            'CPU3 for collision monitoring and CPU4,6 for localization.'))
     declare_collision_monitor_cpu_affinity_cmd = DeclareLaunchArgument(
         'collision_monitor_cpu_affinity',
         default_value='3',

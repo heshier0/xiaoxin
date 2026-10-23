@@ -36,6 +36,7 @@ from robot_server.navigation_task_manager import (
 from robot_server.slam_process_manager import SlamProcessManager
 from robot_server.static_map_checker import StaticMapReachabilityChecker
 from robot_server.bag_recorder import BagRecorder
+from robot_server.navigation_data_health import NavigationDataHealth
 
 from slam_control.site_paths import bag_dir, map_dir, state_dir, log_dir
 
@@ -68,7 +69,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261022-continuation-fix"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261023-revisit-precheck"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -535,6 +536,7 @@ class NavigationServer:
         self._last_scan_time = 0.0
         self._last_scan_monotonic = 0.0
         self._scan_generation = 0
+        self._nav2_data_monitor = NavigationDataHealth()
         self.require_depth_obstacles = REQUIRE_DEPTH_OBSTACLES
         self._depth_status_lock = threading.Lock()
         self._depth_status = None
@@ -2410,6 +2412,13 @@ class NavigationServer:
         """订阅 ROS2 系统日志以实现穿透监控"""
         from rcl_interfaces.msg import Log
         self.navigator.create_subscription(
+            String, '/controller_server/navigation_data_health',
+            self._nav2_consumer_health_callback, 10)
+        for name in ('local', 'global'):
+            self.navigator.create_subscription(
+                String, f'/{name}_costmap/navigation_data_health',
+                lambda msg, key=name: self._nav2_costmap_callback(key, msg), 10)
+        self.navigator.create_subscription(
             Log,
             '/rosout',
             self._rosout_callback,
@@ -2417,8 +2426,41 @@ class NavigationServer:
         )
         logger.info("Subscribed to /rosout for log penetration")
 
+    def _nav2_consumer_health_callback(self, msg):
+        try:
+            self._nav2_data_monitor.consumer_update(json.loads(msg.data))
+        except (TypeError, ValueError):
+            logger.warning('控制器数据健康消息格式无效')
+
+    def _nav2_costmap_callback(self, name, msg):
+        try:
+            payload = json.loads(msg.data)
+            stamp = payload['stamp']
+            if (not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or
+                    not isinstance(payload.get('costmap_current'), bool) or
+                    not isinstance(payload.get('tf_ready'), bool)):
+                return
+            self._nav2_data_monitor.map_update(
+                name, stamp, stamp, current=payload['costmap_current'],
+                tf_ready=payload['tf_ready'])
+        except (TypeError, ValueError, KeyError):
+            logger.warning('代价地图消费链健康消息格式无效: %s', name)
+
+    def _nav2_pipeline_health(self, after=None):
+        snapshot = self._nav2_data_monitor.snapshot(after=after)
+        return snapshot['ready'], snapshot['reason']
+
+    def _nav2_failure_kind(self):
+        return self._nav2_data_monitor.failure_kind()
+
     def _rosout_callback(self, msg):
         """日志过滤逻辑"""
+        kind = self._nav2_data_monitor.fault(msg.name, msg.msg)
+        if kind:
+            with self._log_lock:
+                self._last_nav2_fault = {
+                    'received_at': time.time(), 'node': msg.name,
+                    'kind': kind, 'message': msg.msg}
         if (msg.level >= 40 and ('lifecycle' in msg.name or 'nav' in msg.name) and
                 any(word in msg.msg.lower()
                                    for word in ('heartbeat', 'bond', 'critical failure'))):
@@ -3266,6 +3308,11 @@ class NavigationServer:
 
     def _localization_required_navigation_error(self, context):
         if self._enforce_pose_health_or_lock(context):
+            healthy, reason = self._nav2_pipeline_health()
+            if not healthy:
+                return jsonify({
+                    'status': 'error', 'accepted': False, 'retryable': True,
+                    'error_code': 'NAV2_DATA_UNAVAILABLE', 'error': reason}), 503
             return None
         return jsonify(self._localization_failure_payload(context)), 409
 
@@ -4997,6 +5044,8 @@ class NavigationServer:
         data = request.get_json() or {}
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
+        if not isinstance(pose, dict) or ('revisit' in pose and not isinstance(pose['revisit'], bool)):
+            return jsonify({'accepted': False, 'error': 'Invalid pose or revisit flag'}), 400
         
         task_context = {
             'task_id': data.get('task_id'),

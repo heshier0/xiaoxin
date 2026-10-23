@@ -38,6 +38,7 @@
 
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "std_msgs/msg/int16_multi_array.hpp"
+#include "std_msgs/msg/string.hpp"
 
 namespace nav2_controller
 {
@@ -261,6 +262,9 @@ protected:
   std::mutex scan_mutex_;
   sensor_msgs::msg::LaserScan::SharedPtr latest_scan_;
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::Twist>::SharedPtr vel_publisher_;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::String>::SharedPtr data_health_publisher_;
+  rclcpp::TimerBase::SharedPtr data_health_timer_;
+  bool waiting_for_navigation_data_{false};
   rclcpp::Subscription<nav2_msgs::msg::SpeedLimit>::SharedPtr speed_limit_sub_;
   rclcpp::Subscription<std_msgs::msg::Int16MultiArray>::SharedPtr ultrasonic_sub_;
   std_msgs::msg::Int16MultiArray::SharedPtr latest_ultrasonic_;

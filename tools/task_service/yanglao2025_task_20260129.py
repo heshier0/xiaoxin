@@ -164,8 +164,8 @@ _mixer_init_lock = threading.Lock()
 mqtt_task_queue = queue.Queue()
 
 # 音量百分比，按设备本地时间切换，不代表实际分贝。
-DEFAULT_VOLUME = 50
-NIGHT_VOLUME = 20
+DEFAULT_VOLUME = 85
+NIGHT_VOLUME = 60
 _volume_lock = threading.Lock()
 
 
@@ -212,9 +212,7 @@ def apply_volume_policy(force: bool = False):
         current_volume = get_current_volume()
         is_night = should_use_night_volume()
         target = NIGHT_VOLUME if is_night else DEFAULT_VOLUME
-        if (force or current_volume < 0 or
-                (is_night and current_volume > target) or
-                (not is_night and current_volume < target)):
+        if force or current_volume != target:
             set_pcm_volume(target)
 
 
@@ -996,6 +994,7 @@ def navigation_failure_recoverable(result):
         return code == 'PROCESS_RESTARTED'
     return result.get('status') == 'FAILED' and code in {
         'NAVIGATION_FAILED', 'RECOVERY_EXHAUSTED', 'PLANNER_TIMEOUT',
+        'NAV2_DATA_UNAVAILABLE', 'NAV2_SYSTEM_ERROR', 'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE',
         'FINALIZE_NO_PROGRESS', 'FINALIZE_NAVIGATION_FAILED', 'FINALIZE_ERROR',
         'NAVIGATION_TIMEOUT', 'NAVIGATION_SERVICE_UNAVAILABLE',
         'NAVIGATION_HEALTH_UNAVAILABLE', 'HEALTH_RECOVERY_EXHAUSTED',
@@ -1009,9 +1008,27 @@ def navigation_failure_recoverable(result):
     }
 
 
+def navigation_failure_skippable(result):
+    """只有有效数据上的持续障碍或持续无路，才允许进入补访队列。"""
+    return result.get('status') == 'FAILED' and result.get('reason_code') in {
+        'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE'}
+
+
+def navigation_failure_waits_for_data(result):
+    """系统暂时不可用时保留当前点，不把异常当成目标不可达。"""
+    return result.get('status') == 'FAILED' and result.get('reason_code') in {
+        'NAV2_DATA_UNAVAILABLE', 'NAV2_SYSTEM_ERROR', 'PLANNER_TIMEOUT',
+        'COSTMAP_REFRESH_TIMEOUT', 'SCAN_REFRESH_TIMEOUT', 'NAVIGATION_TIMEOUT',
+        'NAVIGATION_SERVICE_UNAVAILABLE', 'NAVIGATION_HEALTH_UNAVAILABLE',
+        'HEALTH_RECOVERY_EXHAUSTED', 'FINALIZE_LOCALIZATION_UNAVAILABLE',
+        'NAV2_CANCEL_TIMEOUT', 'RECOVERY_ERROR', 'NAVIGATION_FAILED',
+        'RECOVERY_EXHAUSTED', 'FINALIZE_NAVIGATION_FAILED', 'FINALIZE_NO_PROGRESS',
+        'FINALIZE_ERROR', 'NAVIGATION_REQUEST_REJECTED', 'robot_busy',
+        'localization_not_ready', 'startup_localization_pending', 'relocalization_pending'}
+
+
 def should_skip_failed_point(point, result):
-    # 默认允许巡检点失败；显式禁止跳过的点失败后改为提前返航。
-    return point.get('allowSkip', True) is True and navigation_failure_recoverable(result)
+    return point.get('allowSkip', True) is True and navigation_failure_skippable(result)
 
 
 def wait_navigation_ready(cancel_event, max_wait_time=60):
@@ -1164,10 +1181,45 @@ def acknowledge_navigation_result(attempt_id):
 
 
 def execute_navigation_point(nav_data, cancel_event):
+    """系统故障等待恢复后重试同一目标，每次真正重试使用新的尝试编号。"""
+    payload = dict(nav_data)
+    while True:
+        if cancel_event.is_set():
+            return {'status': 'CANCELED', 'reason_code': 'TASK_CANCELED', 'attempt_id': payload['attempt_id']}
+        if return_home_requested.is_set():
+            return {'status': 'FAILED', 'reason_code': 'RETURN_HOME_REQUESTED', 'attempt_id': payload['attempt_id']}
+        result = _execute_navigation_point_once(payload, cancel_event)
+        result.setdefault('attempt_id', payload['attempt_id'])
+        if not navigation_failure_waits_for_data(result):
+            return result
+        if result.get('accepted') is not False:
+            acknowledge_navigation_result(payload['attempt_id'])
+        logger.warning('点位 %s 等待导航数据恢复，暂不跳点：%s',
+                       payload.get('task_point_name'), result.get('reason_code'))
+        while True:
+            if cancel_event.is_set():
+                return {**result, 'status': 'CANCELED', 'reason_code': 'TASK_CANCELED'}
+            if return_home_requested.is_set():
+                return {**result, 'reason_code': 'RETURN_HOME_REQUESTED'}
+            state = query_robot_nav_state() or {}
+            previous = state.get('task_result') or {}
+            if (previous.get('task_id') is not None and
+                    str(previous.get('task_id')) != str(payload.get('task_id'))):
+                return {**result, 'status': 'CANCELED', 'reason_code': 'TASK_OWNERSHIP_CHANGED'}
+            if previous.get('reason_code') == 'EMERGENCY_STOP':
+                return {**previous, 'status': 'INTERRUPTED'}
+            if wait_navigation_ready(cancel_event):
+                break
+            cancel_event.wait(1.0)
+        payload = {**payload, 'attempt_id': uuid.uuid4().hex}
+
+
+def _execute_navigation_point_once(nav_data, cancel_event):
     """响应丢失复用同一尝试；超时只取消本段，随后由健康门控决定是否继续。"""
     response = submit_navigation_request(ROBOT_NAV_URL, nav_data, cancel_event)
     if response.get('status') != 'success':
         return {'status': 'CANCELED' if response.get('error_code') == 'TASK_CANCELED' else 'FAILED',
+                'accepted': False,
                 'reason_code': response.get('error_code', 'NAVIGATION_REQUEST_REJECTED'),
                 'reason': response.get('error', 'Navigation request rejected.')}
     result = wait_robot_arrive(nav_data['attempt_id'])
@@ -1197,7 +1249,7 @@ def submit_navigation_request(url, payload, cancel_event=None):
                 logger.error('指定尝试的取消未获确认: %s', error)
         return result
 
-    retry_codes = {'localization_not_ready', 'startup_localization_pending',
+    retry_codes = {'NAV2_DATA_UNAVAILABLE', 'localization_not_ready', 'startup_localization_pending',
                    'relocalization_pending', 'robot_busy'}
     last_result = {'error_code': 'NAVIGATION_SERVICE_UNAVAILABLE',
                    'error': 'Navigation service did not respond.'}
@@ -1363,8 +1415,23 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
         #--------------随机拍照 end---------------
 
         skipped_points = []
-        consecutive_failures = 0
-        for idx, point in enumerate(task_points, start=1):
+        pending_revisits = []
+        work = list(enumerate(task_points, start=1))
+        revisiting = False
+        while work or (pending_revisits and not revisiting):
+            if current_task_event.is_set():
+                if taskId:
+                    update_task_state(taskId, 3)
+                return
+            if not work:
+                if return_home_requested.is_set():
+                    break
+                work = list(reversed(pending_revisits))
+                pending_revisits = []
+                revisiting = True
+                logger.info('原路线处理完毕，按原任务索引逆序补访: %s',
+                            [i for i, _ in work])
+            idx, point = work.pop(0)
             # 🔴 检查是否被取消
             if current_task_event.is_set():
                 logger.info("🛑 任务已被用户取消，停止执行后续点位")
@@ -1373,8 +1440,9 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 return
 
             if return_home_requested.is_set():
-                skipped_points.extend(p.get('pointName') or f'point_{i}'
-                                      for i, p in enumerate(task_points[idx - 1:], idx))
+                if not revisiting:
+                    skipped_points.append(point.get('pointName') or f'point_{idx}')
+                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             logger.info(
@@ -1385,6 +1453,8 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 "theta": point.get("theta"),
                 "require_goal_yaw": point_requires_goal_yaw(point),
             }
+            if revisiting:
+                pose['revisit'] = True
             point_name = point.get("pointName") or f"point_{idx}"
             attempt_id = uuid.uuid4().hex
             nav_data = {
@@ -1398,11 +1468,12 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             logger.info(f"\n===== 执行第 {idx} 个任务点: {point_name} =====")
             dispatch_mission({'map': mission_map, 'home': mission_home, 'task_id': taskId,
                               'remaining': skipped_points + [p.get('pointName') or f'point_{i}'
-                                  for i, p in enumerate(task_points[idx - 1:], idx)],
-                              'phase': 'INSPECTION'})
+                                  for i, p in [(idx, point)] + work],
+                              'phase': 'REVISIT' if revisiting else 'INSPECTION'})
             logger.info(f"📡 下发导航指令: {json.dumps(pose, indent=2)}")
 
             task_result = execute_navigation_point(nav_data, current_task_event)
+            attempt_id = task_result.get('attempt_id') or attempt_id
             task_result['task_point_index'] = idx
             task_result['task_point_name'] = point_name
             if current_task_event.is_set() or task_result.get('status') == 'CANCELED':
@@ -1411,17 +1482,22 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 acknowledge_navigation_result(attempt_id)
                 return
             if task_result.get('status') != 'SUCCEEDED':
-                if (navigation_failure_recoverable(task_result) and
+                if ((navigation_failure_skippable(task_result) or
+                     task_result.get('reason_code') == 'RETURN_HOME_REQUESTED') and
                         wait_navigation_ready(current_task_event)):
                     acknowledge_navigation_result(attempt_id)
-                    skipped_points.append(point_name)
-                    consecutive_failures += 1
-                    if (should_skip_failed_point(point, task_result) and consecutive_failures < 3 and
+                    if not revisiting:
+                        skipped_points.append(point_name)
+                    if (should_skip_failed_point(point, task_result) and
                             not return_home_requested.is_set()):
-                        logger.warning('点位 %s 失败，导航健康已恢复，继续后续点位', point_name)
+                        if not revisiting:
+                            pending_revisits.append((idx, point))
+                        logger.warning('点位 %s 持续受阻，%s', point_name,
+                                       '保留未完成并继续补访' if revisiting else '先继续原路线，结束后逆序补访')
                         continue
-                    skipped_points.extend(p.get('pointName') or f'point_{i}'
-                                          for i, p in enumerate(task_points[idx:], idx + 1))
+                    if not revisiting:
+                        skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                    pending_revisits = []
                     logger.warning('停止剩余巡检并提前返航: %s', point_name)
                     break
                 mission = dispatch_mission()
@@ -1440,15 +1516,16 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 acknowledge_navigation_result(attempt_id)
                 return
 
-            consecutive_failures = 0
+            if revisiting:
+                skipped_points.remove(point_name)
             if taskId and not update_task_state(taskId, 1, point=task_result):
                 logger.warning('点位 %s 云端进度上报失败，继续本地任务', point_name)
             acknowledge_navigation_result(attempt_id)
             if return_home_requested.is_set():
                 if point.get('exeAction'):
                     skipped_points.append(point_name)
-                skipped_points.extend(p.get('pointName') or f'point_{i}'
-                                      for i, p in enumerate(task_points[idx:], idx + 1))
+                if not revisiting:
+                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             exe_actions = point.get("exeAction", [])

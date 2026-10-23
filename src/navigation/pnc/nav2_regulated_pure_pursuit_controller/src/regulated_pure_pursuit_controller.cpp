@@ -848,7 +848,8 @@ nav_msgs::msg::Path RegulatedPurePursuitController::transformGlobalPlan(
   // let's get the pose of the robot in the frame of the plan
   geometry_msgs::msg::PoseStamped robot_pose;
   if (!transformPose(global_plan_.header.frame_id, pose, robot_pose)) {
-    throw nav2_core::PlannerException("Unable to transform robot pose into global plan's frame");
+    throw nav2_core::PlannerException(
+            "NAV2_DATA_UNAVAILABLE: Unable to transform robot pose into global plan's frame");
   }
 
   // We'll discard points on the plan that are outside the local costmap
@@ -881,7 +882,10 @@ nav_msgs::msg::Path RegulatedPurePursuitController::transformGlobalPlan(
       stamped_pose.header.frame_id = global_plan_.header.frame_id;
       stamped_pose.header.stamp = robot_pose.header.stamp;
       stamped_pose.pose = global_plan_pose.pose;
-      transformPose(costmap_ros_->getBaseFrameID(), stamped_pose, transformed_pose);
+      if (!transformPose(costmap_ros_->getBaseFrameID(), stamped_pose, transformed_pose)) {
+        throw nav2_core::PlannerException(
+                "NAV2_DATA_UNAVAILABLE: Unable to transform global path into local frame");
+      }
       transformed_pose.pose.position.z = 0.0;
       return transformed_pose;
     };
@@ -948,11 +952,13 @@ bool RegulatedPurePursuitController::transformPose(
   }
 
   try {
-    tf_->transform(in_pose, out_pose, frame, transform_tolerance_);
+    // 控制周期持有代价地图锁，不能在这里阻塞等待 TF，避免反过来阻碍地图更新。
+    // 数据尚未到达时由控制器零速等待并保留目标，不使用旧变换替代。
+    tf_->transform(in_pose, out_pose, frame, tf2::durationFromSec(0.0));
     out_pose.header.frame_id = frame;
     return true;
   } catch (tf2::TransformException & ex) {
-    RCLCPP_ERROR(logger_, "Exception in transformPose: %s", ex.what());
+    RCLCPP_ERROR_THROTTLE(logger_, *clock_, 1000, "Exception in transformPose: %s", ex.what());
   }
   return false;
 }
