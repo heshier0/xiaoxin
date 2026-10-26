@@ -2444,7 +2444,7 @@ def upload_today_log():
             return False
         today_name = f"tauri_ros_service_{time.strftime('%Y%m%d')}.log"
         prefixes = ("log_laser_", "log_nav_", "log_planner_", "log_server_",
-                    "log_wheel_ekf_", "xiaoxin_", "shutdown_")
+                    "log_wheel_ekf_", "xiaoxin_", "power_")
         log_files = sorted(
             path for path in LOG_DIR.iterdir()
             if not path.is_symlink() and path.is_file() and path.suffix == ".log"

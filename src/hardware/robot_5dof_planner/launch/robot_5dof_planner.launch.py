@@ -40,12 +40,12 @@ def generate_launch_description():
     local_port_arg = DeclareLaunchArgument('local_port', default_value='20000')
     remote_ip_arg = DeclareLaunchArgument('remote_ip', default_value='192.168.0.200')
     remote_port_arg = DeclareLaunchArgument('remote_port', default_value='1234')
-    shutdown_log_path_arg = DeclareLaunchArgument(
-        'shutdown_log_path', default_value='/home/user/robot_log/shutdown_info.log'
+    power_log_path_arg = DeclareLaunchArgument(
+        'power_log_path', default_value='/home/user/robot_log/power_info.log'
     )
     foot_update_rate_hz_arg = DeclareLaunchArgument("foot_update_rate_hz", default_value="20.0")
-    max_v_arg = DeclareLaunchArgument("max_v", default_value="0.3")
-    max_a_arg = DeclareLaunchArgument("max_a", default_value="0.3")
+    max_v_arg = DeclareLaunchArgument("max_v", default_value="0.5")
+    max_a_arg = DeclareLaunchArgument("max_a", default_value="0.5")
     max_decel_arg = DeclareLaunchArgument("max_decel", default_value="0.6")
 
     max_w_arg = DeclareLaunchArgument("max_w", default_value="0.3")
@@ -85,7 +85,7 @@ def generate_launch_description():
                 'local_port': LaunchConfiguration('local_port'),
                 'remote_ip': LaunchConfiguration('remote_ip'),
                 'remote_port': LaunchConfiguration('remote_port'),
-                'shutdown_log_path': LaunchConfiguration('shutdown_log_path'),
+                'power_log_path': LaunchConfiguration('power_log_path'),
                 "foot_update_rate_hz": LaunchConfiguration("foot_update_rate_hz"),
                 "max_v": LaunchConfiguration("max_v"),
                 "max_a": LaunchConfiguration("max_a"),
@@ -121,7 +121,7 @@ def generate_launch_description():
             local_port_arg,
             remote_ip_arg,
             remote_port_arg,
-            shutdown_log_path_arg,
+            power_log_path_arg,
             foot_update_rate_hz_arg,
             max_v_arg,
             max_a_arg,

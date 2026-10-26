@@ -460,3 +460,8 @@ enum UpgradeRegister {
 #define SHUTDOWN_REPORT_BASE   0x00A0
 #define SHUTDOWN_REPORT_REGS   3
 
+/* STM32 开机上报（0xFD 通道，上电后一次性推送，非周期状态）
+ * 0x380~0x392 共 19 个保持寄存器，大端；flags/reason/miss 由固件定义，客户端原样留存。 */
+#define BOOT_REPORT_BASE       0x0380
+#define BOOT_REPORT_REGS       19
+

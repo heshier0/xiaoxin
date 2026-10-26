@@ -356,14 +356,17 @@ RobotNode::RobotNode() : Node("robot_controller") {
 	bed_wetting_pub_ = this->create_publisher<std_msgs::msg::String>(
         "bed_wetting_info",
         rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
-    // ---- STM32 关机上报（0xFD 0x00A0 起 3 regs；关机前【一次性】推送）----
-    // 3588 与 STM32 同步掉电：收到即 append+fdatasync 落盘，topic 仅实时补充。
-    // 真机务必把 shutdown_log_path 配到持久目录（/tmp 掉电即失）。
+    // ---- STM32 开关机上报（0xFD 通道，均为一次性推送）----
+    // 关机上报收到即 append+fdatasync 落盘；开机上报记录复位/异常现场。
+    // 真机务必把 power_log_path 配到持久目录（/tmp 掉电即失）。
+    power_log_path_ = declare_parameter<std::string>(
+        "power_log_path", "shutdown_info.log");
     shutdown_info_pub_ = this->create_publisher<std_msgs::msg::String>(
         "shutdown_info",
         rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
-    shutdown_log_path_ = declare_parameter<std::string>(
-        "shutdown_log_path", "shutdown_info.log");
+    boot_info_pub_ = this->create_publisher<std_msgs::msg::String>(
+        "boot_info",
+        rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
 
     // 创建UDP传输
     // Default to loopback for local testing (override via ROS params for real robot hardware).
@@ -842,11 +845,12 @@ RobotNode::RobotNode() : Node("robot_controller") {
             local_ip_.c_str(), local_port_,
             remote_ip_.c_str(), remote_port_);
 
-    // 回读上次关机上报（跨重启追查掉电原因），并打印本功能订阅信息
-    log_last_shutdown_record_();
+    // 回读最近的开关机上报（跨重启追查掉电/复位），并打印本功能订阅信息
+    log_last_power_records_();
     RCLCPP_INFO(get_logger(),
-            "关机上报: 监听 0xFD [0x00A0,0x00A3)；落盘 %s；topic /shutdown_info",
-            shutdown_log_path_.c_str());
+            "开关机上报: 监听 0xFD 关机[0x00A0,0x00A3) / 开机[0x0380,0x0393)；"
+            "共用落盘 %s；topic /shutdown_info、/boot_info",
+            power_log_path_.c_str());
 }
 
 RobotNode::~RobotNode() {
@@ -1668,6 +1672,15 @@ void RobotNode::on_udp_packet(const std::vector<uint8_t>& pkt) {
                     return;
                 }
                 handle_shutdown_report_(raw_value);
+            } else if (reg_addr == BOOT_REPORT_BASE) {
+                // STM32 上电后一次性推送 19 regs（0x380~0x392，复位/异常现场）。
+                if (raw_value.size() < static_cast<size_t>(BOOT_REPORT_REGS)) {
+                    RCLCPP_WARN(this->get_logger(),
+                        "开机上报块不完整 reg=0x%04X qty=%zu（需 %d），丢弃",
+                        reg_addr, raw_value.size(), BOOT_REPORT_REGS);
+                    return;
+                }
+                handle_boot_report_(raw_value);
             } else {
                 // 其他数据（告警、电池等）
                 RCLCPP_DEBUG(this->get_logger(), "%s", format_register_values_hex(raw_value, "ALARM").c_str());
@@ -2107,7 +2120,80 @@ void ensure_parent_dir(const std::string& path)
         }
     }
 }
+
+// 高低 16 位（各自大端）拼成无符号 32 位，仅用于打印。
+uint32_t join_u32(int16_t hi, int16_t lo)
+{
+    return (static_cast<uint32_t>(static_cast<uint16_t>(hi)) << 16) |
+           static_cast<uint32_t>(static_cast<uint16_t>(lo));
+}
+
+std::string format_boot_text(const std::vector<int16_t>& values)
+{
+    std::ostringstream oss;
+    for (int i = 0; i < BOOT_REPORT_REGS; ++i) {
+        char item[16];
+        std::snprintf(item, sizeof(item), "%s%03X:%04X", i == 0 ? "" : " ",
+                      static_cast<unsigned>(BOOT_REPORT_BASE + i),
+                      static_cast<unsigned>(static_cast<uint16_t>(values[static_cast<size_t>(i)])));
+        oss << item;
+    }
+    return oss.str();
+}
+
+std::string format_boot_summary(const std::vector<int16_t>& values)
+{
+    const unsigned head = static_cast<uint16_t>(values[0]);
+    char text[256];
+    std::snprintf(text, sizeof(text),
+                  "reason=0x%02X flags=0x%02X pc=0x%08X lr=0x%08X "
+                  "cfsr=0x%08X hfsr=0x%08X mmfar=0x%08X bfar=0x%08X "
+                  "miss=0x%08X boot=%u exc=%u",
+                  head & 0xFFu, (head >> 8) & 0xFFu,
+                  static_cast<unsigned>(join_u32(values[1], values[2])),
+                  static_cast<unsigned>(join_u32(values[3], values[4])),
+                  static_cast<unsigned>(join_u32(values[5], values[6])),
+                  static_cast<unsigned>(join_u32(values[7], values[8])),
+                  static_cast<unsigned>(join_u32(values[9], values[10])),
+                  static_cast<unsigned>(join_u32(values[11], values[12])),
+                  static_cast<unsigned>(join_u32(values[13], values[14])),
+                  static_cast<unsigned>(join_u32(values[15], values[16])),
+                  static_cast<unsigned>(join_u32(values[17], values[18])));
+    return std::string(text);
+}
 }  // namespace
+
+void RobotNode::append_power_log_(const std::string& tag, const std::string& text)
+{
+    // 本地时间戳 + 事件标签 + 原文，O_APPEND 一行一条。
+    ensure_parent_dir(power_log_path_);
+
+    const auto now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tmv{};
+    localtime_r(&now_t, &tmv);
+    char ts[24];
+    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+
+    std::ostringstream oss;
+    oss << '[' << ts << "] " << tag << ": " << text << '\n';
+    const std::string line = oss.str();
+
+    const int fd = ::open(power_log_path_.c_str(),
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        const ssize_t written = ::write(fd, line.data(), line.size());
+        ::fdatasync(fd);
+        ::close(fd);
+        if (written != static_cast<ssize_t>(line.size())) {
+            RCLCPP_ERROR(this->get_logger(),
+                         "开关机上报落盘写入不完整 %s（%zd/%zu）",
+                         power_log_path_.c_str(), written, line.size());
+        }
+    } else {
+        RCLCPP_ERROR(this->get_logger(), "开关机上报落盘失败 open(%s): %s",
+                     power_log_path_.c_str(), std::strerror(errno));
+    }
+}
 
 void RobotNode::handle_shutdown_report_(const std::vector<int16_t>& raw_value)
 {
@@ -2117,37 +2203,8 @@ void RobotNode::handle_shutdown_report_(const std::vector<int16_t>& raw_value)
     std::snprintf(text, sizeof(text), "A0:%04X A1:%04X A2:%04X",
                   to_u16(raw_value[0]), to_u16(raw_value[1]), to_u16(raw_value[2]));
 
-    // ① 先落盘（掉电追查主通道）：本地时间戳 + 寄存器原文，O_APPEND 一行一条
-    ensure_parent_dir(shutdown_log_path_);
-
-    const auto now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    std::tm tmv{};
-    localtime_r(&now_t, &tmv);
-    char ts[24];
-    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
-
-    std::string line;
-    {
-        std::ostringstream oss;
-        oss << '[' << ts << "] STM32 关机上报: " << text << '\n';
-        line = oss.str();
-    }
-
-    const int fd = ::open(shutdown_log_path_.c_str(),
-                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        const ssize_t written = ::write(fd, line.data(), line.size());
-        ::fdatasync(fd);
-        ::close(fd);
-        if (written != static_cast<ssize_t>(line.size())) {
-            RCLCPP_ERROR(this->get_logger(),
-                         "关机上报落盘写入不完整 %s（%zd/%zu）",
-                         shutdown_log_path_.c_str(), written, line.size());
-        }
-    } else {
-        RCLCPP_ERROR(this->get_logger(), "关机上报落盘失败 open(%s): %s",
-                     shutdown_log_path_.c_str(), std::strerror(errno));
-    }
+    // ① 先落盘（掉电追查主通道）
+    append_power_log_("STM32 关机上报", text);
 
     // ② 再发 topic（纯文本，echo/grep 可读；订阅方正则 A0:([0-9A-F]{4}) 即可解析）
     std_msgs::msg::String msg;
@@ -2159,25 +2216,47 @@ void RobotNode::handle_shutdown_report_(const std::vector<int16_t>& raw_value)
                 text, static_cast<unsigned>(to_u16(raw_value[0])));
 }
 
-void RobotNode::log_last_shutdown_record_()
+void RobotNode::handle_boot_report_(const std::vector<int16_t>& raw_value)
 {
-    // 开机回读末行：上次掉电原因只能靠落盘文件跨重启追查
-    std::ifstream ifs(shutdown_log_path_);
+    const std::string text = format_boot_text(raw_value);
+    const std::string summary = format_boot_summary(raw_value);
+
+    append_power_log_("STM32 开机上报", text);
+
+    std_msgs::msg::String msg;
+    msg.data = text;
+    boot_info_pub_->publish(msg);
+
+    RCLCPP_WARN(this->get_logger(), "收到 STM32 开机上报: %s", summary.c_str());
+    RCLCPP_INFO(this->get_logger(), "开机上报原文: %s", text.c_str());
+}
+
+void RobotNode::log_last_power_records_()
+{
+    constexpr size_t kTailLines = 5;
+
+    std::ifstream ifs(power_log_path_);
     if (!ifs.is_open()) {
-        RCLCPP_INFO(this->get_logger(), "无历史关机上报记录（%s 尚不存在）",
-                    shutdown_log_path_.c_str());
+        RCLCPP_INFO(this->get_logger(), "无历史开关机上报记录（%s 尚不存在）",
+                    power_log_path_.c_str());
         return;
     }
-    std::string last;
+    std::vector<std::string> lines;
     for (std::string line; std::getline(ifs, line);) {
         if (!line.empty()) {
-            last = line;
+            lines.push_back(std::move(line));
         }
     }
-    if (last.empty()) {
-        RCLCPP_INFO(this->get_logger(), "关机上报记录文件为空（%s）",
-                    shutdown_log_path_.c_str());
+    if (lines.empty()) {
+        RCLCPP_INFO(this->get_logger(), "开关机上报记录文件为空（%s）",
+                    power_log_path_.c_str());
         return;
     }
-    RCLCPP_WARN(this->get_logger(), "上次关机上报记录: %s", last.c_str());
+
+    const size_t begin = lines.size() > kTailLines ? lines.size() - kTailLines : 0;
+    RCLCPP_WARN(this->get_logger(), "最近开关机上报记录（末 %zu 条，%s）:",
+                lines.size() - begin, power_log_path_.c_str());
+    for (size_t i = begin; i < lines.size(); ++i) {
+        RCLCPP_WARN(this->get_logger(), "  %s", lines[i].c_str());
+    }
 }

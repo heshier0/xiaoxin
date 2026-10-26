@@ -64,6 +64,7 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr bed_wetting_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr shutdown_info_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr boot_info_pub_;
     
     // 订阅 planner 发送的目标关节值（用于替代单片机反馈）
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr planner_target_sub_;
@@ -122,8 +123,8 @@ private:
     std::string remote_ip_;
     uint16_t remote_port_;
 
-    // STM32 关机上报落盘路径（真机须配持久目录，/tmp 掉电即失）
-    std::string shutdown_log_path_;
+    // STM32 开关机上报共用落盘路径（真机须配持久目录，/tmp 掉电即失）
+    std::string power_log_path_;
 
     std::vector<std::string> left_hand_joint_names_;
     std::vector<std::string> right_hand_joint_names_;
@@ -192,9 +193,11 @@ private:
     void chest_cmd_cb(const std_msgs::msg::String::SharedPtr msg);
     void planner_target_cb(const sensor_msgs::msg::JointState::SharedPtr msg);
 
-    // STM32 关机上报（0xFD 0x00A0 起 3 regs；关机前一次性推送 → 立即落盘 + /shutdown_info）
+    // STM32 开关机上报均为一次性推送，共用日志文件，topic 分开。
     void handle_shutdown_report_(const std::vector<int16_t>& raw_value);
-    void log_last_shutdown_record_();
+    void handle_boot_report_(const std::vector<int16_t>& raw_value);
+    void append_power_log_(const std::string& tag, const std::string& text);
+    void log_last_power_records_();
 
     void on_battery_timer();
     void on_hand_state_timer();
