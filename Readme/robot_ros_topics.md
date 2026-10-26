@@ -153,6 +153,9 @@ ros2 topic info /scan -v
 | `/ultrasonic_ranges` | `std_msgs/msg/Int16MultiArray` | 超声波测距 |
 | `/joint_states` | `sensor_msgs/msg/JointState` | 全身关节状态 |
 | `/bed_wetting_info` | `std_msgs/msg/String` | 护理相关传感器信息 |
+| `/upgrade_status` | `std_msgs/msg/String` | MCU 升级进度 JSON，字段为 `stage`、`percent`、`deviceType`、`finished` |
+
+MCU 升级由 task service 的 `POST /stm32Upgrade` 触发。请求至少包含 `fileName`、`fileVer`；需要从平台下载时同时传 `fileUrl`。task service 下载完成后在 `4333` 端口提供文件，`robot_control_node` 根据文件名选择目标板卡并向 STM32 写入 `0x300` 开始的升级寄存器。
 
 ### 4.3 手部动作（`hand_action_server`，同进程）
 

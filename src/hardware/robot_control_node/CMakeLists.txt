@@ -69,6 +69,7 @@ include_directories(
 add_executable(robot_controller 
   src/main.cpp 
   src/modbus.cpp
+  src/mcu_upgrade.cpp
   src/unix_socket_server.cpp
   src/robot_unit/robot_arm.cpp
   src/robot_unit/robot_hand.cpp
@@ -137,6 +138,11 @@ if(BUILD_TESTING)
   # 发布构建也必须执行断言，不能让报警回归测试变成空检查。
   target_compile_options(test_robot_alarm_snapshot PRIVATE -UNDEBUG)
   add_test(NAME robot_alarm_snapshot COMMAND test_robot_alarm_snapshot)
+  add_executable(test_mcu_upgrade
+    test/test_mcu_upgrade.cpp
+    src/mcu_upgrade.cpp)
+  target_compile_options(test_mcu_upgrade PRIVATE -UNDEBUG)
+  add_test(NAME mcu_upgrade COMMAND test_mcu_upgrade)
 endif()
 
 ament_package()

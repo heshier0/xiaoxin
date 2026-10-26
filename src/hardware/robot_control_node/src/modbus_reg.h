@@ -254,18 +254,15 @@
 
 //update cmd
 enum UpgradeRegister {
-    REG_UPGRADE_CMD     = 0x90,
-    REG_DEVICE_ADDR     = 0x91,
-    REG_PACKET_LENGTH   = 0x92,
-    REG_TOTAL_LENGTH_H  = 0x93,
-    REG_TOTAL_LENGTH_L  = 0x94,
-    REG_CHECKSUM        = 0x95,
-    REG_PACKET_INDEX    = 0x96,
-    REG_VERSION         = 0x97,
-    REG_DEVICE_FLAG     = 0x98,
-    REG_DEVICE_TYPE     = 0x99,
-    REG_DATA_BAK_ADDR   = 0x9A,
-    REG_DATA_BUF_START  = 0xA0
+    REG_UPGRADE_CMD      = 0x0300, // 0：空闲 1：正在升级
+    REG_UPGRADE_PROGRESS = 0x0301, // 0：开始升级 1：开始下载数据 2：STM32传送数据到电机
+    REG_UPGRADE_TYPE     = 0x0302, // 15:Y15 19:Y19 25:Y25
+    REG_UPGRADE_CHECKSUM = 0x0303, // 升级包校验和
+    REG_UPGRADE_SIZE_H   = 0x0304, 
+    REG_UPGRADE_SIZE_L   = 0x0305,
+    REG_UPGRADE_PORT     = 0x0306, //0x01:左臂 0x02:地盘点击 0x03:右臂
+    REG_UPGRADE_COUNT    = 0x0307,
+    REG_UPGRADE_IDS      = 0x0308
 };
 
 // 定时器上报寄存器

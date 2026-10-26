@@ -133,6 +133,40 @@ def reporting_functions():
     return scope, calls
 
 
+def test_upgrade_download_is_atomic_and_removes_partial_file(tmp_path):
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "download_upgrade_package")
+    target_dir = tmp_path / "upgraded"
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size):
+            assert chunk_size == 64 * 1024
+            return iter((b"firm", b"ware"))
+
+    scope = {
+        "secure_filename": lambda value: value,
+        "requests": SimpleNamespace(get=lambda *args, **kwargs: Response()),
+        "UPGRADED_DIR": target_dir, "MAX_UPGRADE_FILE_SIZE": 1024,
+        "uuid": SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="test")),
+        "os": __import__("os"),
+        "logger": SimpleNamespace(info=lambda *_: None),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), "exec"), scope)
+    result = scope["download_upgrade_package"]("https://server/fw.bin", "Y25_cp.bin")
+    assert result.read_bytes() == b"firmware"
+    assert not list(target_dir.glob("*.part"))
+
+
 def test_recovered_point_arrival_reports_name_without_finishing_task():
     scope, calls = reporting_functions()
     result = {"task_id": "task-1", "attempt_id": "attempt-1", "task_kind": "NAVIGATION",

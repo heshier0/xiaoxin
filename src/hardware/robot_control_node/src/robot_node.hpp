@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -16,6 +17,7 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "geometry_msgs/msg/vector3.hpp"
 #include "moveit_follow_joint_server.hpp"
+#include "mcu_upgrade.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "robot_control_node/msg/arm_side_state.hpp"
 #include "robot_control_node/msg/foot_side_state.hpp"
@@ -65,6 +67,7 @@ private:
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr bed_wetting_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr shutdown_info_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr boot_info_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr upgrade_status_pub_;
     
     // 订阅 planner 发送的目标关节值（用于替代单片机反馈）
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr planner_target_sub_;
@@ -125,6 +128,15 @@ private:
 
     // STM32 开关机上报共用落盘路径（真机须配持久目录，/tmp 掉电即失）
     std::string power_log_path_;
+    uint16_t upgrade_http_port_{4333};
+    std::mutex upgrade_mutex_;
+    std::deque<mcu_upgrade::Target> upgrade_targets_;
+    std::string upgrade_file_name_;
+    uint16_t upgrade_checksum_{0};
+    uint32_t upgrade_file_size_{0};
+    size_t upgrade_completed_devices_{0};
+    uint8_t upgrade_last_percent_{0};
+    bool upgrade_active_{false};
 
     std::vector<std::string> left_hand_joint_names_;
     std::vector<std::string> right_hand_joint_names_;
@@ -190,6 +202,8 @@ private:
     void set_cmd_vel_cb(const geometry_msgs::msg::Twist::SharedPtr msg);
     void set_head_pos_cb(const geometry_msgs::msg::Vector3::SharedPtr msg);
     void upgrade_cb(const std_msgs::msg::String::SharedPtr msg);
+    void send_next_upgrade_target_();
+    void handle_upgrade_progress_(const std::vector<int16_t>& raw_value);
     void chest_cmd_cb(const std_msgs::msg::String::SharedPtr msg);
     void planner_target_cb(const sensor_msgs::msg::JointState::SharedPtr msg);
 

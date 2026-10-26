@@ -96,6 +96,7 @@ logger = logging.getLogger("robot_pgm_service")
 
 # ===================== 配置常量 =====================
 UPGRADED_DIR = Path("/home/user/upgraded")
+MAX_UPGRADE_FILE_SIZE = 64 * 1024 * 1024
 
 ROBOT_NAV_URL = "http://localhost:2333/navigate_to_pose"
 ROBOT_NAV_STATE_URL = "http://localhost:2333/nav_state"
@@ -1960,6 +1961,44 @@ def download_upgraded_file(filename):
         logger.error(f"❌ 发送文件失败 {filename}: {e}")
         return jsonify({"code": -1, "msg": "Internal error"}), 500
 
+
+def download_upgrade_package(source_url, file_name):
+    """下载完整升级包并原子替换，避免 MCU 读取未完成的文件。"""
+    safe_name = secure_filename(file_name)
+    if not safe_name or safe_name != file_name:
+        raise ValueError("升级文件名不安全")
+    if not isinstance(source_url, str) or not source_url.startswith(("http://", "https://")):
+        raise ValueError("fileUrl 必须是 HTTP 或 HTTPS 地址")
+
+    UPGRADED_DIR.mkdir(parents=True, exist_ok=True)
+    target = UPGRADED_DIR / safe_name
+    temp_path = UPGRADED_DIR / f".{safe_name}.{uuid.uuid4().hex}.part"
+    size = 0
+    try:
+        with requests.get(source_url, stream=True, timeout=(10, 300)) as response:
+            response.raise_for_status()
+            with temp_path.open("xb") as output:
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > MAX_UPGRADE_FILE_SIZE:
+                        raise ValueError("升级包超过 64 MiB")
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+        if size == 0:
+            raise ValueError("升级包为空")
+        os.replace(temp_path, target)
+        logger.info("STM32 升级包下载完成: %s (%s bytes)", target, size)
+        return target
+    except Exception:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
 @app.route("/exeRobotTask", methods=["POST"])
 def exe_robot_task():
     try:
@@ -2025,16 +2064,29 @@ def send_stm32_upgrade():
 
         file_name = client_data.get("fileName")
         file_ver = client_data.get("fileVer")
+        file_url = client_data.get("fileUrl")
 
         if not file_name or not isinstance(file_name, str) or not file_name.strip():
             return jsonify({"code": -1, "msg": "缺少有效的 fileName"})
         if not file_ver or not isinstance(file_ver, str):
             return jsonify({"code": -1, "msg": "缺少有效的 fileVer"})
 
+        safe_name = secure_filename(file_name)
+        if not safe_name or safe_name != file_name:
+            return jsonify({"code": -1, "msg": "fileName 不安全"})
+        try:
+            if file_url:
+                download_upgrade_package(file_url, safe_name)
+            elif not (UPGRADED_DIR / safe_name).is_file():
+                return jsonify({"code": -1, "msg": "缺少 fileUrl，且本地升级包不存在"})
+        except Exception as error:
+            logger.error("❌ 下载 STM32 升级包失败: %s", error)
+            return jsonify({"code": -1, "msg": f"升级包下载失败: {error}"})
+
         upgrade_request = {
             "version": file_ver,
-            "file": file_name,
-            "url": "/home/user/upgraded/"
+            "file": safe_name,
+            "url": str(UPGRADED_DIR)
         }
 
         if ROS2_AVAILABLE:
