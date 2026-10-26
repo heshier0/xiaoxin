@@ -137,6 +137,15 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
     "front_stop_speed_gain",
     rclcpp::ParameterValue(front_stop_speed_gain_));
   declare_parameter(
+    "front_emergency_stop_enabled",
+    rclcpp::ParameterValue(front_emergency_stop_enabled_));
+  declare_parameter(
+    "front_emergency_stop_distance",
+    rclcpp::ParameterValue(front_emergency_stop_distance_));
+  declare_parameter(
+    "front_emergency_stop_lateral_margin",
+    rclcpp::ParameterValue(front_emergency_stop_lateral_margin_));
+  declare_parameter(
     "doorway_side_frame_y_margin",
     rclcpp::ParameterValue(doorway_side_frame_y_margin_));
   declare_parameter(
@@ -257,6 +266,9 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
   get_parameter("final_goal_yaw_managed_by_post_spin", final_goal_yaw_managed_by_post_spin_);
   get_parameter("front_stop_base_distance", front_stop_base_distance_);
   get_parameter("front_stop_speed_gain", front_stop_speed_gain_);
+  get_parameter("front_emergency_stop_enabled", front_emergency_stop_enabled_);
+  get_parameter("front_emergency_stop_distance", front_emergency_stop_distance_);
+  get_parameter("front_emergency_stop_lateral_margin", front_emergency_stop_lateral_margin_);
   get_parameter("doorway_side_frame_y_margin", doorway_side_frame_y_margin_);
   get_parameter("laser_offset_x", laser_offset_x_);
   get_parameter("laser_offset_y", laser_offset_y_);
@@ -973,9 +985,60 @@ void ControllerServer::computeAndPublishVelocity()
   }
 
   if (generic_realtime_avoidance_only_) {
-    // In generic mode obstacle handling belongs to RPP + the costmaps. Avoid
-    // scanning and classifying the same LaserScan again in this downstream
-    // server: that result was ignored and consumed part of the 15 Hz budget.
+    // 普通障碍交给 DWB 和代价地图；这里仅保留机器人正前方的近场紧急停车。
+    bool emergency_front_obstacle = false;
+    double emergency_x = 0.0;
+    double emergency_y = 0.0;
+    if (front_emergency_stop_enabled_) {
+      std::lock_guard<std::mutex> lock(scan_mutex_);
+      const double scan_age = latest_scan_ == nullptr ?
+        std::numeric_limits<double>::infinity() :
+        (now() - rclcpp::Time(latest_scan_->header.stamp)).seconds();
+      if (latest_scan_ != nullptr && scan_age >= -0.05 && scan_age <= 0.5) {
+        int consecutive_hits = 0;
+        const double laser_cos_yaw = std::cos(laser_yaw_);
+        const double laser_sin_yaw = std::sin(laser_yaw_);
+        for (size_t i = 0; i < latest_scan_->ranges.size(); ++i) {
+          const double range = latest_scan_->ranges[i];
+          if (!std::isfinite(range) || range < latest_scan_->range_min ||
+            range > latest_scan_->range_max)
+          {
+            consecutive_hits = 0;
+            continue;
+          }
+          const double angle = latest_scan_->angle_min + i * latest_scan_->angle_increment;
+          const double laser_x = range * std::cos(angle);
+          double laser_y = range * std::sin(angle);
+          if (laser_flip_y_) {
+            laser_y = -laser_y;
+          }
+          const double base_x = laser_offset_x_ + laser_cos_yaw * laser_x -
+            laser_sin_yaw * laser_y;
+          const double base_y = laser_offset_y_ + laser_sin_yaw * laser_x +
+            laser_cos_yaw * laser_y;
+          if (base_x > 0.0 && base_x < front_emergency_stop_distance_ &&
+            std::abs(base_y) < front_emergency_stop_lateral_margin_)
+          {
+            emergency_x = base_x;
+            emergency_y = base_y;
+            if (++consecutive_hits >= 3) {
+              emergency_front_obstacle = true;
+              break;
+            }
+          } else {
+            consecutive_hits = 0;
+          }
+        }
+      }
+    }
+    if (emergency_front_obstacle) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *this->get_clock(), 1000,
+        "Emergency front stop: x_base=%.2f y_base=%.2f",
+        emergency_x, emergency_y);
+      publishZeroVelocity();
+      return;
+    }
     scene_mode_ = SCENE_OPEN;
     scene_progress_pose_valid_ = false;
     doorway_centerline_mode_active_ = false;
@@ -2546,6 +2609,10 @@ ControllerServer::dynamicParametersCallback(std::vector<rclcpp::Parameter> param
         front_stop_base_distance_ = parameter.as_double();
       } else if (name == "front_stop_speed_gain") {
         front_stop_speed_gain_ = parameter.as_double();
+      } else if (name == "front_emergency_stop_distance") {
+        front_emergency_stop_distance_ = parameter.as_double();
+      } else if (name == "front_emergency_stop_lateral_margin") {
+        front_emergency_stop_lateral_margin_ = parameter.as_double();
       } else if (name == "doorway_side_frame_y_margin") {
         doorway_side_frame_y_margin_ = parameter.as_double();
       } else if (name == "laser_offset_x") {
@@ -2572,11 +2639,15 @@ ControllerServer::dynamicParametersCallback(std::vector<rclcpp::Parameter> param
         doorway_transit_max_angular_speed_ = parameter.as_double();
       } else if (name == "doorway_transit_hold_sec") {
         doorway_transit_hold_sec_ = parameter.as_double();
+      }
+    } else if (type == ParameterType::PARAMETER_BOOL) {
+      if (name == "staged_goal_mode") {
+        staged_goal_mode_ = parameter.as_bool();
       } else if (name == "generic_realtime_avoidance_only") {
         generic_realtime_avoidance_only_ = parameter.as_bool();
+      } else if (name == "front_emergency_stop_enabled") {
+        front_emergency_stop_enabled_ = parameter.as_bool();
       }
-    } else if (type == ParameterType::PARAMETER_BOOL && name == "staged_goal_mode") {
-      staged_goal_mode_ = parameter.as_bool();
     }
   }
 

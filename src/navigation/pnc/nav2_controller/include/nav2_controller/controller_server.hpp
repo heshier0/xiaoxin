@@ -328,6 +328,9 @@ protected:
   rclcpp::Time final_goal_latch_start_;
   double front_stop_base_distance_{0.31};
   double front_stop_speed_gain_{0.55};
+  bool front_emergency_stop_enabled_{true};
+  double front_emergency_stop_distance_{0.18};
+  double front_emergency_stop_lateral_margin_{0.20};
   double doorway_side_frame_y_margin_{0.08};
   double laser_offset_x_{0.29374};
   double laser_offset_y_{-0.003};

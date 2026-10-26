@@ -1,8 +1,8 @@
-<!-- 每秒重规划；清图、等待和脱困统一交由任务管理层，避免两层恢复相互叠加。 -->
+<!-- 以 3Hz 重规划；清图、等待和脱困统一交由任务管理层，避免两层恢复相互叠加。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <PipelineSequence name="NavigateWithContinuousReplanning">
-      <RateController hz="1.0">
+      <RateController hz="3.0">
         <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
       </RateController>
       <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>

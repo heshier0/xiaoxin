@@ -34,20 +34,31 @@ def test_inverted_scan_retains_both_sides_at_height_boundary(profile):
 
 
 @pytest.mark.parametrize('profile', ['origin', 'depth_obstacles'])
-def test_bed_corner_echoes_enter_full_width_stop_zone(profile):
+def test_bed_corner_echoes_enter_wide_slowdown_zone(profile):
     params = yaml.safe_load((ROOT / f'params/nav2_params_{profile}.yaml').read_text())
     local = params['local_costmap']['local_costmap']['ros__parameters']
     footprint = ast.literal_eval(local['footprint'])
     width = max(abs(y) for x, y in footprint) + local['footprint_padding']
     monitor = params['collision_monitor']['ros__parameters']
-    stop = monitor['StopFront']
-    xs, ys = stop['points'][::2], stop['points'][1::2]
-    assert stop['action_type'] == 'stop'
-    assert max(ys) >= width and min(ys) <= -width
-    assert min(xs) <= max(x for x, y in footprint) + local['footprint_padding']
-    # 事故回波在 y≈0.148 m，旧中央停车带无法覆盖；两侧都要保护。
+    slowdown = monitor['StopNearWide']
+    xs, ys = slowdown['points'][::2], slowdown['points'][1::2]
+    assert slowdown['action_type'] == 'slowdown'
+    assert max(ys) >= min(width, 0.25) and min(ys) <= -min(width, 0.25)
+    assert min(xs) <= max(x for x, y in footprint)
+    # 事故回波在 y≈0.148 m，两侧都必须进入近场减速区。
     for y in (0.148, -0.148):
         assert min(xs) <= 0.415 <= max(xs) and min(ys) <= y <= max(ys)
+
+
+@pytest.mark.parametrize('profile', ['origin', 'depth_obstacles'])
+def test_emergency_stop_is_limited_to_front_center(profile):
+    params = yaml.safe_load((ROOT / f'params/nav2_params_{profile}.yaml').read_text())
+    monitor = params['collision_monitor']['ros__parameters']
+    stop = monitor['StopFrontCenter']
+    xs, ys = stop['points'][::2], stop['points'][1::2]
+    assert stop['action_type'] == 'stop'
+    assert min(xs) == 0.28 and max(xs) == 0.42
+    assert min(ys) == -0.10 and max(ys) == 0.10
 
 
 def test_depth_profile_feeds_final_collision_monitor():

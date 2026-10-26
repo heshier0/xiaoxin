@@ -58,14 +58,14 @@ def test_regular_navigation_bts_use_position_goal_checker():
         )
 
 
-def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
+def test_regular_navigation_bts_smooth_paths_and_replan_at_three_hz():
     for bt_name in ("single.xml", "multiple.xml"):
         tree = ET.parse(BT_DIR / bt_name)
         rate_controllers = tree.findall(".//RateController")
         smooth_nodes = tree.findall(".//SmoothPath")
 
         assert rate_controllers, f"{bt_name} has no RateController"
-        assert all(node.attrib.get("hz") == "1.5" for node in rate_controllers)
+        assert all(node.attrib.get("hz") == "3.0" for node in rate_controllers)
         assert smooth_nodes, f"{bt_name} has no SmoothPath node"
         assert all(
             node.attrib.get("unsmoothed_path") == "{path}" and
@@ -74,12 +74,18 @@ def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
             for node in smooth_nodes
         )
 
+    for bt_name in ("nav_v2_replan_wait.xml", "nav_v2_through_replan_wait.xml"):
+        tree = ET.parse(BT_DIR / bt_name)
+        rate_controllers = tree.findall(".//RateController")
+        assert rate_controllers, f"{bt_name} has no RateController"
+        assert all(node.attrib.get("hz") == "3.0" for node in rate_controllers)
 
-def test_regular_navigation_controller_recovery_replans_before_spin():
+
+def test_regular_navigation_controller_recovery_uses_clear_and_wait_only():
     for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
         with params_file.open("r", encoding="utf-8") as stream:
             params = yaml.safe_load(stream)
-        assert params["controller_server"]["ros__parameters"]["failure_tolerance"] == 1.5
+        assert params["controller_server"]["ros__parameters"]["failure_tolerance"] == 3.0
 
     for bt_name in ("single.xml", "multiple.xml"):
         tree = ET.parse(BT_DIR / bt_name)
@@ -90,13 +96,13 @@ def test_regular_navigation_controller_recovery_replans_before_spin():
         clears = recovery.findall("./ClearEntireCostmap")
         services = {node.attrib.get("service_name") for node in clears}
         assert "local_costmap/clear_entirely_local_costmap" in services
-        assert "global_costmap/clear_entirely_global_costmap" not in services
+        assert "global_costmap/clear_entirely_global_costmap" in services
         wait = recovery.find("./Wait")
         assert wait is not None
-        assert wait.attrib["wait_duration"] == "0.15"
-        # A spin remains available only in the later general recovery fallback.
-        assert tree.find(".//RecoveryNode/Fallback/Spin") is not None or tree.find(".//Spin") is not None
+        assert wait.attrib["wait_duration"] == "0.3"
         assert tree.find(".//BackUp") is None
+        assert tree.find(".//DriveOnHeading") is None
+        assert tree.find(".//Spin") is None
 
 
 def test_go_home_uses_early_bidirectional_spin():
@@ -130,22 +136,26 @@ def test_nav_v2_disables_business_layer_stuck_motion_recovery():
     assert "self.queue_doorway_centering_enabled = False" in text
 
 
-def test_velocity_smoother_preserves_the_guarded_reverse_command():
+def test_velocity_smoother_and_controllers_have_compatible_limits():
     for params_file in (PARAMS_FILE, DEPTH_PARAMS_FILE):
         with params_file.open("r", encoding="utf-8") as stream:
             params = yaml.safe_load(stream)
         smoother = params["velocity_smoother"]["ros__parameters"]
         controller = params["controller_server"]["ros__parameters"]
         follow_path = controller["FollowPath"]
+        go_home = controller["GoHomeFollowPath"]
         behavior = params["behavior_server"]["ros__parameters"]
         min_velocity = smoother["min_velocity"]
         assert min_velocity == [-0.08, 0.0, -0.83]
         assert smoother["max_velocity"] == [0.53, 0.0, 0.87]
         assert smoother["max_accel"] == [0.75, 0.0, 1.50]
         assert smoother["max_decel"] == [-1.17, 0.0, -1.67]
-        assert follow_path["desired_linear_vel"] == 0.50
-        assert follow_path["doorway_transit_max_linear_vel"] == 0.17
-        assert follow_path["doorway_transit_max_angular_vel"] == 0.17
+        assert follow_path["max_vel_x"] == 0.50
+        assert follow_path["max_speed_xy"] == 0.50
+        assert follow_path["acc_lim_x"] == 0.75
+        assert follow_path["decel_lim_x"] == -1.17
+        assert follow_path["max_vel_theta"] == 0.55
+        assert go_home["desired_linear_vel"] == 0.16
         assert controller["doorway_align_min_forward_speed"] == 0.10
         assert controller["doorway_transit_speed"] == 0.15
         assert controller["doorway_transit_max_angular_speed"] == 0.12
@@ -154,7 +164,7 @@ def test_velocity_smoother_preserves_the_guarded_reverse_command():
         assert behavior["rotational_acc_lim"] == 0.83
 
 
-def test_single_navigation_preserves_global_dynamic_obstacles_during_controller_recovery():
+def test_single_navigation_refreshes_both_costmaps_during_controller_recovery():
     tree = ET.parse(BT_DIR / "single.xml")
     controller_recovery = tree.find(".//Sequence[@name='ControllerRecovery']")
     assert controller_recovery is not None
@@ -162,54 +172,47 @@ def test_single_navigation_preserves_global_dynamic_obstacles_during_controller_
         node.attrib.get("service_name")
         for node in controller_recovery.findall("./ClearEntireCostmap")
     }
-    # Clear local controller state, but keep global obstacle markings so the
-    # 1.5 Hz planner can route around a persistent person/obstacle. Global
-    # clearing remains available only if the planner itself later fails.
     assert "local_costmap/clear_entirely_local_costmap" in services
-    assert "global_costmap/clear_entirely_global_costmap" not in services
+    assert "global_costmap/clear_entirely_global_costmap" in services
     assert tree.find(
         ".//Sequence[@name='PlannerRecovery']/ClearEntireCostmap"
         "[@service_name='global_costmap/clear_entirely_global_costmap']"
     ) is not None
 
 
-def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
+def test_normal_navigation_uses_dwb_and_go_home_keeps_rpp():
     params = _controller_params()
     position_checker = params["position_goal_checker"]
     follow_path = params["FollowPath"]
 
-    assert params["controller_plugins"] == ["FollowPath"]
+    go_home = params["GoHomeFollowPath"]
+    assert params["controller_plugins"] == ["FollowPath", "GoHomeFollowPath"]
     assert position_checker["xy_goal_tolerance"] == 0.14
     assert position_checker["yaw_goal_tolerance"] == 3.14
-    assert follow_path["plugin"] == (
+    assert follow_path["plugin"] == "dwb_core::DWBLocalPlanner"
+    assert follow_path["max_vel_x"] == 0.50
+    assert follow_path["max_speed_xy"] == 0.50
+    assert follow_path["acc_lim_x"] == 0.75
+    assert follow_path["decel_lim_x"] == -1.17
+    assert follow_path["vx_samples"] == 9
+    assert follow_path["vtheta_samples"] == 20
+    assert "BaseObstacle" in follow_path["critics"]
+    assert go_home["plugin"] == (
         "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
     )
-    assert "primary_controller" not in follow_path
-    assert follow_path["desired_linear_vel"] == 0.50
-    assert follow_path["lookahead_dist"] == 0.85
-    assert follow_path["min_lookahead_dist"] == 0.60
-    assert follow_path["max_lookahead_dist"] == 1.20
-    assert follow_path["lookahead_time"] == 3.5
-    assert follow_path["min_approach_linear_velocity"] == 0.083
-    assert follow_path["approach_velocity_scaling_dist"] == 0.35
-    assert follow_path["regulated_linear_scaling_min_radius"] == 0.45
-    assert follow_path["regulated_linear_scaling_min_speed"] == 0.133
-    assert follow_path["cost_scaling_dist"] == 0.35
-    assert follow_path["cost_scaling_gain"] == 1.0
-    assert follow_path["use_rotate_to_heading"] is True
-    assert follow_path["rotate_to_goal_heading"] is False
-    assert follow_path["rotate_to_heading_min_angle"] == 0.35
-    assert follow_path["rotate_to_heading_angular_vel"] == 0.33
-    assert follow_path["max_angular_accel"] == 2.50
+    assert go_home["desired_linear_vel"] == 0.16
+    assert go_home["allow_reversing"] is False
 
 
-def test_go_home_reuses_the_single_rpp_controller():
+def test_go_home_uses_the_dedicated_rpp_controller():
     params = _controller_params()
     go_home_follow_path = _follow_path_nodes("go_home.xml")[0]
 
-    assert go_home_follow_path.attrib["controller_id"] == "FollowPath"
+    assert go_home_follow_path.attrib["controller_id"] == "GoHomeFollowPath"
     assert go_home_follow_path.attrib["goal_checker_id"] == "position_goal_checker"
-    assert "GoHomeFollowPath" not in params
+    assert params["GoHomeFollowPath"]["plugin"] == (
+        "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+    )
 
 
 def test_default_local_costmap_does_not_require_depth_points():
@@ -361,18 +364,19 @@ def test_controller_server_does_not_override_nav2_for_ordinary_obstacles():
     branch = text.split("if (generic_realtime_avoidance_only_) {", 1)[1]
     branch = branch.split("scene_mode_ = SCENE_OPEN;", 1)[0]
 
-    assert "publishZeroVelocity()" not in branch
+    assert "front_emergency_stop_distance_" in branch
+    assert "Emergency front stop" in branch
+    assert "close_obstacle_in_path" not in branch
 
 
-def test_generic_avoidance_skips_unused_scan_scene_classification():
+def test_generic_avoidance_only_scans_for_near_field_emergency_stop():
     text = CONTROLLER_SERVER_FILE.read_text(encoding="utf-8")
 
-    generic_branch = text.index("if (generic_realtime_avoidance_only_) {")
-    scan_processing = text.index(
-        "std::lock_guard<std::mutex> lock(scan_mutex_);",
-        generic_branch,
-    )
-    assert generic_branch < scan_processing
+    generic_branch = text.split("if (generic_realtime_avoidance_only_) {", 1)[1]
+    generic_branch = generic_branch.split("scene_mode_ = SCENE_OPEN;", 1)[0]
+    assert "front_emergency_stop_enabled_" in generic_branch
+    assert "front_emergency_stop_lateral_margin_" in generic_branch
+    assert "doorway" not in generic_branch
 
 
 def test_rpp_can_disable_terminal_goal_rotation_independently():
@@ -390,6 +394,13 @@ def test_task_yaw_alignment_defaults_to_safe_cmd_vel_chain():
     assert 'DIRECT_CMD_TOPIC = "/cmd_vel_alignment"' in text
     assert 'SINGLE_FINAL_ACCEPT_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_ACCEPT_DISTANCE", "0.14"))' in text
     assert 'SINGLE_FINAL_YAW_ALIGN_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_ALIGN_DISTANCE", "0.14"))' in text
+    assert 'ROBOT_SINGLE_FINAL_YAW_TOLERANCE", "0.15"' in text
+    assert 'ROBOT_SINGLE_FINAL_REFINE_TIMEOUT", "15.0"' in text
+    assert 'ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.3"' in text
+    assert 'ROBOT_SINGLE_FINAL_ALIGN_MIN_SPEED", "0.07"' in text
+    assert 'ROBOT_SINGLE_FINAL_ALIGN_MAX_SPEED", "0.22"' in text
+    assert 'ROBOT_SINGLE_FINAL_DIRECT_YAW_GAIN", "0.75"' in text
+    assert 'ROBOT_POST_GOAL_SELF_LOCALIZATION_ENABLED", "false"' in text
 
 
 def test_velocity_commands_have_one_writer_into_smoother():
@@ -423,6 +434,22 @@ def test_task_manager_owns_final_stable_hold_constant():
     text = NAVIGATION_TASK_MANAGER_FILE.read_text(encoding="utf-8")
     assert 'ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC' in text
     assert 'SINGLE_FINAL_STABLE_HOLD_SEC = float(' in text
+    assert 'ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.3"' in text
+
+
+def test_controller_server_exposes_emergency_stop_parameters():
+    text = CONTROLLER_SERVER_FILE.read_text(encoding="utf-8")
+    params = _controller_params()
+    for name in (
+        "front_emergency_stop_enabled",
+        "front_emergency_stop_distance",
+        "front_emergency_stop_lateral_margin",
+    ):
+        assert f'declare_parameter(\n    "{name}"' in text
+        assert name in params
+    assert params["front_emergency_stop_enabled"] is True
+    assert params["front_emergency_stop_distance"] == 0.18
+    assert params["front_emergency_stop_lateral_margin"] == 0.20
 
 
 def test_r32_drift_monitor_is_route_agnostic_and_emits_context_snapshots():

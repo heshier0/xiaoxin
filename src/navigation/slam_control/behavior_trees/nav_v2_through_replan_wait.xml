@@ -3,7 +3,7 @@
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="12" name="NavigateThroughReplanWait">
       <PipelineSequence name="NavigateThroughWithContinuousReplanning">
-        <RateController hz="1.0">
+        <RateController hz="3.0">
           <ReactiveSequence>
             <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.20"/>
             <RecoveryNode number_of_retries="1" name="PlanWithGlobalReset">
