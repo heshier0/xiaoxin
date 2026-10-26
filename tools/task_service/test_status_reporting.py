@@ -43,7 +43,7 @@ def dispatch_harness(tmp_path, cloud_result='success', results=None, ack_ok=True
                  and node.name in {"dispatch_robot_tasks", "point_requires_goal_yaw",
                                    "should_skip_failed_point", "submit_navigation_request",
                                    "normalize_photo_interval", "navigation_failure_recoverable",
-                                   "execute_navigation_point", "_execute_navigation_point_once", "navigation_failure_waits_for_data", "navigation_failure_skippable", "acknowledge_navigation_result", "dispatch_store", "dispatch_mission"}]
+                                   "execute_navigation_point", "_execute_navigation_point_once", "navigation_failure_waits_for_data", "navigation_failure_skippable", "navigation_failure_revisitable", "acknowledge_navigation_result", "dispatch_store", "dispatch_mission"}]
     events = []
     photo_threads = []
     lock = threading.Lock()
@@ -269,7 +269,8 @@ def test_goal_yaw_required_only_for_action_or_explicit_request():
 def test_known_failures_are_optional_by_default_but_safety_stops_are_not():
     tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and
-                 node.name in {'should_skip_failed_point', 'navigation_failure_recoverable', 'navigation_failure_skippable'}]
+                 node.name in {'should_skip_failed_point', 'navigation_failure_recoverable',
+                               'navigation_failure_skippable', 'navigation_failure_revisitable'}]
     scope = {}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), 'exec'), scope)
     skip = scope['should_skip_failed_point']
@@ -278,6 +279,10 @@ def test_known_failures_are_optional_by_default_but_safety_stops_are_not():
         assert skip({}, result)
         assert skip({'allowSkip': True}, result)
         assert not skip({'allowSkip': False}, result)
+        assert scope['navigation_failure_revisitable'](result)
+    exhausted = {'status': 'FAILED', 'reason_code': 'POINT_RETRY_EXHAUSTED'}
+    assert skip({}, exhausted)
+    assert not scope['navigation_failure_revisitable'](exhausted)
     for code in ('EMERGENCY_STOP', 'UNRECOGNIZED_FAULT', 'NAV2_DATA_UNAVAILABLE', 'RECOVERY_EXHAUSTED', 'FINALIZE_NAVIGATION_FAILED', None):
         assert not skip({'allowSkip': True}, {'status': 'FAILED', 'reason_code': code})
     assert not skip({}, {'status': 'CANCELED', 'reason_code': 'TASK_CANCELED'})
@@ -791,19 +796,19 @@ def test_data_wait_does_not_resubmit_until_gate_passes(tmp_path):
     assert [p for name, p in events if name == 'photo'] == [21007]
 
 
-def test_system_failure_stops_mission_after_three_point_attempts(tmp_path):
+def test_system_failure_skips_point_after_three_attempts_and_continues(tmp_path):
     scope, events, _, _, points = dispatch_harness(tmp_path, results=[
-        {'status': 'FAILED', 'reason_code': 'RECOVERY_EXHAUSTED'}] * 4)
+        {'status': 'FAILED', 'reason_code': 'RECOVERY_EXHAUSTED'}] * 3)
 
     scope['dispatch_robot_tasks'](points, 'task')
 
     requests = [p for name, p in events if name == 'navigate']
-    assert len(requests) == 3
-    assert {p['task_point_name'] for p in requests} == {'tag_11'}
-    assert len({p['attempt_id'] for p in requests}) == 3
-    assert not any(name == 'photo' for name, _ in events)
-    assert not any(name == 'home' for name, _ in events)
-    assert scope['dispatch_mission']()['phase'] == 'WAITING_HOME'
+    assert [p['task_point_name'] for p in requests] == [
+        'tag_11', 'tag_11', 'tag_11', 'tag_12']
+    assert len({p['attempt_id'] for p in requests[:3]}) == 3
+    assert [p for name, p in events if name == 'photo'] == [21008]
+    home = [p for name, p in events if name == 'home']
+    assert home[0]['skipped_points'] == ['tag_11']
 
 
 def test_emergency_during_data_wait_never_retries_or_returns_home(tmp_path):

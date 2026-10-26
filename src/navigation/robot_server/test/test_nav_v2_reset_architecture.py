@@ -45,7 +45,7 @@ def test_queue_business_layer_recoveries_disabled_in_v2():
     assert 'self.queue_nav2_failure_recovery_enabled = False' in server
     assert 'self.queue_doorway_centering_enabled = False' in server
     assert 'self.queue_segment_anchor_enabled = False' in server
-    assert 'self.queue_continue_on_segment_failure = False' in server
+    assert 'self.queue_continue_on_segment_failure = False' not in server
     assert 'self.queue_stuck_backup_enabled = False' in server
 
 

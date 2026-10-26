@@ -25,9 +25,6 @@ cameras:
       enable_gyro: false
       enable_accel: false
       pointcloud.enable: false
-      # 上方相机倒装，驱动统一旋转彩色与深度图像，供任务服务直接取用。
-      rotation_filter.enable: true
-      rotation_filter.rotation: 180.0
 
   lower:
     usb_port_id: "8-1.4"

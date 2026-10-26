@@ -1456,6 +1456,21 @@ def test_waypoint_summary_preserves_partial_success(monkeypatch):
     assert summary["skipped"] == [{"index": 1, "label": "tag_1"}]
 
 
+def test_queue_skips_unreachable_patrol_point_when_continuation_is_enabled():
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.queue_continue_on_segment_failure = True
+    manager.server.queue_max_consecutive_failures = 2
+    summary = {'completed': [], 'failed': [], 'skipped': [], 'total': 2}
+
+    continued = manager._queue_skip_or_fail_segment(
+        1, 2, {'tag': 'tag_4'}, TaskResult.FAILED, summary, 1,
+        'Target remains blocked with healthy navigation data.')
+
+    assert continued is True
+    assert summary['failed'][0]['tag'] == 'tag_4'
+    assert summary['skipped'][0]['tag'] == 'tag_4'
+
+
 def test_queue_stuck_recovery_is_no_motion_and_preserves_global_obstacles(monkeypatch):
     manager = make_manager((0.0, 0.0, 0.0))
     manager.server.queue_stuck_timeout = 8.0

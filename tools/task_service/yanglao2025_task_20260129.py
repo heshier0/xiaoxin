@@ -1011,7 +1011,13 @@ def navigation_failure_recoverable(result):
 
 
 def navigation_failure_skippable(result):
-    """只有有效数据上的持续障碍或持续无路，才允许进入补访队列。"""
+    """可选巡检点的确定性失败允许跳过并继续后续路线。"""
+    return result.get('status') == 'FAILED' and result.get('reason_code') in {
+        'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE', 'POINT_RETRY_EXHAUSTED'}
+
+
+def navigation_failure_revisitable(result):
+    """只有有效数据证明的持续障碍或无路才安排一次补访。"""
     return result.get('status') == 'FAILED' and result.get('reason_code') in {
         'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE'}
 
@@ -1503,10 +1509,15 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                         skipped_points.append(point_name)
                     if (should_skip_failed_point(point, task_result) and
                             not return_home_requested.is_set()):
-                        if not revisiting:
+                        if not revisiting and navigation_failure_revisitable(task_result):
                             pending_revisits.append((idx, point))
-                        logger.warning('点位 %s 持续受阻，%s', point_name,
-                                       '保留未完成并继续补访' if revisiting else '先继续原路线，结束后逆序补访')
+                        if revisiting:
+                            action = '保留未完成并继续补访'
+                        elif navigation_failure_revisitable(task_result):
+                            action = '先继续原路线，结束后逆序补访'
+                        else:
+                            action = '尝试次数已达上限，跳过该点并继续后续路线'
+                        logger.warning('点位 %s 持续受阻，%s', point_name, action)
                         continue
                     if not revisiting:
                         skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)

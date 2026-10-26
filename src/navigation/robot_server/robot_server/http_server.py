@@ -69,7 +69,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261023-speed-050-retry3"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261023-speed-050-retry3-queue-skip"
 logger.propagate = True # 确保日志向上层传播
 
 

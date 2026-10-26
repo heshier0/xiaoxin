@@ -113,7 +113,8 @@ class NavigationServerV2(NavigationServer):
         #self._amcl_set_parameters = self.navigator.create_client(
         #    SetParametersAtomically, '/amcl/set_parameters_atomically')
 
-        # 旧队列恢复保持禁用，新分级恢复由任务管理层统一调度。
+        # 旧队列运动恢复保持禁用，新分级恢复由任务管理层统一调度；
+        # 普通巡检点失败后的继续策略沿用基础配置。
         self.queue_obstacle_state_machine_enabled = False
         self.queue_stuck_recovery_enabled = False
         self.queue_stuck_backup_enabled = False
@@ -122,7 +123,6 @@ class NavigationServerV2(NavigationServer):
         self.queue_doorway_centering_enabled = False
         self.queue_segment_anchor_enabled = False
         self.queue_odom_map_fusion_enabled = False
-        self.queue_continue_on_segment_failure = False
         # 新恢复统一由任务管理层执行，旧队列运动恢复继续关闭。
         self.layered_recovery_enabled = True
         self.post_goal_self_localization_enabled = False

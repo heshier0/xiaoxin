@@ -20,6 +20,8 @@ def test_upper_camera_enables_aligned_depth_and_color():
     assert upper['align_depth.enable'] is True
     assert upper['depth_module.depth_profile'] == '640x480x6'
     assert upper['rgb_camera.color_profile'] == '640x480x6'
+    assert not upper.get('rotation_filter.enable', False)
+    assert upper.get('rotation_filter.rotation', 0.0) == 0.0
 
 
 def test_lower_camera_enables_color_and_pointcloud_for_depth_avoidance():
