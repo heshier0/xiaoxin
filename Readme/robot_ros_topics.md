@@ -153,9 +153,17 @@ ros2 topic info /scan -v
 | `/ultrasonic_ranges` | `std_msgs/msg/Int16MultiArray` | 超声波测距 |
 | `/joint_states` | `sensor_msgs/msg/JointState` | 全身关节状态 |
 | `/bed_wetting_info` | `std_msgs/msg/String` | 护理相关传感器信息 |
-| `/upgrade_status` | `std_msgs/msg/String` | MCU 升级进度 JSON，字段为 `stage`、`percent`、`deviceType`、`finished` |
+| `/upgrade_status` | `std_msgs/msg/String` | MCU 升级状态 JSON；包含 `state`、`step`、当前设备、阶段和百分比 |
 
-MCU 升级由 task service 的 `POST /stm32Upgrade` 触发。请求至少包含 `fileName`、`fileVer`；需要从平台下载时同时传 `fileUrl`。task service 下载完成后在 `4333` 端口提供文件，`robot_control_node` 根据文件名选择目标板卡并向 STM32 写入 `0x300` 开始的升级寄存器。
+MCU 升级由 task service 的 `POST /stm32Upgrade` 触发。请求至少包含 `fileName`、`fileVer`；需要从平台下载时同时传 `fileUrl`，`requestId` 可由调用方指定，省略时由 task service 生成。task service 下载完成后在 `4333` 端口提供文件，通过常驻 ROS 节点发布 `/upgrade_request` 并订阅 `/upgrade_status`。`robot_control_node` 根据 `Y17_l_*`、`Y17_r_*` 等文件名前缀选择目标板卡并向 STM32 写入 `0x300` 开始的升级寄存器。
+
+HTTP 调用方可通过 `GET /stm32Upgrade/status?requestId=<id>` 查询最新状态；同一时间只允许一个升级请求。也可直接观察 ROS 话题：
+
+```bash
+ros2 topic echo /upgrade_status --qos-durability transient_local
+```
+
+`state` 依次可能为 `COMMAND_SENT`、`COMMAND_ACKNOWLEDGED`、`HTTP_DOWNLOADING`、`YMODEM_TRANSFERRING`、`TRANSFER_COMPLETED` 或 `FAILED`。进度消息同时包含 `percent`、`deviceAddress`、`targetIds` 和 `completedIds`；`TRANSFER_COMPLETED` 只表示固件传输完成，不表示已验证设备重启后的版本。
 
 ### 4.3 手部动作（`hand_action_server`，同进程）
 

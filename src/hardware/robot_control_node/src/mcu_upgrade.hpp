@@ -13,10 +13,13 @@ struct Target {
 };
 
 struct Progress {
-    uint16_t command;
+    uint8_t status;
+    uint8_t device_address;
     uint8_t stage;
     uint8_t percent;
     uint16_t device_type;
+    uint16_t checksum;
+    uint32_t file_size;
 };
 
 std::vector<Target> targets_for_file(const std::string& file_name);
@@ -31,6 +34,8 @@ std::vector<uint8_t> build_upgrade_frame(
     uint16_t server_port,
     const std::string& file_name);
 
-bool parse_progress(const std::vector<int16_t>& registers, Progress& progress);
+bool parse_progress_frame(const std::vector<uint8_t>& frame, Progress& progress);
+
+bool is_upgrade_ack_frame(const std::vector<uint8_t>& frame);
 
 }  // namespace mcu_upgrade

@@ -3,11 +3,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <sys/un.h>
 #include <thread>
 #include <vector>
@@ -128,14 +129,18 @@ private:
 
     // STM32 开关机上报共用落盘路径（真机须配持久目录，/tmp 掉电即失）
     std::string power_log_path_;
+    std::string upgrade_server_host_;
     uint16_t upgrade_http_port_{4333};
     std::mutex upgrade_mutex_;
-    std::deque<mcu_upgrade::Target> upgrade_targets_;
+    mcu_upgrade::Target upgrade_target_{};
+    std::string upgrade_request_id_;
     std::string upgrade_file_name_;
     uint16_t upgrade_checksum_{0};
     uint32_t upgrade_file_size_{0};
-    size_t upgrade_completed_devices_{0};
-    uint8_t upgrade_last_percent_{0};
+    uint8_t upgrade_http_progress_{255};
+    std::unordered_map<uint16_t, uint8_t> upgrade_device_progress_;
+    std::unordered_set<uint16_t> upgrade_completed_devices_;
+    bool upgrade_command_acknowledged_{false};
     bool upgrade_active_{false};
 
     std::vector<std::string> left_hand_joint_names_;
@@ -202,8 +207,12 @@ private:
     void set_cmd_vel_cb(const geometry_msgs::msg::Twist::SharedPtr msg);
     void set_head_pos_cb(const geometry_msgs::msg::Vector3::SharedPtr msg);
     void upgrade_cb(const std_msgs::msg::String::SharedPtr msg);
-    void send_next_upgrade_target_();
-    void handle_upgrade_progress_(const std::vector<int16_t>& raw_value);
+    void send_upgrade_command_();
+    void handle_upgrade_ack_();
+    void handle_upgrade_progress_(const mcu_upgrade::Progress& progress);
+    void publish_upgrade_status_(const std::string& state, const std::string& step,
+                                 const mcu_upgrade::Progress* progress = nullptr,
+                                 bool finished = false);
     void chest_cmd_cb(const std_msgs::msg::String::SharedPtr msg);
     void planner_target_cb(const sensor_msgs::msg::JointState::SharedPtr msg);
 

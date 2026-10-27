@@ -2039,6 +2039,83 @@ def download_upgrade_package(source_url, file_name):
             pass
         raise
 
+
+UPGRADE_TERMINAL_STATES = {"REJECTED", "TRANSFER_COMPLETED", "FAILED"}
+STM32_UPGRADE_REQUEST_LOCK = threading.Lock()
+upgrade_bridge = None
+
+
+class UpgradeBridge(Node):
+    """常驻转发升级请求并缓存 robot_control_node 返回的最新状态。"""
+
+    def __init__(self):
+        super().__init__('task_service_upgrade_bridge')
+        self.publisher = self.create_publisher(String, '/upgrade_request', 10)
+        self.subscription = self.create_subscription(
+            String, '/upgrade_status', self.status_callback, 10)
+        self._lock = threading.Lock()
+        self._active_request_id = None
+        self._latest_status = None
+
+    def can_accept(self):
+        with self._lock:
+            return self._active_request_id is None
+
+    def submit(self, payload):
+        request_id = payload['requestId']
+        with self._lock:
+            if self._active_request_id is not None:
+                raise RuntimeError(f"已有 MCU 升级正在进行: {self._active_request_id}")
+            self._active_request_id = request_id
+            self._latest_status = {
+                "requestId": request_id,
+                "file": payload['file'],
+                "state": "REQUESTED",
+                "step": "task service 已提交升级请求",
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+            }
+
+        message = String()
+        message.data = json.dumps(payload, ensure_ascii=False)
+        try:
+            self.publisher.publish(message)
+        except Exception:
+            with self._lock:
+                self._active_request_id = None
+                self._latest_status["state"] = "FAILED"
+                self._latest_status["step"] = "发布 ROS 升级请求失败"
+            raise
+        logger.info("📤 已发布 MCU 升级请求: %s", message.data)
+        return self.get_status(request_id)
+
+    def status_callback(self, message):
+        try:
+            status = json.loads(message.data)
+            if not isinstance(status, dict):
+                raise ValueError("升级状态不是 JSON 对象")
+            with self._lock:
+                request_id = status.get("requestId") or self._active_request_id
+                if (self._active_request_id and request_id and
+                        request_id != self._active_request_id):
+                    logger.warning("忽略其他升级请求的状态: %s", request_id)
+                    return
+                status["requestId"] = request_id
+                status["timestamp"] = datetime.now().isoformat(timespec="seconds")
+                self._latest_status = status
+                if status.get("state") in UPGRADE_TERMINAL_STATES:
+                    self._active_request_id = None
+            logger.info("📥 MCU 升级状态: %s", json.dumps(status, ensure_ascii=False))
+        except Exception as error:
+            logger.error("❌ 解析 MCU 升级状态失败: %s", error)
+
+    def get_status(self, request_id=None):
+        with self._lock:
+            if self._latest_status is None:
+                return None
+            if request_id and self._latest_status.get("requestId") != request_id:
+                return None
+            return dict(self._latest_status)
+
 @app.route("/exeRobotTask", methods=["POST"])
 def exe_robot_task():
     try:
@@ -2105,59 +2182,67 @@ def send_stm32_upgrade():
         file_name = client_data.get("fileName")
         file_ver = client_data.get("fileVer")
         file_url = client_data.get("fileUrl")
+        request_id = client_data.get("requestId") or f"mcu-{uuid.uuid4().hex}"
 
         if not file_name or not isinstance(file_name, str) or not file_name.strip():
             return jsonify({"code": -1, "msg": "缺少有效的 fileName"})
         if not file_ver or not isinstance(file_ver, str):
             return jsonify({"code": -1, "msg": "缺少有效的 fileVer"})
+        if (not isinstance(request_id, str) or len(request_id) > 64 or
+                not re.fullmatch(r"[A-Za-z0-9._:-]+", request_id)):
+            return jsonify({"code": -1, "msg": "requestId 格式无效"})
+        if not ROS2_AVAILABLE or upgrade_bridge is None:
+            return jsonify({"code": -1, "msg": "MCU 升级 ROS 桥接服务未就绪"})
 
         safe_name = secure_filename(file_name)
         if not safe_name or safe_name != file_name:
             return jsonify({"code": -1, "msg": "fileName 不安全"})
-        try:
-            if file_url:
-                download_upgrade_package(file_url, safe_name)
-            elif not (UPGRADED_DIR / safe_name).is_file():
-                return jsonify({"code": -1, "msg": "缺少 fileUrl，且本地升级包不存在"})
-        except Exception as error:
-            logger.error("❌ 下载 STM32 升级包失败: %s", error)
-            return jsonify({"code": -1, "msg": f"升级包下载失败: {error}"})
-
-        upgrade_request = {
-            "version": file_ver,
-            "file": safe_name,
-            "url": str(UPGRADED_DIR)
-        }
-
-        if ROS2_AVAILABLE:
+        with STM32_UPGRADE_REQUEST_LOCK:
+            if not upgrade_bridge.can_accept():
+                return jsonify({"code": -1, "msg": "已有 MCU 升级正在进行",
+                                "data": upgrade_bridge.get_status()})
             try:
-                node = rclpy.create_node('upgrade_publisher_temp')
-                publisher = node.create_publisher(String, '/upgrade_request', 10)
-                time.sleep(1)
+                if file_url:
+                    download_upgrade_package(file_url, safe_name)
+                elif not (UPGRADED_DIR / safe_name).is_file():
+                    return jsonify({"code": -1, "msg": "缺少 fileUrl，且本地升级包不存在"})
+            except Exception as error:
+                logger.error("❌ 下载 STM32 升级包失败: %s", error)
+                return jsonify({"code": -1, "msg": f"升级包下载失败: {error}"})
 
-                msg = String()
-                msg.data = json.dumps(upgrade_request, ensure_ascii=False)
-                publisher.publish(msg)
-                time.sleep(1)
-                node.destroy_node()
-                logger.info(f"📤 已发布升级请求到 /upgrade_request: {msg.data}")
-            except Exception as e:
-                logger.error(f"❌ 发布 ROS2 升级请求失败: {e}")
-                return jsonify({"code": -1, "msg": f"ROS2 发布失败: {str(e)}"})
-        else:
-            logger.warning("⚠️ ROS2 不可用，无法发布升级请求")
-            return jsonify({"code": -1, "msg": "ROS2 未启用，无法发送升级请求"})
+            upgrade_request = {
+                "requestId": request_id,
+                "version": file_ver,
+                "file": safe_name,
+                "url": str(UPGRADED_DIR)
+            }
+            try:
+                current_status = upgrade_bridge.submit(upgrade_request)
+            except Exception as error:
+                logger.error("❌ 发布 ROS2 升级请求失败: %s", error)
+                return jsonify({"code": -1, "msg": f"ROS2 发布失败: {error}"})
 
         return jsonify({
             "code": 0,
-            "msg": "升级请求已成功转发至 ROS2",
-            "data": upgrade_request
+            "msg": "升级请求已提交，可通过状态接口查询进度",
+            "data": current_status
         })
 
     except Exception as e:
         error_msg = f"STM32 升级处理异常: {str(e)}"
         logger.error(f"❌ {error_msg}")
         return jsonify({"code": -1, "msg": error_msg})
+
+
+@app.route("/stm32Upgrade/status", methods=["GET"])
+def get_stm32_upgrade_status():
+    if upgrade_bridge is None:
+        return jsonify({"code": -1, "msg": "MCU 升级 ROS 桥接服务未就绪"})
+    request_id = request.args.get("requestId")
+    status = upgrade_bridge.get_status(request_id)
+    if status is None:
+        return jsonify({"code": -1, "msg": "未找到升级状态"}), 404
+    return jsonify({"code": 0, "msg": "success", "data": status})
 
 @app.route("/optAedDev", methods=["POST"])
 def optAedDev():
@@ -2643,6 +2728,8 @@ ros_battery_thread = None
 mqtt_thread = None
 ros_image_subscriber = None
 ros_bed_wetting_subscriber = None
+upgrade_bridge_executor = None
+upgrade_bridge_thread = None
 
 def signal_handler(sig, frame):
     """收到退出信号时，清理所有资源"""
@@ -2801,6 +2888,20 @@ if __name__ == "__main__":
     if ROS2_AVAILABLE:
         rclpy.init()
         logger.info("✅ rclpy 已全局初始化（仅一次）")
+
+        try:
+            upgrade_bridge = UpgradeBridge()
+            upgrade_bridge_executor = rclpy.executors.SingleThreadedExecutor()
+            upgrade_bridge_executor.add_node(upgrade_bridge)
+            upgrade_bridge_thread = threading.Thread(
+                target=upgrade_bridge_executor.spin,
+                daemon=True,
+                name="mcu-upgrade-bridge")
+            upgrade_bridge_thread.start()
+            logger.info("✅ MCU 升级 ROS 桥接服务已启动")
+        except Exception as error:
+            upgrade_bridge = None
+            logger.error("❌ MCU 升级 ROS 桥接服务启动失败: %s", error)
 
 
         # --- 新增：延迟并轮询读取头部状态 ---

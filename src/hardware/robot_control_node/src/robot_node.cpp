@@ -306,7 +306,8 @@ RobotNode::RobotNode() : Node("robot_controller") {
         std::bind(&RobotNode::upgrade_cb, this, std::placeholders::_1),
         subscription_options_for(system_command_callback_group_));
     upgrade_status_pub_ = this->create_publisher<std_msgs::msg::String>(
-        "upgrade_status", rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
+        "upgrade_status",
+        rclcpp::QoS(rclcpp::KeepLast(10)).reliable().transient_local());
     // 订阅胸部控制命令（JSON 字符串，包含动作类型/参数）
     chest_sub_ = this->create_subscription<std_msgs::msg::String>(
         "aed_cmd",
@@ -377,6 +378,7 @@ RobotNode::RobotNode() : Node("robot_controller") {
     local_port_ = declare_parameter<uint16_t>("local_port", 20000);
     remote_ip_ = declare_parameter<std::string>("remote_ip", "192.168.0.200");
     remote_port_ = declare_parameter<uint16_t>("remote_port", 1234);
+    upgrade_server_host_ = declare_parameter<std::string>("upgrade_server_host", local_ip_);
     upgrade_http_port_ = declare_parameter<uint16_t>("upgrade_http_port", 4333);
     const bool enable_udp_tx_log = declare_parameter<bool>("enable_udp_tx_log", false);
     const bool enable_udp_rx_log = declare_parameter<bool>("enable_udp_rx_log", false);
@@ -1141,14 +1143,16 @@ void RobotNode::set_head_pos_cb(const geometry_msgs::msg::Vector3::SharedPtr msg
 }
 
 void RobotNode::upgrade_cb(const std_msgs::msg::String::SharedPtr msg) {
+    std::string request_id;
+    std::string file;
     try {
         auto json = nlohmann::json::parse(msg->data);
+        request_id = json.value("requestId", "");
         std::string version = json.value("version", "");
-        std::string file = json.value("file", "");
+        file = json.value("file", "");
         std::string url = json.value("url", "");
-        if (version.empty() || file.empty() || url.empty()) {
-            RCLCPP_WARN(this->get_logger(), "Upgrade request missing fields: %s", msg->data.c_str());
-            return;
+        if (request_id.empty() || version.empty() || file.empty() || url.empty()) {
+            throw std::invalid_argument("升级请求缺少 requestId/version/file/url");
         }
         if (file.find('/') != std::string::npos || file.find('\\') != std::string::npos ||
             file == "." || file == "..") {
@@ -1156,7 +1160,7 @@ void RobotNode::upgrade_cb(const std_msgs::msg::String::SharedPtr msg) {
         }
         if (!url.empty() && url.back() != '/') url.push_back('/');
         auto targets = mcu_upgrade::targets_for_file(file);
-        if (targets.empty()) {
+        if (targets.size() != 1) {
             throw std::invalid_argument("不支持的 MCU 升级文件: " + file);
         }
 
@@ -1167,82 +1171,142 @@ void RobotNode::upgrade_cb(const std_msgs::msg::String::SharedPtr msg) {
             if (upgrade_active_) {
                 throw std::runtime_error("已有 MCU 升级正在进行");
             }
-            upgrade_targets_.assign(targets.begin(), targets.end());
+            upgrade_target_ = targets.front();
+            upgrade_request_id_ = request_id;
             upgrade_file_name_ = file;
             upgrade_checksum_ = checksum;
             upgrade_file_size_ = file_size;
-            upgrade_completed_devices_ = 0;
-            upgrade_last_percent_ = 0;
+            upgrade_http_progress_ = 255;
+            upgrade_device_progress_.clear();
+            upgrade_completed_devices_.clear();
+            upgrade_command_acknowledged_ = false;
             upgrade_active_ = true;
         }
         RCLCPP_INFO(this->get_logger(),
-                    "MCU upgrade ready: version=%s file=%s size=%u checksum=0x%04X targets=%zu",
-                    version.c_str(), file.c_str(), file_size, checksum, targets.size());
-        send_next_upgrade_target_();
+                    "MCU upgrade ready: version=%s file=%s size=%u checksum=0x%04X type=%u port=%u",
+                    version.c_str(), file.c_str(), file_size, checksum,
+                    targets.front().device_type, targets.front().port);
+        send_upgrade_command_();
     } catch (const std::exception& e) {
         RCLCPP_ERROR(this->get_logger(), "MCU upgrade request rejected: %s", e.what());
+        nlohmann::json status = {{"requestId", request_id}, {"file", file},
+                                 {"state", "REJECTED"}, {"step", "升级请求被拒绝"},
+                                 {"message", e.what()}};
+        std_msgs::msg::String message;
+        message.data = status.dump();
+        upgrade_status_pub_->publish(message);
     }
 }
 
-void RobotNode::send_next_upgrade_target_() {
+void RobotNode::send_upgrade_command_() {
     std::vector<uint8_t> frame;
     mcu_upgrade::Target target{};
     {
         std::lock_guard<std::mutex> lock(upgrade_mutex_);
-        if (!upgrade_active_ || upgrade_targets_.empty()) return;
-        target = upgrade_targets_.front();
+        if (!upgrade_active_) return;
+        target = upgrade_target_;
         frame = mcu_upgrade::build_upgrade_frame(
-            target, upgrade_checksum_, upgrade_file_size_, local_ip_,
+            target, upgrade_checksum_, upgrade_file_size_, upgrade_server_host_,
             upgrade_http_port_, upgrade_file_name_);
-        upgrade_completed_devices_ = 0;
-        upgrade_last_percent_ = 0;
     }
     if (!udp_->send_data(frame)) {
-        std::lock_guard<std::mutex> lock(upgrade_mutex_);
-        upgrade_active_ = false;
-        upgrade_targets_.clear();
+        {
+            std::lock_guard<std::mutex> lock(upgrade_mutex_);
+            upgrade_active_ = false;
+        }
         RCLCPP_ERROR(this->get_logger(), "发送 MCU 升级指令失败");
+        publish_upgrade_status_("FAILED", "发送升级指令失败");
         return;
     }
     RCLCPP_INFO(this->get_logger(),
                 "已发送 MCU 升级指令: type=%u port=%u devices=%zu http=%s:%u/%s",
-                target.device_type, target.port, target.device_ids.size(), local_ip_.c_str(),
+                target.device_type, target.port, target.device_ids.size(), upgrade_server_host_.c_str(),
                 upgrade_http_port_, upgrade_file_name_.c_str());
+    publish_upgrade_status_("COMMAND_SENT", "升级指令已发送，等待 STM32 应答");
 }
 
-void RobotNode::handle_upgrade_progress_(const std::vector<int16_t>& raw_value) {
-    mcu_upgrade::Progress progress{};
-    if (!mcu_upgrade::parse_progress(raw_value, progress)) {
-        RCLCPP_WARN(this->get_logger(), "收到无效 MCU 升级进度");
-        return;
-    }
-
-    bool send_next = false;
-    bool finished = false;
+void RobotNode::handle_upgrade_ack_() {
     {
         std::lock_guard<std::mutex> lock(upgrade_mutex_);
-        if (!upgrade_active_ || upgrade_targets_.empty()) return;
-        if (progress.stage == 2 && progress.percent == 100 && upgrade_last_percent_ != 100) {
-            ++upgrade_completed_devices_;
-            if (upgrade_completed_devices_ >= upgrade_targets_.front().device_ids.size()) {
-                upgrade_targets_.pop_front();
-                finished = upgrade_targets_.empty();
-                upgrade_active_ = !finished;
-                send_next = !finished;
-            }
-        }
-        upgrade_last_percent_ = progress.percent;
+        if (!upgrade_active_ || upgrade_command_acknowledged_) return;
+        upgrade_command_acknowledged_ = true;
     }
+    publish_upgrade_status_("COMMAND_ACKNOWLEDGED", "STM32 已处理升级指令，等待下载进度");
+}
 
-    nlohmann::json status = {
-        {"stage", progress.stage}, {"percent", progress.percent},
-        {"deviceType", progress.device_type}, {"finished", finished}};
+void RobotNode::handle_upgrade_progress_(const mcu_upgrade::Progress& progress) {
+    bool duplicate = false;
+    bool finished = false;
+    std::string state;
+    std::string step;
+    {
+        std::lock_guard<std::mutex> lock(upgrade_mutex_);
+        if (!upgrade_active_) return;
+        if (progress.device_type != upgrade_target_.device_type ||
+            progress.checksum != upgrade_checksum_ || progress.file_size != upgrade_file_size_) {
+            RCLCPP_WARN(this->get_logger(),
+                        "忽略不属于当前升级的进度: type=%u checksum=0x%04X size=%u",
+                        progress.device_type, progress.checksum, progress.file_size);
+            return;
+        }
+        if (progress.status == 2) {
+            upgrade_active_ = false;
+            state = "FAILED";
+            step = "STM32 报告下载或校验失败";
+        } else if (progress.stage == 1) {
+            if (progress.device_address != 0) return;
+            duplicate = upgrade_http_progress_ == progress.percent;
+            upgrade_http_progress_ = progress.percent;
+            state = "HTTP_DOWNLOADING";
+            step = "STM32 正在通过 HTTP 下载固件";
+        } else {
+            if (std::find(upgrade_target_.device_ids.begin(), upgrade_target_.device_ids.end(),
+                          progress.device_address) == upgrade_target_.device_ids.end()) {
+                RCLCPP_WARN(this->get_logger(), "忽略非目标设备的升级进度: address=%u",
+                            progress.device_address);
+                return;
+            }
+            const auto found = upgrade_device_progress_.find(progress.device_address);
+            duplicate = found != upgrade_device_progress_.end() && found->second == progress.percent;
+            upgrade_device_progress_[progress.device_address] = progress.percent;
+            if (progress.percent == 100) upgrade_completed_devices_.insert(progress.device_address);
+            finished = upgrade_completed_devices_.size() == upgrade_target_.device_ids.size();
+            if (finished) upgrade_active_ = false;
+            state = finished ? "TRANSFER_COMPLETED" : "YMODEM_TRANSFERRING";
+            step = finished ? "全部目标设备固件传输完成" : "STM32 正在通过 Y-Modem 传输固件";
+        }
+    }
+    if (duplicate) return;
+    publish_upgrade_status_(state, step, &progress, finished);
+}
+
+void RobotNode::publish_upgrade_status_(const std::string& state, const std::string& step,
+                                        const mcu_upgrade::Progress* progress, bool finished) {
+    nlohmann::json status;
+    {
+        std::lock_guard<std::mutex> lock(upgrade_mutex_);
+        std::vector<uint16_t> completed_ids(
+            upgrade_completed_devices_.begin(), upgrade_completed_devices_.end());
+        std::sort(completed_ids.begin(), completed_ids.end());
+        status = {{"requestId", upgrade_request_id_}, {"state", state}, {"step", step},
+                  {"file", upgrade_file_name_},
+                  {"deviceType", upgrade_target_.device_type}, {"port", upgrade_target_.port},
+                  {"targetIds", upgrade_target_.device_ids},
+                  {"completedIds", completed_ids},
+                  {"checksum", upgrade_checksum_}, {"fileSize", upgrade_file_size_},
+                  {"commandAcknowledged", upgrade_command_acknowledged_},
+                  {"finished", finished}};
+    }
+    if (progress) {
+        status["mcuStatus"] = progress->status;
+        status["stage"] = progress->stage;
+        status["percent"] = progress->percent;
+        status["deviceAddress"] = progress->device_address;
+    }
     std_msgs::msg::String message;
     message.data = status.dump();
     upgrade_status_pub_->publish(message);
-    RCLCPP_INFO(this->get_logger(), "MCU upgrade progress: stage=%u percent=%u%% type=%u",
-                progress.stage, progress.percent, progress.device_type);
-    if (send_next) send_next_upgrade_target_();
+    RCLCPP_INFO(this->get_logger(), "MCU upgrade state=%s step=%s", state.c_str(), step.c_str());
 }
 
 void RobotNode::chest_cmd_cb(const std_msgs::msg::String::SharedPtr msg) {
@@ -1546,6 +1610,23 @@ void RobotNode::on_udp_packet(const std::vector<uint8_t>& pkt) {
 			}
 
 			const uint8_t channel = pkt[0];
+			if (channel == unit::Timer_Upload && pkt[1] == 0x03 && pkt[2] == 0x00) {
+				mcu_upgrade::Progress progress{};
+				if (!mcu_upgrade::parse_progress_frame(pkt, progress)) {
+					RCLCPP_WARN(logger, "丢弃校验失败的 MCU 升级进度帧");
+					return;
+				}
+				handle_upgrade_progress_(progress);
+				return;
+			}
+			if (channel == unit::Normal && pkt[1] == 0x03 && pkt[2] == 0x00) {
+				if (mcu_upgrade::is_upgrade_ack_frame(pkt)) {
+					handle_upgrade_ack_();
+				} else {
+					RCLCPP_WARN(logger, "丢弃校验失败的 MCU 升级写应答");
+				}
+				return;
+			}
 			ModbusFrame frame;
 			const int reg_addr = udp::UdpTransport::parse_udp_raw_to_modbus_frame(pkt.data(), pkt.size(), &frame);
 			if (reg_addr < 0 || !frame.buf || frame.len < 3) {
@@ -1655,9 +1736,7 @@ void RobotNode::on_udp_packet(const std::vector<uint8_t>& pkt) {
             //  RCLCPP_INFO(this->get_logger(), "Timer_Upload case: - Channel: %d, RegAddr: 0x%04X, DeviceID: %d, DataSize: %ld",
             //          channel, reg_addr, device_id, raw_value.size());
             // 根据寄存器地址判断数据类型，调用对应的解析方法
-            if (reg_addr == REG_UPGRADE_CMD) {
-                handle_upgrade_progress_(raw_value);
-            } else if (reg_addr == LEFT_ARM_MOTOR101_SERVO_STATUS) {
+            if (reg_addr == LEFT_ARM_MOTOR101_SERVO_STATUS) {
                 // 左臂电机数据 (0x120 - 0x14F)
                 //  RCLCPP_INFO(this->get_logger(), "Timer_Upload case: Left Arm - Channel: %d, RegAddr: 0x%04X, DeviceID: %d, DataSize: %ld",
                 //      channel, reg_addr, device_id, raw_value.size());

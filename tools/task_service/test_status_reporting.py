@@ -188,6 +188,62 @@ def test_upgrade_download_is_atomic_and_removes_partial_file(tmp_path):
     assert not list(target_dir.glob("*.part"))
 
 
+def test_upgrade_bridge_correlates_status_and_blocks_parallel_requests():
+    from datetime import datetime
+
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    bridge_class = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                        and node.name == "UpgradeBridge")
+
+    class Publisher:
+        def __init__(self):
+            self.messages = []
+
+        def publish(self, message):
+            self.messages.append(message.data)
+
+    class Node:
+        def __init__(self, _name):
+            pass
+
+        def create_publisher(self, *_args):
+            return Publisher()
+
+        def create_subscription(self, *_args):
+            return object()
+
+    class String:
+        def __init__(self):
+            self.data = ""
+
+    scope = {
+        "Node": Node, "String": String, "threading": threading,
+        "json": json, "datetime": datetime,
+        "UPGRADE_TERMINAL_STATES": {"REJECTED", "TRANSFER_COMPLETED", "FAILED"},
+        "logger": SimpleNamespace(info=lambda *_: None, warning=lambda *_: None,
+                                  error=lambda *_: None),
+    }
+    exec(compile(ast.Module(body=[bridge_class], type_ignores=[]), str(SOURCE), "exec"), scope)
+    bridge = scope["UpgradeBridge"]()
+    payload = {"requestId": "job-1", "file": "Y17_l_cp.bin", "version": "v1",
+               "url": "/home/user/upgraded"}
+
+    assert bridge.submit(payload)["state"] == "REQUESTED"
+    assert json.loads(bridge.publisher.messages[0]) == payload
+    with pytest.raises(RuntimeError):
+        bridge.submit({**payload, "requestId": "job-2"})
+
+    status = String()
+    status.data = json.dumps({"requestId": "job-1", "state": "HTTP_DOWNLOADING",
+                              "percent": 42})
+    bridge.status_callback(status)
+    assert bridge.get_status("job-1")["percent"] == 42
+    terminal = String()
+    terminal.data = json.dumps({"requestId": "job-1", "state": "TRANSFER_COMPLETED"})
+    bridge.status_callback(terminal)
+    assert bridge.can_accept()
+
+
 def test_recovered_point_arrival_reports_name_without_finishing_task():
     scope, calls = reporting_functions()
     result = {"task_id": "task-1", "attempt_id": "attempt-1", "task_kind": "NAVIGATION",

@@ -26,6 +26,7 @@
 | 导航结构、参数和行为 | [nav.md](nav.md)、[navigation_architecture_analysis.md](navigation_architecture_analysis.md) |
 | 建图及定位模式 | [slam.md](slam.md) |
 | ROS 话题和接口 | [robot_ros_topics.md](robot_ros_topics.md)、[task_service_xiaoxin_cloud_status.md](task_service_xiaoxin_cloud_status.md) |
+| MCU 远程升级 | [mcu_remote_upgrade.md](mcu_remote_upgrade.md) |
 | 深度避障和现场测试 | [depth_obstacle_field_test.md](depth_obstacle_field_test.md)、[depth_obstacle_reaction_distances.md](depth_obstacle_reaction_distances.md) |
 | 地图编辑器操作 | [map_edit_user_errors_guide.md](map_edit_user_errors_guide.md) |
 | 标定与目标定位 | [imu_calibration.md](imu_calibration.md)、[odom_calibration.md](odom_calibration.md)、[upper_camera_object_location.md](upper_camera_object_location.md) |
