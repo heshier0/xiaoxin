@@ -874,6 +874,15 @@ def test_dock_departure_ignores_stale_charge_signal():
     assert is_charge_active(server, max_age=2.0)
 
 
+def test_charge_signal_status_preserves_unknown():
+    charge_status = load_http_server_method("_charge_signal_status")
+    server = types.SimpleNamespace(
+        _charge_signal_lock=threading.Lock(),
+        _charge_signal_active=None)
+
+    assert charge_status(server) is None
+
+
 def test_navigation_does_not_take_over_active_auto_docking_departure():
     ensure_undocked = load_http_server_method(
         "_ensure_undocked",
@@ -917,6 +926,8 @@ def test_dock_departure_clamps_completion_to_forty_five_cm():
         docking_client=types.SimpleNamespace(get_status=lambda: "CHARGING"),
         queue_departure_distance=0.80,
         _leaving_charger_display_until=0.0,
+        _charge_signal_lock=threading.Lock(),
+        _dock_departure_pending=False,
         _is_charge_signal_active=lambda max_age=None: (
             charge_max_ages.append(max_age) or True),
         _dock_clearance_fallback_required=lambda: False,
@@ -934,6 +945,76 @@ def test_dock_departure_clamps_completion_to_forty_five_cm():
         "timeout_enabled": False,
         "use_odom": True,
     }
+
+
+def test_startup_unknown_charge_forces_verified_departure_and_keeps_tag0_fallback():
+    direct_results = iter((True, True))
+    direct_calls = []
+    near_dock = [False]
+    ensure_undocked = load_http_server_method(
+        "_ensure_undocked",
+        DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE=2.0,
+        DOCK_CLEARANCE_MIN_DISTANCE=0.20,
+        DOCK_CLEARANCE_MAX_DISTANCE=0.45,
+        DOCK_CLEARANCE_SPEED=0.10,
+        LEAVE_CHARGER_DISPLAY_SEC=2.0,
+        RobotState=RobotState,
+        time=types.SimpleNamespace(time=lambda: 100.0),
+        logger=types.SimpleNamespace(
+            info=lambda *_args: None,
+            warning=lambda *_args: None,
+            error=lambda *_args: None))
+    server = types.SimpleNamespace(
+        docking_client=types.SimpleNamespace(get_status=lambda: "IDLE"),
+        queue_departure_distance=0.45,
+        _leaving_charger_display_until=0.0,
+        _charge_signal_lock=threading.Lock(),
+        _dock_departure_pending=True,
+        _is_charge_signal_active=lambda max_age=None: False,
+        _dock_clearance_fallback_required=lambda: near_dock[0],
+        _set_state=lambda _state: None,
+        _direct_forward=lambda *args, **kwargs: (
+            direct_calls.append((args, kwargs)) or next(direct_results)))
+
+    assert ensure_undocked(server)
+    assert not server._dock_departure_pending
+    assert len(direct_calls) == 1
+
+    assert ensure_undocked(server)
+    assert len(direct_calls) == 1
+
+    near_dock[0] = True
+    assert ensure_undocked(server)
+    assert len(direct_calls) == 2
+
+
+def test_failed_startup_departure_remains_pending():
+    ensure_undocked = load_http_server_method(
+        "_ensure_undocked",
+        DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE=2.0,
+        DOCK_CLEARANCE_MIN_DISTANCE=0.20,
+        DOCK_CLEARANCE_MAX_DISTANCE=0.45,
+        DOCK_CLEARANCE_SPEED=0.10,
+        LEAVE_CHARGER_DISPLAY_SEC=2.0,
+        RobotState=RobotState,
+        time=types.SimpleNamespace(time=lambda: 100.0),
+        logger=types.SimpleNamespace(
+            info=lambda *_args: None,
+            warning=lambda *_args: None,
+            error=lambda *_args: None))
+    server = types.SimpleNamespace(
+        docking_client=types.SimpleNamespace(get_status=lambda: "IDLE"),
+        queue_departure_distance=0.45,
+        _leaving_charger_display_until=0.0,
+        _charge_signal_lock=threading.Lock(),
+        _dock_departure_pending=True,
+        _is_charge_signal_active=lambda max_age=None: False,
+        _dock_clearance_fallback_required=lambda: False,
+        _set_state=lambda _state: None,
+        _direct_forward=lambda *_args, **_kwargs: False)
+
+    assert not ensure_undocked(server)
+    assert server._dock_departure_pending
 
 
 def test_dock_departure_policy_uses_twenty_cm_without_timeout():

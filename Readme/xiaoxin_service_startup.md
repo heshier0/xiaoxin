@@ -41,7 +41,7 @@ controller/recovery/alignment → velocity_command_mux → /cmd_vel_nav
 EKF 当前 `imu0_config` 全为 `false`，不能把 `/imu/data_nav` 已发布等同于 EKF 正在融合 IMU。Cartographer 仍用于建图、地图更新与旧定位流程；当前 `open_server` 的导航定位入口是 AMCL。
 
 
-机器人从固定充电桩启动时，以当前地图的 `tag_0` 推算底盘初始位姿。AMCL 在首次导航前若偏离该桩位超过 0.20 m，会将定位标为不可信并拒绝导航；`/nav_state.localization.dock_drift_m` 给出偏移量。此时 `/current_pose` 不再返回可用于 Web 绘图的位姿。MCU 充电接触是一次性事件，重启后 `charge_signal_active=false` 不能单独证明机器人已离开充电桩。
+机器人从固定充电桩启动时，以当前地图的 `tag_0` 推算底盘初始位姿。AMCL 在首次导航前若偏离该桩位超过 0.20 m，会将定位标为不可信并拒绝导航；`/nav_state.localization.dock_drift_m` 给出偏移量。此时 `/current_pose` 不再返回可用于 Web 绘图的位姿。MCU 充电接触是一次性事件；重启后未收到信号时 `charge_signal_active=null`，系统仍锁存 `dock_departure_pending=true`，首个运动任务须由里程计确认脱桩后才能交给 Nav2。`tag_0` 邻近判断继续作为运行期间的脱桩兜底。
 
 当前充电对接沿用机器人现场版本：ArUco 接管运动时，AMCL 继续更新，不临时放大运动更新阈值或暂停无运动刷新；确认充电接触后仍执行桩位重新校准。
 

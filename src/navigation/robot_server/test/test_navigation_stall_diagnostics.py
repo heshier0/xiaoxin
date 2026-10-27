@@ -66,7 +66,10 @@ def test_alarm_adapter_forwards_only_valid_charge_contact():
         _bag_recorder=SimpleNamespace(charge=lambda active: calls.append(active),
                                       emergency=lambda *_: None),
         task_manager=SimpleNamespace(emergency_stop=lambda: None),
-        _charge_signal_lock=threading.Lock())
+        _charge_signal_lock=threading.Lock(),
+        _charge_signal_active=None,
+        _charge_signal_time=0.0,
+        _dock_departure_pending=False)
     scope = {'json': json, 'time': time,
              'logger': SimpleNamespace(warning=lambda *_: None)}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(server_file), 'exec'), scope)
@@ -74,6 +77,7 @@ def test_alarm_adapter_forwards_only_valid_charge_contact():
         scope['_alarm_state_callback'](server, SimpleNamespace(
             data=json.dumps({'charge_state': {'value': value}})))
     assert calls == [True, False]
+    assert server._dock_departure_pending
 
 
 def test_bumpers_interrupt_navigation_as_emergency_stop():

@@ -69,7 +69,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261023-speed-050-retry3-queue-skip"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261027-startup-undock-latch"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -528,6 +528,9 @@ class NavigationServer:
         self._charge_signal_lock = threading.Lock()
         self._charge_signal_active = None
         self._charge_signal_time = 0.0
+        # 现场只允许机器人从充电桩开机；即使 MCU 未重发接触信号，
+        # 首个运动任务也必须先脱桩。
+        self._dock_departure_pending = True
         self._odom_lock = threading.Lock()
         self._latest_odom = None
         self._latest_odom_time = 0.0
@@ -2341,6 +2344,8 @@ class NavigationServer:
         with self._charge_signal_lock:
             self._charge_signal_active = (raw_value == 0)
             self._charge_signal_time = time.monotonic()
+            if raw_value == 0:
+                self._dock_departure_pending = True
         self._bag_recorder.charge(raw_value == 0)
 
     def _localization_drift_callback(self, msg):
@@ -2392,6 +2397,11 @@ class NavigationServer:
         return (
             time.monotonic() - received_at <= max(0.0, float(max_age))
         )
+
+    def _charge_signal_status(self):
+        """返回三态充电信号：True、False 或尚未收到信号时的 None。"""
+        with self._charge_signal_lock:
+            return self._charge_signal_active
 
     def _action_status_callback(self, action_name, msg):
         active_statuses = {
@@ -2700,8 +2710,11 @@ class NavigationServer:
 
         charge_signal_active = self._is_charge_signal_active(
             max_age=DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE)
+        with self._charge_signal_lock:
+            departure_pending = self._dock_departure_pending
         near_dock = self._dock_clearance_fallback_required()
         direct_clearance_required = (
+            departure_pending or
             charge_signal_active or
             near_dock
         )
@@ -2729,11 +2742,15 @@ class NavigationServer:
         self._leaving_charger_display_until = time.time() + max(
             0.0, LEAVE_CHARGER_DISPLAY_SEC)
         self._set_state(RobotState.LEAVING_CHARGER)
-        return self._direct_forward(
+        departed = self._direct_forward(
             distance, speed, "Dock safety clearance",
             completion_distance=completion_distance,
             timeout_enabled=False,
             use_odom=True)
+        if departed:
+            with self._charge_signal_lock:
+                self._dock_departure_pending = False
+        return departed
 
     @staticmethod
     def _normalize_angle(theta):
@@ -4904,7 +4921,8 @@ class NavigationServer:
             'task_result': self.task_manager.get_task_result(request.args.get('attempt_id')),
             'pending_task_results': self.task_manager.get_pending_task_results(),
             'docking_status': docking_status,
-            'charge_signal_active': self._is_charge_signal_active(),
+            'charge_signal_active': self._charge_signal_status(),
+            'dock_departure_pending': self._dock_departure_pending,
             'motion': motion,
             'localization': self._get_localization_client_status(),
             'localization_drift': self._localization_drift_status_snapshot(),
