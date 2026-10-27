@@ -32,6 +32,26 @@ def test_dispatch_continues_actions_and_queue_regardless_of_cloud_result(tmp_pat
     assert not lock.locked()
 
 
+def test_head_position_equal_to_initial_skips_motion_and_delay(tmp_path):
+    scope, _, _, _, points = dispatch_harness(tmp_path)
+    points[0]["exeAction"][0].update({"x": 100, "y": 100})
+    points[:] = points[:1]
+    published_positions = []
+    sleep_times = []
+    log_messages = []
+    scope["publish_head_position"] = lambda *position: published_positions.append(position) or True
+    scope["time"] = SimpleNamespace(sleep=sleep_times.append, time=lambda: 100)
+    scope["logger"] = SimpleNamespace(
+        info=lambda message, *_: log_messages.append(message),
+        warning=lambda *_: None, error=lambda *_: None, exception=lambda *_: None)
+
+    scope["dispatch_robot_tasks"](points, "task-1", 5)
+
+    assert published_positions == []
+    assert sleep_times == [1]
+    assert any("头部目标位置与初始位置一致" in message for message in log_messages)
+
+
 def dispatch_harness(tmp_path, cloud_result='success', results=None, ack_ok=True):
     import json
     import threading

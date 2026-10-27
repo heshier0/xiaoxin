@@ -1571,22 +1571,29 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 move_y = action_item.get("y")
 
                 if action == 1:
+                    head_position_unchanged = False
                     if move_x is not None and move_y is not None:
                         try:
                             # 转换为整数（确保参数类型正确）
                             move_x_int = int(move_x)
                             move_y_int = int(move_y)
-                            logger.info(f"🦾 准备执行头部运动: x={move_x_int}, y={move_y_int}")
-
-                            # 发布头部位置指令
-                            publish_success = publish_head_position(move_x_int, move_y_int)
-
-                            if publish_success:
-                                logger.info(f"⌛ 等待 {HEAD_MOVE_DELAY} 秒让头部完成运动...")
-                                time.sleep(HEAD_MOVE_DELAY)
-                                logger.info("✅ 头部运动完成")
+                            head_position_unchanged = (
+                                move_x_int == GlobalConfig.h_total_travel and
+                                move_y_int == GlobalConfig.v_total_travel)
+                            if head_position_unchanged:
+                                logger.info(
+                                    f"头部目标位置与初始位置一致 "
+                                    f"(x={move_x_int}, y={move_y_int})，跳过运动和等待")
                             else:
-                                logger.error("❌ 头部运动指令发布失败，跳过头部运动")
+                                logger.info(f"🦾 准备执行头部运动: x={move_x_int}, y={move_y_int}")
+                                publish_success = publish_head_position(move_x_int, move_y_int)
+
+                                if publish_success:
+                                    logger.info(f"⌛ 等待 {HEAD_MOVE_DELAY} 秒让头部完成运动...")
+                                    time.sleep(HEAD_MOVE_DELAY)
+                                    logger.info("✅ 头部运动完成")
+                                else:
+                                    logger.error("❌ 头部运动指令发布失败，跳过头部运动")
 
                         except ValueError as e:
                             logger.error(f"❌ 头部位置参数转换失败 - x:{move_x}, y:{move_y}: {e}")
@@ -1596,17 +1603,18 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                     logger.info(f"📸 执行动作 [拍照并上传] (actionId={action_id})")
                     time.sleep(1)
                     take_and_upload_photo(action_id, robot_id)
-                    # 头部回正
-                    logger.info(f"📸 执行动作头部回正")
+                    if not head_position_unchanged:
+                        # 头部回正
+                        logger.info(f"📸 执行动作头部回正")
 
-                    v_center = GlobalConfig.v_total_travel
-                    h_center = GlobalConfig.h_total_travel
+                        v_center = GlobalConfig.v_total_travel
+                        h_center = GlobalConfig.h_total_travel
 
-                    if v_center == 0 and h_center == 0:
-                        logger.warning("⚠️ 全局行程变量为0，使用默认兜底值进行头部回正")
-                        v_center, h_center = 41200, 19440  # 或者你原本的默认逻辑
+                        if v_center == 0 and h_center == 0:
+                            logger.warning("⚠️ 全局行程变量为0，使用默认兜底值进行头部回正")
+                            v_center, h_center = 41200, 19440  # 或者你原本的默认逻辑
 
-                    publish_head_position(h_center, v_center)
+                        publish_head_position(h_center, v_center)
                 elif action in (2, 3, 4, 5):
                     logger.info(f"⏸️ 执行动作 [停留]")
                     time.sleep(1)
