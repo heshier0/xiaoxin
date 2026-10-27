@@ -101,12 +101,13 @@ def dispatch_harness(tmp_path, cloud_result='success', results=None, ack_ok=True
         "current_task_event": threading.Event(), "upload_photo_event": threading.Event(),
         "return_home_requested": threading.Event(),
         "get_home_pose_from_json": lambda _: {'x': 0, 'y': 0, 'theta': 0},
-        "wait_navigation_ready": lambda _: True,
+        "wait_navigation_ready": lambda _, **__: True,
         "query_robot_nav_state": lambda: {"state": "IDLE"},
         "TASK_DISPATCH_LOCK": lock,
         "ROBOT_NAV_STATE_URL": "nav_state", "ROBOT_DEPTH_STATUS_URL": "depth_status",
         "ROBOT_NAV_URL": "navigate", "ROBOT_JSON_PATH": robot_json,
         "NAVIGATION_POINT_MAX_ATTEMPTS": 3,
+        "RETURN_HOME_MAX_ATTEMPTS": 3, "RETURN_HOME_MAX_DURATION_SEC": 900,
         "get_robot_id": lambda: "robot-1", "periodic_upload_worker": lambda *_: None,
         "wait_robot_arrive": lambda attempt_id: {"attempt_id": attempt_id,
                                                 "status": "SUCCEEDED",
@@ -607,7 +608,8 @@ def home_harness(results, ready=True):
     scope.update({'uuid': uuid, 'TASK_DISPATCH_LOCK': threading.Lock(),
                   'current_task_event': event, 'return_home_requested': threading.Event(),
                   'time': SimpleNamespace(time=lambda: 100, sleep=lambda _: None),
-                  'wait_navigation_ready': lambda _: ready and not event.is_set(),
+                  'RETURN_HOME_MAX_ATTEMPTS': 3, 'RETURN_HOME_MAX_DURATION_SEC': 900,
+                  'wait_navigation_ready': lambda _, **__: ready and not event.is_set(),
                   'query_robot_nav_state': lambda: {'state': 'IDLE'},
                   'get_home_pose_from_json': lambda _: {'x': 0, 'y': 0, 'theta': 0},
                   'ROBOT_GO_HOME_URL': 'home', 'ROBOT_CANCEL_NAV_URL': 'cancel',
@@ -646,8 +648,32 @@ def test_return_home_retries_navigation_failure_without_global_cancel(code):
 def test_return_home_exhaustion_persists_for_background_retry(code):
     scope, _ = home_harness([{'status': 'FAILED', 'reason_code': code}] * 3)
     assert not scope['go_home_for_charging']('map.json', task_id='task')
-    assert scope['dispatch_mission']()['phase'] == 'WAITING_HOME'
+    mission = scope['dispatch_mission']()
+    assert mission['phase'] == 'PROTECTED'
+    assert mission['home_attempts'] == 3
     assert not scope['TASK_DISPATCH_LOCK'].locked()
+
+
+def test_return_home_budget_survives_background_resume():
+    scope, calls = home_harness([{'status': 'FAILED', 'reason_code': 'DOCKING_TIMEOUT'}] * 3)
+    assert not scope['go_home_for_charging']('map.json', task_id='task')
+    scope['query_robot_nav_state'] = lambda: {'task_result': {
+        'task_id': 'task', 'status': 'FAILED', 'reason_code': 'DOCKING_TIMEOUT'}}
+    scope['TASK_DISPATCH_LOCK'].acquire()
+    scope['resume_interrupted_dispatch']()
+    assert len([1 for url, _ in calls if url == 'home']) == 3
+    assert scope['dispatch_mission']()['phase'] == 'PROTECTED'
+
+
+def test_return_home_total_deadline_stops_background_retry():
+    scope, calls = home_harness([])
+    scope['dispatch_mission']({
+        'map': 'map.json', 'home': {'x': 0, 'y': 0, 'theta': 0}, 'task_id': 'task',
+        'remaining': [], 'phase': 'WAITING_HOME', 'home_started_at': -1000,
+        'home_attempts': 0})
+    assert not scope['go_home_for_charging']('map.json', task_id='task')
+    assert not any(url == 'home' for url, _ in calls)
+    assert scope['dispatch_mission']()['phase'] == 'PROTECTED'
 
 
 def test_low_battery_return_request_does_not_take_over_active_mission():
@@ -899,7 +925,7 @@ def test_startup_network_delay_preserves_background_return_then_recovers():
     assert not scope['TASK_DISPATCH_LOCK'].locked()
     assert not any(url == 'home' for url, _ in calls)
     scope['query_robot_nav_state'] = lambda: {'state': 'IDLE'}
-    scope['wait_navigation_ready'] = lambda _: True
+    scope['wait_navigation_ready'] = lambda _, **__: True
     scope['TASK_DISPATCH_LOCK'].acquire()
     scope['resume_interrupted_dispatch']()
     assert len([1 for url, _ in calls if url == 'home']) == 1

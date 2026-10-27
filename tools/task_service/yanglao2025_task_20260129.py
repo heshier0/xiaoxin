@@ -109,6 +109,8 @@ SERVER_HOST = "0.0.0.0"
 SERVER_PORT = 4333
 NAV_STATE_QUERY_INTERVAL = 5
 NAVIGATION_POINT_MAX_ATTEMPTS = 3
+RETURN_HOME_MAX_ATTEMPTS = 3
+RETURN_HOME_MAX_DURATION_SEC = 15 * 60
 ROBOT_STAY_TIME = 20
 UPLOAD_MAP_INFO_URL = "https://yanglao2025.woosiyuan.com/robot/uploadRobotMapInfo"
 JAVA_TASK_URL = "https://yanglao2025.woosiyuan.com/robot/setClientTask"
@@ -587,15 +589,26 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                     'reason_code': 'RETURN_HOME_POSE_MISSING',
                     'reason': 'Charging dock pose is missing.'})
             return False
-        dispatch_mission({'map': json_file_name, 'home': home_pose, 'task_id': task_id,
-                          'remaining': skipped_points or [], 'phase': 'RETURN_HOME'})
+        previous_mission = dispatch_mission() or {}
+        if previous_mission.get('task_id') != task_id:
+            previous_mission = {}
+        home_started_at = previous_mission.get('home_started_at', time.time())
+        home_attempts = previous_mission.get('home_attempts', 0)
+        if not isinstance(home_attempts, int) or home_attempts < 0:
+            home_attempts = 0
+        deadline = home_started_at + RETURN_HOME_MAX_DURATION_SEC
+        mission = {'map': json_file_name, 'home': home_pose, 'task_id': task_id,
+                   'remaining': skipped_points or [], 'phase': 'RETURN_HOME',
+                   'home_started_at': home_started_at, 'home_attempts': home_attempts}
+        dispatch_mission(mission)
         partial = ({'reason_code': 'PARTIAL_INSPECTION',
                     'reason': 'Uncompleted points: ' + ', '.join(skipped_points)}
                    if skipped_points else None)
         task_result = None
         canceled_attempt = None
-        for attempt in range(3):
-            if not wait_navigation_ready(cancel_event):
+        while home_attempts < RETURN_HOME_MAX_ATTEMPTS and time.time() < deadline:
+            if not wait_navigation_ready(
+                    cancel_event, max_wait_time=min(60, max(1, deadline - time.time()))):
                 break
             current = query_robot_nav_state() or {}
             if current.get('state') == 'CHARGING' and current.get('charge_signal_active') is True:
@@ -604,6 +617,9 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                 dispatch_mission(clear=True)
                 return True
             attempt_id = uuid.uuid4().hex
+            home_attempts += 1
+            mission.update(home_attempts=home_attempts)
+            dispatch_mission(mission)
             canceled_attempt = None
             payload = {'pose': home_pose, 'task_id': str(task_id) if task_id else None,
                        'attempt_id': attempt_id, 'task_kind': 'RETURN_HOME',
@@ -616,7 +632,8 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                                'reason_code': response.get('error_code', 'RETURN_HOME_REQUEST_FAILED'),
                                'reason': response.get('error', 'Return-home request rejected.')}
             else:
-                task_result = wait_robot_arrive(attempt_id, max_wait_time=1200)
+                task_result = wait_robot_arrive(
+                    attempt_id, max_wait_time=min(1200, max(1, deadline - time.time())))
                 if task_result is None:
                     canceled_attempt = attempt_id
                     try:
@@ -635,16 +652,31 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
             acknowledge_navigation_result(attempt_id)
             if not navigation_failure_recoverable(task_result):
                 break
-            logger.warning('返航暂时失败，等待健康恢复后重新接近: %d/3', attempt + 1)
+            logger.warning('返航暂时失败，等待健康恢复后重新接近: %d/%d',
+                           home_attempts, RETURN_HOME_MAX_ATTEMPTS)
             if cancel_event.wait(5.0):
                 break
         task_result = task_result or {'reason_code': 'NAVIGATION_HEALTH_UNAVAILABLE',
                                      'reason': 'Return home requires stopped motion and healthy navigation.'}
-        retryable = navigation_failure_recoverable({**task_result, 'status': task_result.get('status', 'FAILED')})
+        retryable = (
+            navigation_failure_recoverable(
+                {**task_result, 'status': task_result.get('status', 'FAILED')})
+            and home_attempts < RETURN_HOME_MAX_ATTEMPTS
+            and time.time() < deadline)
+        if not retryable and navigation_failure_recoverable(
+                {**task_result, 'status': task_result.get('status', 'FAILED')}):
+            task_result = {
+                'status': 'FAILED',
+                'reason_code': 'RETURN_HOME_RETRY_EXHAUSTED',
+                'reason': 'Return-home retry limit or total deadline was reached.',
+            }
         dispatch_mission({'map': json_file_name, 'home': home_pose, 'task_id': task_id,
                           'remaining': skipped_points or [],
                           'phase': 'WAITING_HOME' if retryable else 'PROTECTED',
-                          'retry_after': time.time() + 30.0, 'canceled_attempt': canceled_attempt})
+                          'retry_after': time.time() + 30.0,
+                          'canceled_attempt': canceled_attempt,
+                          'home_started_at': home_started_at,
+                          'home_attempts': home_attempts})
         logger.warning('返航等待状态=%s，原因=%s；下一次运动仍须通过实时门控',
                        'WAITING_HOME' if retryable else 'PROTECTED', task_result.get('reason_code'))
         if task_id:

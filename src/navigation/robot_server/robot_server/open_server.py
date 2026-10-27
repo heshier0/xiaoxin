@@ -52,7 +52,7 @@ def main():
     parser.add_argument(
         '--debug',
         action='store_true',
-        help='启用服务调试模式；录包默认开启，由 ROBOT_NAV_BAG_ENABLED 控制'
+        help='启用服务调试模式；导航录包由 ROBOT_NAV_BAG_ENABLED 显式开启'
     )
     
     args = parser.parse_args(remove_ros_args(args=sys.argv)[1:])

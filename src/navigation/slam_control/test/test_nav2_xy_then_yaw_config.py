@@ -314,11 +314,15 @@ def test_default_navigation_bag_records_amcl_and_control_diagnostics():
     assert topics is not None
     for required in (
         "/tf", "/tf_static", "/odom", "/wheel_odom", "/imu/data_raw",
-        "/scan", "/plan", "/map", "/amcl_pose", "/particle_cloud",
-        "/depth_obstacles/points", "/depth_obstacle_filter/status",
-        "/local_costmap/costmap_raw", "/global_costmap/costmap_raw",
+        "/scan", "/plan", "/map", "/amcl_pose",
+        "/depth_obstacle_filter/status",
     ):
         assert required in topics
+    for high_bandwidth in (
+        "/particle_cloud", "/depth_obstacles/points",
+        "/local_costmap/costmap_raw", "/global_costmap/costmap_raw",
+    ):
+        assert high_bandwidth not in topics
     for legacy in (
         "/cartographer/relocalization_status",
         "/cartographer_pose",
@@ -330,13 +334,15 @@ def test_default_navigation_bag_records_amcl_and_control_diagnostics():
         assert legacy not in topics
 
 
-def test_task_bag_tail_is_five_minutes_and_independent_of_debug():
-    tree = ast.parse(HTTP_SERVER_FILE.with_name('bag_recorder.py').read_text(encoding='utf-8'))
+def test_task_bag_is_opt_in_and_tail_is_five_minutes():
+    text = HTTP_SERVER_FILE.with_name('bag_recorder.py').read_text(encoding='utf-8')
+    tree = ast.parse(text)
     config = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'RecorderConfig')
     fields = {n.target.id: ast.literal_eval(n.value) for n in config.body
               if isinstance(n, ast.AnnAssign)}
     assert fields['enabled'] is True
     assert fields['tail_seconds'] == 300
+    assert "os.environ.get('ROBOT_NAV_BAG_ENABLED', 'false')" in text
 
 
 def test_ros_executor_starts_after_server_state_initialization():

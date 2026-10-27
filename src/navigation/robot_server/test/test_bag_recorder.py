@@ -79,17 +79,21 @@ def test_whole_queue_reuses_recording_and_keeps_failure_tail(recorder):
             if event['event'] == 'start'] == ['tag_9', 'tag_10']
 
 
-def test_recording_uses_lossless_split_and_original_input_topics(recorder):
+def test_recording_uses_low_priority_lossless_split_and_essential_topics(recorder):
     instance, calls = recorder
     path = instance.start()
     command = calls[0]
+    assert command[:4] == ['nice', '-n', '10', 'ros2']
     assert '--compression-mode' not in command
     for option, value in [('--max-bag-duration', '60'),
                           ('--max-bag-size', '100000000')]:
         assert command[command.index(option) + 1] == value
-    for topic in ['/foot_state', '/wheel_odom', '/alarm_state', '/ultrasonic_ranges', '/imu/data_nav',
-                  '/global_costmap/costmap_raw', '/local_costmap/costmap_raw']:
+    for topic in ['/foot_state', '/wheel_odom', '/alarm_state', '/ultrasonic_ranges',
+                  '/imu/data_nav', '/scan', '/controller_server/navigation_data_health']:
         assert topic in command
+    for high_bandwidth in ['/particle_cloud', '/global_costmap/costmap_raw',
+                           '/local_costmap/costmap_raw', '/depth_obstacles/points']:
+        assert high_bandwidth not in command
     assert '/docking/marker_pose' in command
     assert '/auto_dock/state' in command
     assert '/docking/perception_status' in command
@@ -128,6 +132,7 @@ def test_new_hardware_emergency_restarts_tail_but_held_button_does_not(recorder,
 
 def test_default_tail_stops_after_five_minutes(recorder, monkeypatch):
     instance, _ = recorder
+    monkeypatch.setenv('ROBOT_NAV_BAG_ENABLED', 'true')
     monkeypatch.delenv('ROBOT_NAV_BAG_TAIL_SEC', raising=False)
     instance.config = bag.RecorderConfig.from_env()
     now = [100.0]
@@ -399,27 +404,33 @@ def test_explicit_disable_and_invalid_environment_do_not_break_navigation(tmp_pa
     assert '配置无效' in invalid.last_error
 
 
-def test_config_snapshot_keeps_collecting_after_a_parameter_timeout(recorder, monkeypatch, tmp_path):
+def test_config_snapshot_copies_installed_files_without_ros_cli(recorder, monkeypatch, tmp_path):
     instance, _ = recorder
     session = tmp_path / 'snapshot'
     session.mkdir()
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command)
-        if len(calls) == 1:
-            raise bag.subprocess.TimeoutExpired(command, 8)
-        return SimpleNamespace(returncode=0, stdout='parameter: true\n', stderr='')
-
-    monkeypatch.setattr(bag.subprocess, 'run', run)
-    monkeypatch.setenv('AMENT_PREFIX_PATH', '')
+    prefix = tmp_path / 'install'
+    share = prefix / 'share/slam_control'
+    (share / 'config').mkdir(parents=True)
+    (share / 'params').mkdir()
+    (share / 'behavior_trees').mkdir()
+    (share / 'config/docking.yaml').write_text('dock: true\n')
+    (share / 'params/nav.yaml').write_text('nav: true\n')
+    (share / 'behavior_trees/nav.xml').write_text('<root/>\n')
+    monkeypatch.setattr(
+        bag.subprocess, 'run', lambda *_args, **_kwargs: pytest.fail('不得在导航启动时查询 ROS 参数'))
+    monkeypatch.setenv('AMENT_PREFIX_PATH', str(prefix))
     # 绕过 fixture 的空快照实现，直接验证独立模块的方法。
     bag.BagRecorder._snapshot(instance, session)
-    assert len(calls) == 10
-    assert calls[-2][-1] == '/auto_docking_node'
-    assert calls[-1][-1] == '/aruco_detector'
     assert (session / 'config/sha256.json').exists()
-    assert '超时' in (session / 'config/global_costmap_global_costmap.yaml').read_text()
+    assert (session / 'config/docking.yaml').read_text() == 'dock: true\n'
+    assert (session / 'config/params/nav.yaml').read_text() == 'nav: true\n'
+
+
+def test_automatic_recording_is_disabled_unless_explicitly_enabled(monkeypatch):
+    monkeypatch.delenv('ROBOT_NAV_BAG_ENABLED', raising=False)
+    assert not bag.RecorderConfig.from_env().enabled
+    monkeypatch.setenv('ROBOT_NAV_BAG_ENABLED', 'true')
+    assert bag.RecorderConfig.from_env().enabled
 
 
 def test_manual_return_from_off_dock_closes_on_new_contact(recorder):

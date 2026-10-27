@@ -22,17 +22,16 @@ import uuid
 NAVIGATION_TOPICS = (
     '/tf', '/tf_static', '/map', '/scan', '/foot_state',
     '/wheel_odom', '/wheel_odom/diagnostics', '/odom',
-    '/imu/data_raw', '/imu/data_nav', '/amcl_pose', '/particle_cloud',
+    '/imu/data_raw', '/imu/data_nav', '/amcl_pose',
     '/cmd_vel_controller', '/cmd_vel_recovery', '/cmd_vel_alignment',
     '/cmd_vel_nav', '/cmd_vel_pre_collision', '/cmd_vel_collision', '/cmd_vel',
-    '/local_costmap/costmap_raw', '/global_costmap/costmap_raw',
     '/controller_server/navigation_data_health',
     '/local_costmap/navigation_data_health', '/global_costmap/navigation_data_health',
     '/local_costmap/published_footprint', '/global_costmap/published_footprint',
     '/plan', '/task_goal', '/alarm_state', '/ultrasonic_ranges', '/battery_state', '/head_position',
     '/auto_dock/state', '/docking/marker_pose', '/docking/aruco_reprojection_error',
     '/docking/perception_status', '/docking_collision_bypass',
-    '/depth_obstacles/points', '/depth_obstacle_filter/status',
+    '/depth_obstacle_filter/status',
     '/bypass_events', '/parameter_events', '/diagnostics',
 )
 RAW_DEPTH_TOPICS = (
@@ -63,7 +62,7 @@ class RecorderConfig:
             return value
 
         return cls(
-            enabled=os.environ.get('ROBOT_NAV_BAG_ENABLED', 'true').lower()
+            enabled=os.environ.get('ROBOT_NAV_BAG_ENABLED', 'false').lower()
             in ('1', 'true', 'yes', 'on'),
             tail_seconds=number('ROBOT_NAV_BAG_TAIL_SEC', 300),
             split_seconds=number('ROBOT_NAV_BAG_SPLIT_SEC', 60, int),
@@ -129,7 +128,7 @@ class BagRecorder:
 
     def _command(self, output, qos, topics):
         return [
-            'ros2', 'bag', 'record', '-o', str(output),
+            'nice', '-n', '10', 'ros2', 'bag', 'record', '-o', str(output),
             # 实机 Zstd 文件压缩出现跨分卷流；原生 SQLite 分卷可独立读取。
             '--storage', 'sqlite3', '--max-cache-size', '20000000',
             '--max-bag-duration', str(self.config.split_seconds),
@@ -455,23 +454,10 @@ class BagRecorder:
             self._finish('shutdown')
 
     def _snapshot(self, session):
-        """后台保存实际运行参数和安装配置，不阻塞导航准备。"""
+        """后台复制安装配置；运行参数变化由 parameter_events 记录。"""
         try:
             destination = session / 'config'
             destination.mkdir()
-            for target in ('/global_costmap/global_costmap', '/local_costmap/local_costmap',
-                           '/planner_server', '/controller_server', '/bt_navigator',
-                           '/x10/lslidar_driver_node', '/ekf_filter_node', '/map_server',
-                           '/auto_docking_node', '/aruco_detector'):
-                path = destination / (target.strip('/').replace('/', '_') + '.yaml')
-                try:
-                    result = subprocess.run(['ros2', 'param', 'dump', target],
-                                            capture_output=True, text=True, timeout=8)
-                    content = result.stdout if result.returncode == 0 else (
-                        f'参数查询失败，退出码 {result.returncode}\n' + result.stdout + result.stderr)
-                    path.write_text(content, encoding='utf-8')
-                except subprocess.TimeoutExpired:
-                    path.write_text('参数查询超时\n', encoding='utf-8')
             for prefix in os.environ.get('AMENT_PREFIX_PATH', '').split(os.pathsep):
                 if not prefix:
                     continue
