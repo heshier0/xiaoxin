@@ -22,6 +22,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -364,7 +365,7 @@ RobotNode::RobotNode() : Node("robot_controller") {
     // 关机上报收到即 append+fdatasync 落盘；开机上报记录复位/异常现场。
     // 真机务必把 power_log_path 配到持久目录（/tmp 掉电即失）。
     power_log_path_ = declare_parameter<std::string>(
-        "power_log_path", "shutdown_info.log");
+        "power_log_path", "/home/user/robot_log/power_info.log");
     shutdown_info_pub_ = this->create_publisher<std_msgs::msg::String>(
         "shutdown_info",
         rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
@@ -1151,8 +1152,12 @@ void RobotNode::upgrade_cb(const std_msgs::msg::String::SharedPtr msg) {
         std::string version = json.value("version", "");
         file = json.value("file", "");
         std::string url = json.value("url", "");
-        if (request_id.empty() || version.empty() || file.empty() || url.empty()) {
-            throw std::invalid_argument("升级请求缺少 requestId/version/file/url");
+        if (version.empty() || file.empty() || url.empty()) {
+            throw std::invalid_argument("升级请求缺少 version/file/url");
+        }
+        if (request_id.empty()) {
+            // 兼容机器人现行 task service，其升级消息尚未携带 requestId。
+            request_id = "local-" + std::to_string(this->get_clock()->now().nanoseconds());
         }
         if (file.find('/') != std::string::npos || file.find('\\') != std::string::npos ||
             file == "." || file == "..") {
@@ -1209,6 +1214,14 @@ void RobotNode::send_upgrade_command_() {
             target, upgrade_checksum_, upgrade_file_size_, upgrade_server_host_,
             upgrade_http_port_, upgrade_file_name_);
     }
+    std::ostringstream command_hex;
+    command_hex << std::hex << std::uppercase << std::setfill('0');
+    for (size_t index = 0; index < frame.size(); ++index) {
+        if (index > 0) command_hex << ' ';
+        command_hex << std::setw(2) << static_cast<unsigned int>(frame[index]);
+    }
+    RCLCPP_INFO(this->get_logger(), "MCU upgrade command (%zu bytes): %s",
+                frame.size(), command_hex.str().c_str());
     if (!udp_->send_data(frame)) {
         {
             std::lock_guard<std::mutex> lock(upgrade_mutex_);

@@ -1239,6 +1239,7 @@ class NavigationTaskManager:
         """旧版返航：先到桩前，再独立计时完成视觉对齐与倒车接触。"""
         server = self.server
         local_frame_held = False
+        docking_controller_stopped = False
         try:
             nav_result = self._prepare_home_docking_pose(pose)
             if nav_result == self.TaskResult.CANCELED:
@@ -1255,6 +1256,14 @@ class NavigationTaskManager:
                 self._go_home_failure = (
                     "DOCKING_CLIENT_UNAVAILABLE", "Docking controller is unavailable.")
                 return self.TaskResult.FAILED
+
+            blind_pose = None
+            if getattr(server, 'home_dock_blind_fallback_enabled', False):
+                blind_pose = self._freeze_home_dock_pose_in_odom(pose)
+                if blind_pose is None:
+                    logger.warning(
+                        "Blind docking fallback disabled for this attempt: "
+                        "dock pose could not be frozen in odom.")
 
             server._set_state(self.RobotState.DOCKING)
             begin_local = getattr(server, '_begin_docking_localization', None)
@@ -1304,9 +1313,28 @@ class NavigationTaskManager:
                 if docking_status == "FAILED" and docking_started:
                     logger.error("Docking failed after go-home pose alignment.")
                     if last_docking_status == "SEARCH_ARUCO":
-                        self._go_home_failure = (
-                            "DOCK_ARUCO_SEARCH_TIMEOUT",
-                            "Charging dock marker was not found before the search timeout.")
+                        if blind_pose is not None:
+                            if not server.docking_client.cancel_docking():
+                                self._go_home_failure = (
+                                    "DOCKING_CANCEL_FAILED",
+                                    "Docking controller did not stop before blind fallback.")
+                                return self.TaskResult.FAILED
+                            docking_controller_stopped = True
+                            self._stop_direct_cmd()
+                            fallback_result = self._run_blind_dock_fallback(blind_pose)
+                            if fallback_result == 'charging':
+                                server._set_state(self.RobotState.CHARGING)
+                                self._notify_charge_confirmed_localization(pose)
+                                return self.TaskResult.SUCCEEDED
+                            if fallback_result == 'canceled':
+                                return self.TaskResult.CANCELED
+                            self._go_home_failure = (
+                                "DOCK_BLIND_FALLBACK_FAILED",
+                                "ArUco search and bounded odometry docking fallback both failed.")
+                        else:
+                            self._go_home_failure = (
+                                "DOCK_ARUCO_SEARCH_TIMEOUT",
+                                "Charging dock marker was not found before the search timeout.")
                     else:
                         self._go_home_failure = (
                             "DOCKING_FAILED",
@@ -1322,7 +1350,8 @@ class NavigationTaskManager:
             return self.TaskResult.FAILED
         finally:
             try:
-                if server._get_state() == self.RobotState.DOCKING and server.docking_client:
+                if (server._get_state() == self.RobotState.DOCKING and
+                        server.docking_client and not docking_controller_stopped):
                     if not server.docking_client.cancel_docking():
                         self._go_home_failure = ('DOCKING_CANCEL_FAILED', 'Docking controller did not stop.')
                 self._stop_direct_cmd()
@@ -2223,6 +2252,150 @@ class NavigationTaskManager:
             target_map_x, target_map_y, target_map_yaw,
             target_odom_x, target_odom_y, target_odom_yaw)
         return frozen
+
+    def _blind_dock_offset_pose(self, pose, offset):
+        theta = float(pose.get('theta', 0.0))
+        shifted = dict(pose)
+        shifted['x'] = float(pose['x']) - math.sin(theta) * float(offset)
+        shifted['y'] = float(pose['y']) + math.cos(theta) * float(offset)
+        return shifted
+
+    def _prepare_blind_dock_staging(self, pose, label):
+        current = self._get_latest_odom_pose(max_age=0.5)
+        if current is None or len(current) < 3:
+            logger.error('%s refused: fresh odometry unavailable', label)
+            return False
+        longitudinal, lateral, _ = self._home_dock_frame_error(
+            current[0], current[1], current[2], pose)
+        lateral_limit = max(
+            float(self.home_dock_back_in_y_retrim_tolerance),
+            float(self.home_dock_blind_lateral_offset) +
+            float(self.home_dock_back_in_y_tolerance))
+        if not (-float(self.home_dock_direct_control_radius) <= longitudinal <= -0.10):
+            logger.error(
+                '%s refused: longitudinal %.3f m is outside the bounded approach corridor',
+                label, longitudinal)
+            return False
+        if abs(lateral) > lateral_limit:
+            logger.error(
+                '%s refused: lateral %.3f m exceeds %.3f m',
+                label, lateral, lateral_limit)
+            return False
+        if not self._align_home_dock_lateral(pose, label, use_odom=True):
+            return False
+
+        back_yaw = self._home_back_in_yaw(float(pose.get('theta', 0.0)))
+        if not self._direct_align_yaw(
+                back_yaw, self.home_dock_back_in_yaw_tolerance,
+                self.home_dock_back_in_align_timeout,
+                self.home_dock_back_in_align_min_speed,
+                self.home_dock_back_in_align_max_speed,
+                f'{label} back-in yaw', use_odom=True):
+            return False
+
+        current = self._get_latest_odom_pose(max_age=0.5)
+        if current is None or len(current) < 3:
+            return False
+        longitudinal, _, _ = self._home_dock_frame_error(
+            current[0], current[1], current[2], pose)
+        longitudinal_error = longitudinal + float(self.home_dock_back_in_standoff)
+        if abs(longitudinal_error) > float(self.home_dock_back_in_standoff_tolerance):
+            move = abs(longitudinal_error)
+            if longitudinal_error > 0.0:
+                moved = self._direct_forward(
+                    move, 0.05, f'{label} move away', use_odom=True)
+            else:
+                moved = self._direct_backup(
+                    move, 0.04, f'{label} move toward', use_odom=True)
+            if not moved:
+                return False
+
+        current = self._get_latest_odom_pose(max_age=0.5)
+        if current is None or len(current) < 3:
+            return False
+        longitudinal, lateral, yaw_error = self._home_dock_frame_error(
+            current[0], current[1], current[2], pose)
+        ready = (
+            abs(longitudinal + float(self.home_dock_back_in_standoff)) <=
+            float(self.home_dock_back_in_standoff_tolerance) and
+            abs(lateral) <= float(self.home_dock_back_in_y_tolerance) and
+            yaw_error <= float(self.home_dock_back_in_yaw_tolerance))
+        if not ready:
+            logger.error(
+                '%s did not converge: longitudinal=%.3f lateral=%.3f yaw=%.3f',
+                label, longitudinal, lateral, yaw_error)
+        return ready
+
+    def _blind_reverse_until_charge(self, label, target_yaw):
+        start = self._get_latest_odom_pose(max_age=0.5)
+        if start is None or len(start) < 2:
+            return False
+        deadline = time.monotonic() + float(self.home_dock_blind_reverse_timeout)
+        contact_since = None
+        try:
+            while time.monotonic() < deadline:
+                if self._recovery_canceled():
+                    return None
+                if self.server._is_charge_signal_active():
+                    self._stop_direct_cmd()
+                    now = time.monotonic()
+                    if contact_since is None:
+                        contact_since = now
+                    elif (now - contact_since >=
+                          float(self.home_dock_blind_charge_confirm_sec)):
+                        logger.info('%s confirmed charging contact', label)
+                        return True
+                    time.sleep(0.05)
+                    continue
+                contact_since = None
+
+                current = self._get_latest_odom_pose(max_age=0.5)
+                if current is None or len(current) < 3:
+                    logger.error('%s stopped: odometry became unavailable', label)
+                    return False
+                distance = self._distance_xy(
+                    start[0], start[1], current[0], current[1])
+                if distance >= float(self.home_dock_blind_reverse_distance):
+                    logger.warning(
+                        '%s stopped at reverse limit %.3f m', label, distance)
+                    return False
+                yaw_error = self._normalize_angle(float(target_yaw) - float(current[2]))
+                angular = max(-0.08, min(0.08, 0.7 * yaw_error))
+                self._publish_direct_cmd(
+                    -abs(float(self.home_dock_blind_reverse_speed)), angular)
+                time.sleep(0.05)
+            logger.warning('%s stopped at reverse timeout', label)
+            return False
+        finally:
+            self._stop_direct_cmd()
+
+    def _run_blind_dock_fallback(self, frozen_pose):
+        attempts = int(self.home_dock_blind_max_attempts)
+        offset = float(self.home_dock_blind_lateral_offset)
+        offsets = (0.0, offset, -offset)
+        for index in range(attempts):
+            if self._recovery_canceled():
+                return 'canceled'
+            label = 'Blind dock fallback %d/%d' % (index + 1, attempts)
+            target = self._blind_dock_offset_pose(frozen_pose, offsets[index])
+            if not self._prepare_blind_dock_staging(target, label):
+                self._stop_direct_cmd()
+                return 'failed'
+            result = self._blind_reverse_until_charge(
+                label, self._home_back_in_yaw(float(target.get('theta', 0.0))))
+            if result is True:
+                return 'charging'
+            if result is None:
+                return 'canceled'
+
+            # 每次失败都先离开桩体；最后一次也不让机器人停在顶压位置。
+            if not self._direct_forward(
+                    self.home_dock_blind_retry_retreat, 0.05,
+                    f'{label} retreat after no contact', use_odom=True,
+                    timeout_sec=self.home_dock_back_in_direct_timeout):
+                return 'failed'
+        logger.error('Blind docking fallback failed after %d bounded attempts', attempts)
+        return 'failed'
 
     def _go_home_dist_to_tag(self, pose):
         current_x, current_y, _ = self.navigator.getCurrentPose()

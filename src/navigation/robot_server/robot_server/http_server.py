@@ -424,6 +424,22 @@ HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_I
 HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED", "0.12"))
 HOME_DOCK_BACK_IN_DIRECT_TIMEOUT = float(
     os.environ.get("ROBOT_HOME_DOCK_BACK_IN_DIRECT_TIMEOUT", "8.0"))
+HOME_DOCK_BLIND_FALLBACK_ENABLED = _env_flag(
+    "ROBOT_HOME_DOCK_BLIND_FALLBACK_ENABLED", "true")
+HOME_DOCK_BLIND_MAX_ATTEMPTS = int(os.environ.get(
+    "ROBOT_HOME_DOCK_BLIND_MAX_ATTEMPTS", "3"))
+HOME_DOCK_BLIND_REVERSE_DISTANCE = float(os.environ.get(
+    "ROBOT_HOME_DOCK_BLIND_REVERSE_DISTANCE", "0.40"))
+HOME_DOCK_BLIND_REVERSE_SPEED = float(os.environ.get(
+    "ROBOT_HOME_DOCK_BLIND_REVERSE_SPEED", "0.025"))
+HOME_DOCK_BLIND_REVERSE_TIMEOUT = float(os.environ.get(
+    "ROBOT_HOME_DOCK_BLIND_REVERSE_TIMEOUT", "22.0"))
+HOME_DOCK_BLIND_RETRY_RETREAT = float(os.environ.get(
+    "ROBOT_HOME_DOCK_BLIND_RETRY_RETREAT", "0.20"))
+HOME_DOCK_BLIND_LATERAL_OFFSET = float(os.environ.get(
+    "ROBOT_HOME_DOCK_BLIND_LATERAL_OFFSET", "0.03"))
+HOME_DOCK_BLIND_CHARGE_CONFIRM_SEC = float(os.environ.get(
+    "ROBOT_HOME_DOCK_BLIND_CHARGE_CONFIRM_SEC", "1.0"))
 GO_HOME_BEHAVIOR_TREE = os.environ.get(
     "ROBOT_GO_HOME_BEHAVIOR_TREE",
     _default_go_home_behavior_tree())
@@ -827,6 +843,21 @@ class NavigationServer:
         self.home_dock_back_in_align_max_speed = HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED
         self.home_dock_back_in_direct_timeout = max(
             3.0, HOME_DOCK_BACK_IN_DIRECT_TIMEOUT)
+        self.home_dock_blind_fallback_enabled = HOME_DOCK_BLIND_FALLBACK_ENABLED
+        self.home_dock_blind_max_attempts = min(
+            3, max(1, HOME_DOCK_BLIND_MAX_ATTEMPTS))
+        self.home_dock_blind_reverse_distance = max(
+            0.05, HOME_DOCK_BLIND_REVERSE_DISTANCE)
+        self.home_dock_blind_reverse_speed = min(
+            0.04, max(0.01, HOME_DOCK_BLIND_REVERSE_SPEED))
+        self.home_dock_blind_reverse_timeout = max(
+            3.0, HOME_DOCK_BLIND_REVERSE_TIMEOUT)
+        self.home_dock_blind_retry_retreat = max(
+            0.05, HOME_DOCK_BLIND_RETRY_RETREAT)
+        self.home_dock_blind_lateral_offset = min(
+            0.05, max(0.0, HOME_DOCK_BLIND_LATERAL_OFFSET))
+        self.home_dock_blind_charge_confirm_sec = max(
+            0.2, HOME_DOCK_BLIND_CHARGE_CONFIRM_SEC)
         self.go_home_behavior_tree = GO_HOME_BEHAVIOR_TREE
         self.precise_behavior_tree = os.path.join(
             get_package_share_directory('slam_control'), 'behavior_trees', 'nav_precision.xml')

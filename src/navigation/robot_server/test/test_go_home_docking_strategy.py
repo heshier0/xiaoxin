@@ -1143,6 +1143,104 @@ def test_complete_go_home_docking_accepts_failure_only_after_active_state(monkey
     assert manager.server.docking_bypass is False
 
 
+def test_aruco_timeout_runs_bounded_blind_fallback(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    canceled = []
+    manager.server.home_dock_blind_fallback_enabled = True
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking=lambda: True,
+        cancel_docking=lambda: canceled.append(True) or True,
+        get_status=iter(("SEARCH_ARUCO", "FAILED")).__next__,
+    )
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose",
+        lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(
+        manager, "_freeze_home_dock_pose_in_odom",
+        lambda _pose: {"x": 0.0, "y": 0.0, "theta": 0.0, "_frame": "odom"})
+    monkeypatch.setattr(manager, "_run_blind_dock_fallback", lambda _pose: "charging")
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(home_pose) == TaskResult.SUCCEEDED
+    assert canceled == [True]
+    assert manager.server.state == RobotState.CHARGING
+
+
+def test_failed_blind_fallback_returns_specific_terminal_error(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    manager.server.home_dock_blind_fallback_enabled = True
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking=lambda: True,
+        cancel_docking=lambda: True,
+        get_status=iter(("SEARCH_ARUCO", "FAILED")).__next__,
+    )
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose",
+        lambda _pose: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(
+        manager, "_freeze_home_dock_pose_in_odom",
+        lambda _pose: {"x": 0.0, "y": 0.0, "theta": 0.0, "_frame": "odom"})
+    monkeypatch.setattr(manager, "_run_blind_dock_fallback", lambda _pose: "failed")
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._complete_go_home_docking(
+        {"x": 0.25, "y": 0.08, "theta": math.pi}) == TaskResult.FAILED
+    assert manager._go_home_failure[0] == "DOCK_BLIND_FALLBACK_FAILED"
+
+
+def test_blind_fallback_stops_after_configured_attempts_and_retreats(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_blind_max_attempts = 3
+    manager.server.home_dock_blind_lateral_offset = 0.03
+    manager.server.home_dock_blind_retry_retreat = 0.20
+    manager.server.home_dock_back_in_direct_timeout = 8.0
+    targets = []
+    retreats = []
+    monkeypatch.setattr(
+        manager, "_prepare_blind_dock_staging",
+        lambda pose, _label: targets.append(pose) or True)
+    monkeypatch.setattr(
+        manager, "_blind_reverse_until_charge",
+        lambda _label, _target_yaw: False)
+    monkeypatch.setattr(
+        manager, "_direct_forward",
+        lambda distance, speed, label, **kwargs:
+            retreats.append((distance, speed, label, kwargs)) or True)
+
+    result = manager._run_blind_dock_fallback(
+        {"x": 1.0, "y": 2.0, "theta": 0.0, "_frame": "odom"})
+
+    assert result == "failed"
+    assert [pose["y"] for pose in targets] == [2.0, 2.03, 1.97]
+    assert len(retreats) == 3
+    assert all(item[0] == pytest_approx(0.20) for item in retreats)
+
+
+def test_blind_reverse_stops_at_distance_limit(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_blind_reverse_timeout = 22.0
+    manager.server.home_dock_blind_reverse_distance = 0.40
+    manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_charge_confirm_sec = 1.0
+    poses = iter(((0.0, 0.0, 0.0), (0.10, 0.0, 0.0), (0.40, 0.0, 0.0)))
+    commands = []
+    stops = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: next(poses),
+        raising=False)
+    monkeypatch.setattr(manager, "_publish_direct_cmd", lambda x=0.0, y=0.0: commands.append((x, y)))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: stops.append(True))
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._blind_reverse_until_charge("test blind reverse", 0.0) is False
+    assert commands == [(-0.025, 0.0)]
+    assert stops
+
+
 def test_complete_go_home_docking_rejects_transient_charging_status(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
     statuses = iter(("SEARCH_ARUCO", "CHARGING", "FAILED"))

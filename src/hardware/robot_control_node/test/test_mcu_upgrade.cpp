@@ -14,6 +14,7 @@ int main() {
     assert(mcu_upgrade::targets_for_file("Y17_r_v2.bin")[0].port == 3);
     assert((mcu_upgrade::targets_for_file("Y15_release.bin")[0].device_ids ==
             std::vector<uint16_t>{1, 2}));
+    assert(mcu_upgrade::targets_for_file("Y19_cp.bin")[0].port == 0);
     assert(mcu_upgrade::targets_for_file("unknown.bin").empty());
     assert(mcu_upgrade::targets_for_file("Y17_cp.bin").empty());
     assert(mcu_upgrade::targets_for_file("Y17_left_cp.bin").empty());

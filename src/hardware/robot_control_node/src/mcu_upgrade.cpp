@@ -71,7 +71,7 @@ std::vector<Target> targets_for_file(const std::string& file_name) {
     if (has_prefix_and_payload(name, "y18_r_")) return {{18, 3, {203, 204}}};
     if (has_prefix_and_payload(name, "y02_l_")) return {{2, 1, {2}}};
     if (has_prefix_and_payload(name, "y02_r_")) return {{2, 3, {1}}};
-    if (has_prefix_and_payload(name, "y19_")) return {{19, 1, {1}}};
+    if (has_prefix_and_payload(name, "y19_")) return {{19, 0, {1}}};
     if (has_prefix_and_payload(name, "y15_")) return {{15, 2, {1, 2}}};
     if (has_prefix_and_payload(name, "y25_")) return {{25, 2, {3, 4, 5}}};
     return {};
