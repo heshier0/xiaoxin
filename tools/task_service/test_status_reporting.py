@@ -2,6 +2,7 @@ import ast
 import json
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,139 @@ import pytest
 
 
 SOURCE = Path(__file__).with_name("yanglao2025_task_20260129.py")
+
+
+def image_subscriber_class():
+    tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+    class_node = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "ImageSubscriber")
+    scope = {
+        "threading": threading,
+        "time": time,
+        "Empty": SimpleNamespace(Request=lambda: object()),
+        "logger": SimpleNamespace(
+            info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None),
+    }
+    exec(compile(ast.Module(body=[class_node], type_ignores=[]), str(SOURCE), "exec"), scope)
+    return scope["ImageSubscriber"]
+
+
+def test_image_subscriber_waits_for_a_frame_after_each_capture_request():
+    subscriber = image_subscriber_class()()
+    subscriber.first_image_received = True
+    subscriber._image_callback(SimpleNamespace(data=b"old-frame"))
+    result = []
+
+    capture = threading.Thread(
+        target=lambda: result.append(subscriber.get_latest_image(timeout_sec=0.5)))
+    capture.start()
+    time.sleep(0.05)
+    assert capture.is_alive()
+
+    subscriber._image_callback(SimpleNamespace(data=b"new-frame"))
+    capture.join(timeout=1.0)
+
+    assert result == [b"new-frame"]
+
+
+def test_image_subscriber_rejects_cached_frame_when_camera_stops():
+    subscriber = image_subscriber_class()()
+    subscriber.latest_image_data = b"cached-frame"
+    subscriber.latest_image_received_at = time.monotonic() - 60.0
+
+    assert subscriber.get_latest_image(timeout_sec=0.05) is None
+
+
+def test_image_subscriber_resets_upper_camera_and_waits_for_recovered_frame():
+    subscriber = image_subscriber_class()()
+    subscriber.RECOVERY_TRIGGER_SEC = 0.01
+    subscriber.RECOVERY_COOLDOWN_SEC = 0.0
+    subscriber.first_image_received = True
+    reset_calls = []
+
+    class Future:
+        @staticmethod
+        def done():
+            return True
+
+        @staticmethod
+        def exception():
+            return None
+
+    class Client:
+        @staticmethod
+        def wait_for_service(timeout_sec):
+            return timeout_sec == 1.0
+
+        @staticmethod
+        def call_async(_request):
+            reset_calls.append(True)
+            threading.Timer(
+                0.02,
+                lambda: subscriber._image_callback(
+                    SimpleNamespace(data=b"recovered-frame"))).start()
+            return Future()
+
+    subscriber.camera_reset_client = Client()
+
+    assert subscriber.get_latest_image(timeout_sec=0.5) == b"recovered-frame"
+    assert reset_calls == [True]
+    assert subscriber.recovery_attempts == 0
+
+
+def test_image_subscriber_limits_consecutive_hardware_resets():
+    subscriber = image_subscriber_class()()
+    subscriber.RECOVERY_COOLDOWN_SEC = 0.0
+    reset_calls = []
+
+    class Future:
+        @staticmethod
+        def done():
+            return True
+
+        @staticmethod
+        def exception():
+            return None
+
+    subscriber.camera_reset_client = SimpleNamespace(
+        wait_for_service=lambda timeout_sec: True,
+        call_async=lambda _request: reset_calls.append(True) or Future())
+
+    assert subscriber._request_camera_recovery()
+    assert subscriber._request_camera_recovery()
+    assert not subscriber._request_camera_recovery()
+    assert len(reset_calls) == 2
+
+
+def test_image_subscriber_watchdog_recovers_camera_without_photo_request():
+    subscriber = image_subscriber_class()()
+    subscriber.RECOVERY_STARTUP_GRACE_SEC = 0.0
+    subscriber.RECOVERY_WATCHDOG_POLL_SEC = 0.01
+    reset_calls = []
+
+    class Future:
+        @staticmethod
+        def done():
+            return True
+
+        @staticmethod
+        def exception():
+            return None
+
+    subscriber.camera_reset_client = SimpleNamespace(
+        wait_for_service=lambda timeout_sec: True,
+        call_async=lambda _request: reset_calls.append(True) or Future())
+    subscriber.running = True
+    watchdog = threading.Thread(target=subscriber._camera_recovery_watchdog)
+    watchdog.start()
+    deadline = time.monotonic() + 0.5
+    while not reset_calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    subscriber.running = False
+    watchdog.join(timeout=1.0)
+
+    assert reset_calls == [True]
 
 
 @pytest.fixture(autouse=True)

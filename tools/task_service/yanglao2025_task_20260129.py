@@ -44,6 +44,7 @@ try:
     import rclpy
     from rclpy.node import Node
     from sensor_msgs.msg import BatteryState, CompressedImage
+    from std_srvs.srv import Empty
 
     ROS2_AVAILABLE = True
 except ImportError:
@@ -694,19 +695,39 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
 
 # ===================== 持久化 ROS2 图像订阅器 =====================
 class ImageSubscriber:
+    RECOVERY_TRIGGER_SEC = 3.0              #3秒触发一次检测
+    RECOVERY_STALE_FRAME_SEC = 5.0          #5秒无新帧，则自动复位    
+    RECOVERY_STARTUP_GRACE_SEC = 15.0       #15秒无首帧，则自动复位
+    RECOVERY_WATCHDOG_POLL_SEC = 1.0
+    RECOVERY_COOLDOWN_SEC = 30.0            #冷却时间
+    RECOVERY_RESPONSE_TIMEOUT_SEC = 5.0
+    RECOVERY_MAX_ATTEMPTS = 2               #连续最多复位 次数
+
     def __init__(self):
         self.latest_image_data = None
+        self.latest_image_received_at = None
         self.lock = threading.Lock()
+        self.recovery_lock = threading.Lock()
+        self.recovery_attempts = 0
+        self.recovery_exhausted_logged = False
+        self.last_recovery_at = float('-inf')
+        self.camera_reset_client = None
         self.node = None
         self.executor = None
         self.thread = None
+        self.recovery_watchdog_thread = None
         self.running = False
+        self.subscriber_started_at = time.monotonic()
         self.first_image_received = False  # 新增：标记是否收到首帧
 
     def start(self):
         self.running = True
+        self.subscriber_started_at = time.monotonic()
         self.thread = threading.Thread(target=self._run_with_reconnect, daemon=True)
         self.thread.start()
+        self.recovery_watchdog_thread = threading.Thread(
+            target=self._camera_recovery_watchdog, daemon=True)
+        self.recovery_watchdog_thread.start()
 
     def _run_with_reconnect(self):
         while self.running:
@@ -717,6 +738,12 @@ class ImageSubscriber:
                     continue
 
                 self.node = rclpy.create_node('persistent_image_subscriber')
+                with self.lock:
+                    self.latest_image_data = None
+                    self.latest_image_received_at = None
+                    self.subscriber_started_at = time.monotonic()
+                self.camera_reset_client = self.node.create_client(
+                    Empty, '/camera_upper/camera_upper/hw_reset')
 
                 # === 新增：显式设置 QoS 为 BEST_EFFORT，解决 QoS 不匹配警告 ===
                 qos_profile = rclpy.qos.QoSProfile(
@@ -751,6 +778,7 @@ class ImageSubscriber:
                     logger.error(f"清理图像订阅器节点时出错: {ex}")
                 self.node = None
                 self.executor = None
+                self.camera_reset_client = None
                 if self.running:
                     logger.info("⏳ 10秒后重试 ROS2 图像订阅...")
                     time.sleep(10)
@@ -758,6 +786,9 @@ class ImageSubscriber:
     def _image_callback(self, msg):
         with self.lock:
             self.latest_image_data = msg.data
+            self.latest_image_received_at = time.monotonic()
+            self.recovery_attempts = 0
+            self.recovery_exhausted_logged = False
 
         # 收到第一帧时，自动触发测试抓图
         if not self.first_image_received:
@@ -778,12 +809,75 @@ class ImageSubscriber:
         except Exception as e:
             logger.error(f"❌ 自动测试抓图异常: {e}")
 
-    def get_latest_image(self, timeout_sec=15):
-        start = time.time()
-        while time.time() - start < timeout_sec:
+    def _request_camera_recovery(self):
+        if not self.recovery_lock.acquire(blocking=False):
+            return False
+        try:
+            now = time.monotonic()
+            if self.recovery_attempts >= self.RECOVERY_MAX_ATTEMPTS:
+                if not self.recovery_exhausted_logged:
+                    logger.error(
+                        "❌ 上相机连续恢复 %d 次仍无新帧，停止自动复位",
+                        self.recovery_attempts)
+                    self.recovery_exhausted_logged = True
+                return False
+            if now - self.last_recovery_at < self.RECOVERY_COOLDOWN_SEC:
+                return False
+            client = self.camera_reset_client
+            if client is None or not client.wait_for_service(timeout_sec=1.0):
+                logger.error("❌ 上相机硬件复位服务不可用")
+                return False
+
+            self.recovery_attempts += 1
+            self.last_recovery_at = now
+            logger.warning(
+                "⚠️ 上相机无新帧，请求硬件复位 (%d/%d)",
+                self.recovery_attempts, self.RECOVERY_MAX_ATTEMPTS)
+            future = client.call_async(Empty.Request())
+            deadline = time.monotonic() + self.RECOVERY_RESPONSE_TIMEOUT_SEC
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if not future.done() or future.exception() is not None:
+                logger.error("❌ 上相机硬件复位请求失败或超时")
+                return False
+            logger.info("✅ 上相机硬件复位请求已完成，等待图像流恢复")
+            return True
+        finally:
+            self.recovery_lock.release()
+
+    def _camera_recovery_watchdog(self):
+        while self.running:
+            now = time.monotonic()
             with self.lock:
-                if self.latest_image_data is not None:
+                last_frame_at = self.latest_image_received_at
+                subscriber_started_at = self.subscriber_started_at
+            startup_timeout = (
+                last_frame_at is None and
+                now - subscriber_started_at >= self.RECOVERY_STARTUP_GRACE_SEC)
+            stream_stale = (
+                last_frame_at is not None and
+                now - last_frame_at >= self.RECOVERY_STALE_FRAME_SEC)
+            if startup_timeout or stream_stale:
+                self._request_camera_recovery()
+            time.sleep(self.RECOVERY_WATCHDOG_POLL_SEC)
+
+    def get_latest_image(self, timeout_sec=15):
+        request_started = time.monotonic()
+        recovery_requested = False
+        while time.monotonic() - request_started < timeout_sec:
+            with self.lock:
+                if (
+                    self.latest_image_data is not None and
+                    self.latest_image_received_at is not None and
+                    self.latest_image_received_at >= request_started
+                ):
                     return self.latest_image_data
+            if (
+                not recovery_requested and
+                time.monotonic() - request_started >= self.RECOVERY_TRIGGER_SEC
+            ):
+                recovery_requested = True
+                self._request_camera_recovery()
             time.sleep(0.2)
         return None
 
@@ -795,6 +889,8 @@ class ImageSubscriber:
             self.node.destroy_node()
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=2)
+        if self.recovery_watchdog_thread and self.recovery_watchdog_thread.is_alive():
+            self.recovery_watchdog_thread.join(timeout=2)
 
 
 # 全局图像订阅器实例
