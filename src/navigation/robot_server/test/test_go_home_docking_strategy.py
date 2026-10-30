@@ -1143,11 +1143,11 @@ def test_complete_go_home_docking_accepts_failure_only_after_active_state(monkey
     assert manager.server.docking_bypass is False
 
 
-def test_aruco_timeout_runs_bounded_blind_fallback(monkeypatch):
+def test_aruco_timeout_runs_measured_laser_fallback(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
     home_pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
     canceled = []
-    manager.server.home_dock_blind_fallback_enabled = True
+    manager.server.home_dock_laser_fallback_enabled = True
     manager.server.docking_client = types.SimpleNamespace(
         start_docking=lambda: True,
         cancel_docking=lambda: canceled.append(True) or True,
@@ -1156,10 +1156,7 @@ def test_aruco_timeout_runs_bounded_blind_fallback(monkeypatch):
     monkeypatch.setattr(
         manager, "_prepare_home_docking_pose",
         lambda _pose: TaskResult.SUCCEEDED)
-    monkeypatch.setattr(
-        manager, "_freeze_home_dock_pose_in_odom",
-        lambda _pose: {"x": 0.0, "y": 0.0, "theta": 0.0, "_frame": "odom"})
-    monkeypatch.setattr(manager, "_run_blind_dock_fallback", lambda _pose: "charging")
+    monkeypatch.setattr(manager, "_run_laser_dock_fallback", lambda _pose: "charging")
     monkeypatch.setattr(
         "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
@@ -1168,9 +1165,9 @@ def test_aruco_timeout_runs_bounded_blind_fallback(monkeypatch):
     assert manager.server.state == RobotState.CHARGING
 
 
-def test_failed_blind_fallback_returns_specific_terminal_error(monkeypatch):
+def test_failed_laser_fallback_returns_specific_terminal_error(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
-    manager.server.home_dock_blind_fallback_enabled = True
+    manager.server.home_dock_laser_fallback_enabled = True
     manager.server.docking_client = types.SimpleNamespace(
         start_docking=lambda: True,
         cancel_docking=lambda: True,
@@ -1179,19 +1176,260 @@ def test_failed_blind_fallback_returns_specific_terminal_error(monkeypatch):
     monkeypatch.setattr(
         manager, "_prepare_home_docking_pose",
         lambda _pose: TaskResult.SUCCEEDED)
-    monkeypatch.setattr(
-        manager, "_freeze_home_dock_pose_in_odom",
-        lambda _pose: {"x": 0.0, "y": 0.0, "theta": 0.0, "_frame": "odom"})
-    monkeypatch.setattr(manager, "_run_blind_dock_fallback", lambda _pose: "failed")
+    monkeypatch.setattr(manager, "_run_laser_dock_fallback", lambda _pose: "failed")
     monkeypatch.setattr(
         "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
     assert manager._complete_go_home_docking(
         {"x": 0.25, "y": 0.08, "theta": math.pi}) == TaskResult.FAILED
-    assert manager._go_home_failure[0] == "DOCK_BLIND_FALLBACK_FAILED"
+    assert manager._go_home_failure[0] == "DOCK_LASER_FALLBACK_FAILED"
 
 
-def test_blind_fallback_stops_after_configured_attempts_and_retreats(monkeypatch):
+def test_laser_dock_distance_uses_multiframe_median_and_rear_offset(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_laser_rear_contact_offset = 0.24
+    manager.server.home_dock_laser_max_reverse_distance = 0.80
+    samples = iter(((0.49, 1), (0.50, 2), (0.51, 3), (0.50, 4), (0.52, 5)))
+    monkeypatch.setattr(manager, "_laser_dock_scan_distance", lambda: next(samples))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._measure_laser_dock_reverse_distance(
+        "test laser measurement") == pytest_approx(0.26)
+
+
+def test_laser_fallback_aligns_measures_turns_then_reverses(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_yaw_tolerance = 0.05
+    manager.server.home_dock_back_in_align_timeout = 8.0
+    manager.server.home_dock_back_in_align_min_speed = 0.04
+    manager.server.home_dock_back_in_align_max_speed = 0.22
+    pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    frozen = {"x": 1.0, "y": 2.0, "theta": 0.4, "_frame": "odom"}
+    events = []
+    monkeypatch.setattr(
+        manager, "_prepare_laser_dock_tag0",
+        lambda value, label: events.append(("align", value, label)) or True)
+    monkeypatch.setattr(
+        manager, "_measure_laser_dock_reverse_distance",
+        lambda label: events.append(("measure", label)) or 0.31)
+    monkeypatch.setattr(
+        manager, "_direct_align_yaw",
+        lambda *args, **kwargs: events.append(("turn", args, kwargs)) or True)
+    monkeypatch.setattr(
+        manager, "_freeze_home_dock_pose_in_odom",
+        lambda value: events.append(("freeze", value)) or frozen)
+    monkeypatch.setattr(
+        manager, "_reverse_laser_dock_until_charge",
+        lambda *args: events.append(("reverse", args)) or True)
+
+    assert manager._run_laser_dock_fallback(pose) == "charging"
+    assert [event[0] for event in events] == [
+        "align", "measure", "turn", "freeze", "reverse"]
+    assert events[-1][1][-1] == pytest_approx(0.31)
+
+
+def test_laser_fallback_reverses_when_measurement_missing(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_yaw_tolerance = 0.05
+    manager.server.home_dock_back_in_align_timeout = 8.0
+    manager.server.home_dock_back_in_align_min_speed = 0.04
+    manager.server.home_dock_back_in_align_max_speed = 0.22
+    pose = {"x": 0.25, "y": 0.08, "theta": math.pi}
+    frozen = {"x": 1.0, "y": 2.0, "theta": 0.4, "_frame": "odom"}
+    events = []
+    monkeypatch.setattr(
+        manager, "_prepare_laser_dock_tag0",
+        lambda value, label: events.append(("align", value, label)) or True)
+    monkeypatch.setattr(
+        manager, "_measure_laser_dock_reverse_distance",
+        lambda label: events.append(("measure", label)) or None)
+    monkeypatch.setattr(
+        manager, "_direct_align_yaw",
+        lambda *args, **kwargs: events.append(("turn", args, kwargs)) or True)
+    monkeypatch.setattr(
+        manager, "_freeze_home_dock_pose_in_odom",
+        lambda value: events.append(("freeze", value)) or frozen)
+    monkeypatch.setattr(
+        manager, "_reverse_laser_dock_until_charge",
+        lambda *args: events.append(("reverse", args)) or True)
+
+    assert manager._run_laser_dock_fallback(pose) == "charging"
+    assert [event[0] for event in events] == [
+        "align", "measure", "turn", "freeze", "reverse"]
+    assert events[-1][1][-1] is None
+
+
+def _laser_reverse_limits(manager):
+    manager.server.home_dock_laser_reverse_speed = 0.025
+    manager.server.home_dock_laser_max_reverse_distance = 0.80
+    manager.server.home_dock_laser_contact_creep_distance = 0.05
+    manager.server.home_dock_laser_contact_creep_speed = 0.01
+    manager.server.home_dock_laser_charge_confirm_sec = 0.0
+    manager.server.home_dock_laser_lateral_abort = 0.05
+    manager.server.home_dock_laser_stall_window_sec = 2.0
+    manager.server.home_dock_laser_stall_min_progress = 0.01
+    manager.server.home_dock_laser_yaw_hold_gain = 0.35
+    manager.server.home_dock_laser_lateral_hold_gain = 0.60
+    manager.server.home_dock_laser_angular_max = 0.05
+
+
+def test_laser_reverse_continues_past_hard_distance_until_charge(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    _laser_reverse_limits(manager)
+    # Old stop was min(0.80, 0.30 + 0.05) = 0.35. Reverse must pass that and 0.80.
+    poses = ((0.0, 0.0, 0.0), (0.20, 0.0, 0.0), (0.50, 0.0, 0.0), (0.95, 0.0, 0.0))
+    commands = []
+    reads = {"n": 0}
+
+    def odom(**_kwargs):
+        return poses[min(reads["n"], len(poses) - 1)]
+
+    def publish(*args, **_kwargs):
+        commands.append((args, poses[min(reads["n"], len(poses) - 1)][0]))
+        reads["n"] += 1
+        if reads["n"] >= len(poses):
+            manager.server.charge_signal_active = True
+
+    monkeypatch.setattr(manager, "_get_latest_odom_pose", odom, raising=False)
+    monkeypatch.setattr(manager, "_laser_dock_amcl_sample", lambda: None)
+    monkeypatch.setattr(manager, "_publish_direct_cmd", publish)
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._reverse_laser_dock_until_charge(
+        "test measured reverse", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}, 0.30) is True
+    assert [item[1] for item in commands] == [0.0, 0.20, 0.50, 0.95]
+    assert commands[0][0][0] == pytest_approx(-0.025)
+    assert commands[1][0][0] == pytest_approx(-0.025)
+    assert commands[2][0][0] == pytest_approx(-0.01)
+    assert commands[3][0][0] == pytest_approx(-0.01)
+
+
+def test_laser_reverse_starts_despite_centerline_offset(monkeypatch):
+    manager = make_manager((0.0, 0.087, 0.0))
+    _laser_reverse_limits(manager)
+    commands = []
+
+    def publish(*args, **_kwargs):
+        commands.append(args)
+        manager.server.charge_signal_active = True
+
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose",
+        lambda **_kwargs: (0.0, 0.087, 0.0),
+        raising=False)
+    monkeypatch.setattr(manager, "_laser_dock_amcl_sample", lambda: None)
+    monkeypatch.setattr(manager, "_publish_direct_cmd", publish)
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._reverse_laser_dock_until_charge(
+        "test offset reverse", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}, 0.30) is True
+    assert commands
+    assert commands[0][0] < 0.0
+
+
+def test_laser_reverse_continues_when_amcl_missing_or_stalled(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    _laser_reverse_limits(manager)
+    now = [0.0]
+    step = {"n": 0}
+    commands = []
+
+    def odom(**_kwargs):
+        if step["n"] < 2:
+            return None
+        return (0.40 * (step["n"] - 2), 0.0, 0.0)
+
+    def amcl():
+        if step["n"] < 2:
+            return None
+        return (0.0, 0.0)
+
+    def publish(*args, **_kwargs):
+        pose_x = None if step["n"] < 2 else 0.40 * (step["n"] - 2)
+        commands.append((args[0], now[0], pose_x))
+        step["n"] += 1
+        if step["n"] >= 8:
+            manager.server.charge_signal_active = True
+
+    monkeypatch.setattr(manager, "_get_latest_odom_pose", odom, raising=False)
+    monkeypatch.setattr(manager, "_laser_dock_amcl_sample", amcl)
+    monkeypatch.setattr(manager, "_publish_direct_cmd", publish)
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep",
+        lambda _duration: now.__setitem__(0, now[0] + 0.5))
+
+    assert manager._reverse_laser_dock_until_charge(
+        "test laser stall", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}, 0.30) is True
+    assert len(commands) >= 8
+    assert all(linear < 0.0 for linear, _stamp, _pose in commands)
+    assert commands[0][2] is None
+    assert commands[1][2] is None
+    assert any(pose is not None and pose >= 0.90 for _linear, _stamp, pose in commands)
+    assert any(stamp >= 2.0 for _linear, stamp, _pose in commands)
+
+
+def test_laser_reverse_cancel_returns_none(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    _laser_reverse_limits(manager)
+    manager._cancel_requested.set()
+    commands = []
+    monkeypatch.setattr(
+        manager, "_publish_direct_cmd",
+        lambda *args, **_kwargs: commands.append(args))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._reverse_laser_dock_until_charge(
+        "test laser cancel", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}, 0.30) is None
+    assert commands == []
+
+
+def test_laser_tag0_convergence_uses_residual_errors(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_laser_tag_xy_tolerance = 0.02
+    manager.server.home_dock_laser_tag_yaw_tolerance = 0.025
+    manager.server.home_dock_laser_tag_step = 0.20
+    manager.server.home_dock_laser_tag_timeout = 90.0
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_back_in_align_timeout = 8.0
+    manager.server.home_dock_back_in_align_min_speed = 0.04
+    manager.server.home_dock_back_in_align_max_speed = 0.22
+    poses = iter((
+        (0.0, 0.0, 0.0),
+        (0.19, 0.0, 0.0),
+    ))
+    moves = []
+    monkeypatch.setattr(manager.navigator, "getCurrentPose", lambda: next(poses))
+    monkeypatch.setattr(
+        manager, "_align_home_dock_lateral", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        manager, "_direct_drive_distance",
+        lambda distance, speed, label, **kwargs:
+            moves.append((distance, speed, label, kwargs)) or True)
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+
+    assert manager._prepare_laser_dock_tag0(
+        {"x": 0.20, "y": 0.0, "theta": 0.0}, "test strict tag0")
+    assert moves[0][0] == pytest_approx(0.20)
+    assert moves[0][3]["completion_distance"] == pytest_approx(0.19)
+
+
+def legacy_blind_fallback_stops_after_configured_attempts_and_retreats(monkeypatch):
     manager = make_manager((0.0, 0.0, 0.0))
     manager.server.home_dock_blind_max_attempts = 3
     manager.server.home_dock_blind_lateral_offset = 0.03
@@ -1200,11 +1438,14 @@ def test_blind_fallback_stops_after_configured_attempts_and_retreats(monkeypatch
     targets = []
     retreats = []
     monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: None,
+        raising=False)
+    monkeypatch.setattr(
         manager, "_prepare_blind_dock_staging",
         lambda pose, _label: targets.append(pose) or True)
     monkeypatch.setattr(
         manager, "_blind_reverse_until_charge",
-        lambda _label, _target_yaw: False)
+        lambda _label, _target_yaw, _target_pose: False)
     monkeypatch.setattr(
         manager, "_direct_forward",
         lambda distance, speed, label, **kwargs:
@@ -1219,11 +1460,68 @@ def test_blind_fallback_stops_after_configured_attempts_and_retreats(monkeypatch
     assert all(item[0] == pytest_approx(0.20) for item in retreats)
 
 
-def test_blind_reverse_stops_at_distance_limit(monkeypatch):
+def legacy_blind_fallback_prioritizes_lateral_correction_and_continues(monkeypatch):
     manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_blind_max_attempts = 3
+    manager.server.home_dock_blind_lateral_offset = 0.03
+    targets = []
+    prepare_results = iter((False, True))
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: (0.0, 0.08, 0.0),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_prepare_blind_dock_staging",
+        lambda pose, _label: targets.append(pose) or next(prepare_results))
+    monkeypatch.setattr(
+        manager, "_blind_reverse_until_charge",
+        lambda _label, _target_yaw, _target_pose: True)
+
+    result = manager._run_blind_dock_fallback(
+        {"x": 0.0, "y": 0.0, "theta": 0.0, "_frame": "odom"})
+
+    assert result == "charging"
+    assert [pose["y"] for pose in targets] == [0.03, 0.0]
+
+
+def legacy_blind_fallback_does_not_retry_after_stall(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_blind_max_attempts = 3
+    manager.server.home_dock_blind_lateral_offset = 0.03
+    targets = []
+    retreats = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: None,
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_prepare_blind_dock_staging",
+        lambda pose, _label: targets.append(pose) or True)
+    monkeypatch.setattr(
+        manager, "_blind_reverse_until_charge",
+        lambda _label, _target_yaw, _target_pose: "stalled")
+    monkeypatch.setattr(
+        manager, "_direct_forward",
+        lambda *_args, **_kwargs: retreats.append(True) or True)
+
+    assert manager._run_blind_dock_fallback(
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) == "failed"
+    assert len(targets) == 1
+    assert retreats == []
+
+
+def legacy_blind_reverse_stops_at_distance_limit(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_standoff = 0.30
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_blind_contact_longitudinal = 0.0
+    manager.server.home_dock_direct_control_radius = 1.20
     manager.server.home_dock_blind_reverse_timeout = 22.0
     manager.server.home_dock_blind_reverse_distance = 0.40
     manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_contact_creep_distance = 0.0
+    manager.server.home_dock_blind_contact_creep_speed = 0.015
+    manager.server.home_dock_blind_yaw_hold_gain = 0.35
+    manager.server.home_dock_blind_lateral_hold_gain = 0.60
+    manager.server.home_dock_blind_angular_max = 0.05
     manager.server.home_dock_blind_charge_confirm_sec = 1.0
     poses = iter(((0.0, 0.0, 0.0), (0.10, 0.0, 0.0), (0.40, 0.0, 0.0)))
     commands = []
@@ -1236,9 +1534,332 @@ def test_blind_reverse_stops_at_distance_limit(monkeypatch):
     monkeypatch.setattr(
         "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
 
-    assert manager._blind_reverse_until_charge("test blind reverse", 0.0) is False
+    assert manager._blind_reverse_until_charge(
+        "test blind reverse", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) is False
     assert commands == [(-0.025, 0.0)]
     assert stops
+
+
+def legacy_blind_reverse_reaches_calibrated_contact_limit(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_standoff = 0.45
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_blind_contact_longitudinal = 0.27
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_blind_reverse_timeout = 22.0
+    manager.server.home_dock_blind_reverse_distance = 0.40
+    manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_contact_creep_distance = 0.0
+    manager.server.home_dock_blind_contact_creep_speed = 0.015
+    manager.server.home_dock_blind_yaw_hold_gain = 0.35
+    manager.server.home_dock_blind_lateral_hold_gain = 0.60
+    manager.server.home_dock_blind_angular_max = 0.05
+    manager.server.home_dock_blind_charge_confirm_sec = 1.0
+    poses = iter((
+        (0.0, 0.0, 0.0),
+        (0.20, 0.0, 0.0),
+        (0.40, 0.0, 0.0),
+    ))
+    commands = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: next(poses),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_publish_direct_cmd",
+        lambda x=0.0, y=0.0: commands.append((x, y)))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._blind_reverse_until_charge(
+        "test calibrated reverse", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) is False
+    assert commands == [(-0.025, 0.0)]
+
+
+def legacy_blind_reverse_creeps_after_calibrated_contact_distance(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_standoff = 0.45
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_blind_contact_longitudinal = 0.27
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_blind_reverse_timeout = 22.0
+    manager.server.home_dock_blind_reverse_distance = 0.40
+    manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_contact_creep_distance = 0.30
+    manager.server.home_dock_blind_contact_creep_speed = 0.015
+    manager.server.home_dock_blind_yaw_hold_gain = 0.35
+    manager.server.home_dock_blind_lateral_hold_gain = 0.60
+    manager.server.home_dock_blind_angular_max = 0.05
+    manager.server.home_dock_blind_charge_confirm_sec = 1.0
+    poses = iter((
+        (0.0, 0.0, 0.0),
+        (0.30, 0.0, 0.0),
+        (0.45, 0.0, 0.0),
+        (0.70, 0.0, 0.0),
+    ))
+    commands = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: next(poses),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_publish_direct_cmd",
+        lambda x=0.0, y=0.0: commands.append((x, y)))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._blind_reverse_until_charge(
+        "test contact creep", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) is False
+    assert commands == [(-0.025, 0.0), (-0.015, 0.0)]
+
+
+def legacy_blind_reverse_corrects_lateral_drift_toward_tag0_axis(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_blind_contact_longitudinal = 0.0
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_blind_reverse_timeout = 22.0
+    manager.server.home_dock_blind_reverse_distance = 0.40
+    manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_contact_creep_distance = 0.0
+    manager.server.home_dock_blind_contact_creep_speed = 0.015
+    manager.server.home_dock_blind_yaw_hold_gain = 0.35
+    manager.server.home_dock_blind_lateral_hold_gain = 0.60
+    manager.server.home_dock_blind_angular_max = 0.05
+    manager.server.home_dock_blind_charge_confirm_sec = 1.0
+    poses = iter((
+        (0.0, 0.0, math.pi),
+        (0.20, 0.04, math.pi),
+        (0.40, 0.0, math.pi),
+    ))
+    commands = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: next(poses),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_publish_direct_cmd",
+        lambda x=0.0, y=0.0: commands.append((x, y)))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    assert manager._blind_reverse_until_charge(
+        "test lateral hold", math.pi,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) is False
+    assert commands == [(-0.025, -0.024)]
+
+
+def legacy_blind_reverse_stops_when_lateral_error_becomes_unsafe(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_blind_contact_longitudinal = 0.0
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_blind_reverse_timeout = 22.0
+    manager.server.home_dock_blind_reverse_distance = 0.40
+    manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_contact_creep_distance = 0.0
+    manager.server.home_dock_blind_contact_creep_speed = 0.015
+    manager.server.home_dock_blind_yaw_hold_gain = 0.35
+    manager.server.home_dock_blind_lateral_hold_gain = 0.60
+    manager.server.home_dock_blind_angular_max = 0.05
+    manager.server.home_dock_blind_lateral_abort = 0.05
+    manager.server.home_dock_blind_charge_confirm_sec = 1.0
+    poses = iter(((0.0, 0.0, math.pi), (0.20, 0.06, math.pi)))
+    commands = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: next(poses),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_publish_direct_cmd",
+        lambda x=0.0, y=0.0: commands.append((x, y)))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+
+    assert manager._blind_reverse_until_charge(
+        "test lateral abort", math.pi,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) == "unsafe"
+    assert commands == []
+
+
+def legacy_blind_reverse_stops_when_amcl_reports_no_progress(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_blind_contact_longitudinal = 0.0
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_blind_reverse_timeout = 22.0
+    manager.server.home_dock_blind_reverse_distance = 0.40
+    manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_contact_creep_distance = 0.0
+    manager.server.home_dock_blind_contact_creep_speed = 0.015
+    manager.server.home_dock_blind_yaw_hold_gain = 0.35
+    manager.server.home_dock_blind_lateral_hold_gain = 0.60
+    manager.server.home_dock_blind_angular_max = 0.05
+    manager.server.home_dock_blind_lateral_abort = 0.05
+    manager.server.home_dock_blind_stall_window_sec = 2.0
+    manager.server.home_dock_blind_stall_min_progress = 0.01
+    manager.server.home_dock_blind_amcl_max_age_sec = 1.0
+    manager.server.home_dock_blind_charge_confirm_sec = 1.0
+    now = [0.0]
+    commands = []
+    stops = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose",
+        lambda **_kwargs: (now[0] * 0.025, 0.0, 0.0),
+        raising=False)
+    monkeypatch.setattr(
+        manager.server, "_amcl_snapshot",
+        lambda: {"x": 0.0, "y": 0.0, "age_sec": 0.0},
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_publish_direct_cmd",
+        lambda x=0.0, y=0.0: commands.append((x, y)))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: stops.append(True))
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep",
+        lambda _duration: now.__setitem__(0, now[0] + 0.5))
+
+    assert manager._blind_reverse_until_charge(
+        "test wheel slip", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) == "stalled"
+    assert commands
+    assert stops
+
+
+def legacy_blind_creep_stops_quickly_without_amcl(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_standoff_tolerance = 0.0
+    manager.server.home_dock_blind_contact_longitudinal = 0.0
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_blind_reverse_timeout = 3.0
+    manager.server.home_dock_blind_reverse_distance = 0.05
+    manager.server.home_dock_blind_reverse_speed = 0.025
+    manager.server.home_dock_blind_contact_creep_distance = 0.10
+    manager.server.home_dock_blind_contact_creep_speed = 0.015
+    manager.server.home_dock_blind_yaw_hold_gain = 0.35
+    manager.server.home_dock_blind_lateral_hold_gain = 0.60
+    manager.server.home_dock_blind_angular_max = 0.05
+    manager.server.home_dock_blind_lateral_abort = 0.05
+    manager.server.home_dock_blind_no_amcl_creep_sec = 1.0
+    manager.server.home_dock_blind_charge_confirm_sec = 1.0
+    now = [0.0]
+    commands = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose",
+        lambda **_kwargs: (now[0] * 0.05, 0.0, 0.0),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_publish_direct_cmd",
+        lambda x=0.0, y=0.0: commands.append((x, y)))
+    monkeypatch.setattr(manager, "_stop_direct_cmd", lambda: None)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep",
+        lambda _duration: now.__setitem__(0, now[0] + 0.25))
+
+    assert manager._blind_reverse_until_charge(
+        "test no AMCL", 0.0,
+        {"x": 0.0, "y": 0.0, "theta": 0.0}) == "unsafe"
+    assert any(command[0] == -0.015 for command in commands)
+
+
+def legacy_blind_staging_accepts_rounded_geometry_boundaries(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_y_retrim_tolerance = 0.05
+    manager.server.home_dock_blind_lateral_offset = 0.03
+    manager.server.home_dock_back_in_y_tolerance = 0.035
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_back_in_standoff = 0.45
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_back_in_yaw_tolerance = 0.05
+    manager.server.home_dock_back_in_align_timeout = 8.0
+    manager.server.home_dock_back_in_align_min_speed = 0.04
+    manager.server.home_dock_back_in_align_max_speed = 0.22
+    errors = iter((
+        (-0.45, 0.0656, 0.0),
+        (0.0, 0.0, 0.0),
+        (0.0006, 0.0356, 0.0506),
+    ))
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: (0.0, 0.0, 0.0),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_home_dock_frame_error", lambda *_args: next(errors))
+    monkeypatch.setattr(manager, "_align_home_dock_lateral", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: True)
+
+    assert manager._prepare_blind_dock_staging(
+        {"x": 0.0, "y": 0.0, "theta": 0.0}, "test staging")
+
+
+def legacy_blind_staging_moves_to_legacy_tag0_pose(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_y_retrim_tolerance = 0.05
+    manager.server.home_dock_blind_lateral_offset = 0.03
+    manager.server.home_dock_back_in_y_tolerance = 0.035
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_back_in_yaw_tolerance = 0.05
+    manager.server.home_dock_back_in_align_timeout = 8.0
+    manager.server.home_dock_back_in_align_min_speed = 0.04
+    manager.server.home_dock_back_in_align_max_speed = 0.22
+    errors = iter((
+        (-0.45, 0.0, 0.0),
+        (-0.45, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+    ))
+    moves = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: (0.0, 0.0, 0.0),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_home_dock_frame_error", lambda *_args: next(errors))
+    monkeypatch.setattr(manager, "_align_home_dock_lateral", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        manager, "_direct_backup",
+        lambda distance, speed, label, **_kwargs:
+            moves.append((distance, speed, label)) or True)
+
+    assert manager._prepare_blind_dock_staging(
+        {"x": 0.0, "y": 0.0, "theta": 0.0}, "test legacy staging")
+    assert moves == [(pytest_approx(0.45), 0.04, "test legacy staging move toward")]
+
+
+def legacy_blind_staging_reuses_lateral_alignment_beyond_old_gate(monkeypatch):
+    manager = make_manager((0.0, 0.0, 0.0))
+    manager.server.home_dock_back_in_y_tolerance = 0.035
+    manager.server.home_dock_direct_control_radius = 1.20
+    manager.server.home_dock_back_in_standoff_tolerance = 0.05
+    manager.server.home_dock_back_in_yaw_tolerance = 0.05
+    manager.server.home_dock_back_in_align_timeout = 8.0
+    manager.server.home_dock_back_in_align_min_speed = 0.04
+    manager.server.home_dock_back_in_align_max_speed = 0.22
+    errors = iter((
+        (-0.45, 0.075, 0.0),
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+    ))
+    lateral_calls = []
+    monkeypatch.setattr(
+        manager, "_get_latest_odom_pose", lambda **_kwargs: (0.0, 0.0, 0.0),
+        raising=False)
+    monkeypatch.setattr(
+        manager, "_home_dock_frame_error", lambda *_args: next(errors))
+    monkeypatch.setattr(
+        manager, "_align_home_dock_lateral",
+        lambda pose, label, **kwargs:
+            lateral_calls.append((pose, label, kwargs)) or True)
+    monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: True)
+
+    pose = {"x": 0.0, "y": 0.0, "theta": 0.0}
+    assert manager._prepare_blind_dock_staging(pose, "test reused lateral")
+    assert lateral_calls == [
+        (pose, "test reused lateral", {"use_odom": True})]
 
 
 def test_complete_go_home_docking_rejects_transient_charging_status(monkeypatch):

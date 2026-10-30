@@ -19,6 +19,7 @@ SINGLE_FINAL_STABLE_HOLD_SEC = float(
     os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
 NAV_DIAGNOSTIC_STALL_SEC = max(
     5.0, float(os.environ.get("ROBOT_NAV_DIAGNOSTIC_STALL_SEC", "20")))
+DOCK_GEOMETRY_EPSILON_M = 0.001
 
 
 def navigation_stall_elapsed(baseline_pose, baseline_time, pose, now):
@@ -1257,13 +1258,8 @@ class NavigationTaskManager:
                     "DOCKING_CLIENT_UNAVAILABLE", "Docking controller is unavailable.")
                 return self.TaskResult.FAILED
 
-            blind_pose = None
-            if getattr(server, 'home_dock_blind_fallback_enabled', False):
-                blind_pose = self._freeze_home_dock_pose_in_odom(pose)
-                if blind_pose is None:
-                    logger.warning(
-                        "Blind docking fallback disabled for this attempt: "
-                        "dock pose could not be frozen in odom.")
+            laser_fallback_enabled = bool(getattr(
+                server, 'home_dock_laser_fallback_enabled', False))
 
             server._set_state(self.RobotState.DOCKING)
             begin_local = getattr(server, '_begin_docking_localization', None)
@@ -1313,7 +1309,7 @@ class NavigationTaskManager:
                 if docking_status == "FAILED" and docking_started:
                     logger.error("Docking failed after go-home pose alignment.")
                     if last_docking_status == "SEARCH_ARUCO":
-                        if blind_pose is not None:
+                        if laser_fallback_enabled:
                             if not server.docking_client.cancel_docking():
                                 self._go_home_failure = (
                                     "DOCKING_CANCEL_FAILED",
@@ -1321,7 +1317,7 @@ class NavigationTaskManager:
                                 return self.TaskResult.FAILED
                             docking_controller_stopped = True
                             self._stop_direct_cmd()
-                            fallback_result = self._run_blind_dock_fallback(blind_pose)
+                            fallback_result = self._run_laser_dock_fallback(pose)
                             if fallback_result == 'charging':
                                 server._set_state(self.RobotState.CHARGING)
                                 self._notify_charge_confirmed_localization(pose)
@@ -1329,8 +1325,8 @@ class NavigationTaskManager:
                             if fallback_result == 'canceled':
                                 return self.TaskResult.CANCELED
                             self._go_home_failure = (
-                                "DOCK_BLIND_FALLBACK_FAILED",
-                                "ArUco search and bounded odometry docking fallback both failed.")
+                                "DOCK_LASER_FALLBACK_FAILED",
+                                "ArUco search and measured laser docking fallback both failed.")
                         else:
                             self._go_home_failure = (
                                 "DOCK_ARUCO_SEARCH_TIMEOUT",
@@ -2253,87 +2249,169 @@ class NavigationTaskManager:
             target_odom_x, target_odom_y, target_odom_yaw)
         return frozen
 
-    def _blind_dock_offset_pose(self, pose, offset):
-        theta = float(pose.get('theta', 0.0))
-        shifted = dict(pose)
-        shifted['x'] = float(pose['x']) - math.sin(theta) * float(offset)
-        shifted['y'] = float(pose['y']) + math.cos(theta) * float(offset)
-        return shifted
-
-    def _prepare_blind_dock_staging(self, pose, label):
-        current = self._get_latest_odom_pose(max_age=0.5)
-        if current is None or len(current) < 3:
-            logger.error('%s refused: fresh odometry unavailable', label)
-            return False
-        longitudinal, lateral, _ = self._home_dock_frame_error(
-            current[0], current[1], current[2], pose)
-        lateral_limit = max(
-            float(self.home_dock_back_in_y_retrim_tolerance),
-            float(self.home_dock_blind_lateral_offset) +
-            float(self.home_dock_back_in_y_tolerance))
-        if not (-float(self.home_dock_direct_control_radius) <= longitudinal <= -0.10):
-            logger.error(
-                '%s refused: longitudinal %.3f m is outside the bounded approach corridor',
-                label, longitudinal)
-            return False
-        if abs(lateral) > lateral_limit:
-            logger.error(
-                '%s refused: lateral %.3f m exceeds %.3f m',
-                label, lateral, lateral_limit)
-            return False
-        if not self._align_home_dock_lateral(pose, label, use_odom=True):
-            return False
-
-        back_yaw = self._home_back_in_yaw(float(pose.get('theta', 0.0)))
-        if not self._direct_align_yaw(
-                back_yaw, self.home_dock_back_in_yaw_tolerance,
-                self.home_dock_back_in_align_timeout,
-                self.home_dock_back_in_align_min_speed,
-                self.home_dock_back_in_align_max_speed,
-                f'{label} back-in yaw', use_odom=True):
-            return False
-
-        current = self._get_latest_odom_pose(max_age=0.5)
-        if current is None or len(current) < 3:
-            return False
-        longitudinal, _, _ = self._home_dock_frame_error(
-            current[0], current[1], current[2], pose)
-        longitudinal_error = longitudinal + float(self.home_dock_back_in_standoff)
-        if abs(longitudinal_error) > float(self.home_dock_back_in_standoff_tolerance):
-            move = abs(longitudinal_error)
-            if longitudinal_error > 0.0:
-                moved = self._direct_forward(
-                    move, 0.05, f'{label} move away', use_odom=True)
-            else:
-                moved = self._direct_backup(
-                    move, 0.04, f'{label} move toward', use_odom=True)
-            if not moved:
+    def _prepare_laser_dock_tag0(self, pose, label):
+        """用实时地图精确回到 tag_0，并保持正面朝向充电桩。"""
+        tag_yaw = self._normalize_angle(float(pose.get('theta', 0.0)))
+        xy_tolerance = float(self.home_dock_laser_tag_xy_tolerance)
+        yaw_tolerance = float(self.home_dock_laser_tag_yaw_tolerance)
+        deadline = time.monotonic() + float(self.home_dock_laser_tag_timeout)
+        while time.monotonic() < deadline:
+            if self._recovery_canceled():
                 return False
-
-        current = self._get_latest_odom_pose(max_age=0.5)
-        if current is None or len(current) < 3:
-            return False
-        longitudinal, lateral, yaw_error = self._home_dock_frame_error(
-            current[0], current[1], current[2], pose)
-        ready = (
-            abs(longitudinal + float(self.home_dock_back_in_standoff)) <=
-            float(self.home_dock_back_in_standoff_tolerance) and
-            abs(lateral) <= float(self.home_dock_back_in_y_tolerance) and
-            yaw_error <= float(self.home_dock_back_in_yaw_tolerance))
-        if not ready:
-            logger.error(
-                '%s did not converge: longitudinal=%.3f lateral=%.3f yaw=%.3f',
+            current = self.navigator.getCurrentPose()
+            if current is None or len(current) < 3:
+                logger.error('%s lost map pose during tag_0 convergence', label)
+                return False
+            longitudinal, lateral, _ = self._home_dock_frame_error(
+                current[0], current[1], current[2], pose)
+            yaw_error = abs(self._normalize_angle(tag_yaw - float(current[2])))
+            logger.info(
+                '%s tag_0 convergence: longitudinal=%.3f lateral=%.3f yaw=%.3f',
                 label, longitudinal, lateral, yaw_error)
-        return ready
+            if (
+                abs(longitudinal) <= xy_tolerance and
+                abs(lateral) <= xy_tolerance and
+                yaw_error <= yaw_tolerance
+            ):
+                self._stop_direct_cmd()
+                return True
+            if abs(longitudinal) > float(self.home_dock_direct_control_radius):
+                logger.error('%s refused: tag_0 is outside direct-control range', label)
+                return False
+            if abs(lateral) > xy_tolerance:
+                if not self._align_home_dock_lateral(
+                        pose, label, use_odom=False,
+                        tolerance=xy_tolerance):
+                    return False
+                continue
+            if yaw_error > yaw_tolerance:
+                if not self._direct_align_yaw(
+                        tag_yaw, yaw_tolerance,
+                        min(self.home_dock_back_in_align_timeout,
+                            max(1.0, deadline - time.monotonic())),
+                        self.home_dock_back_in_align_min_speed,
+                        self.home_dock_back_in_align_max_speed,
+                        f'{label} front yaw'):
+                    return False
+                continue
 
-    def _blind_reverse_until_charge(self, label, target_yaw):
-        start = self._get_latest_odom_pose(max_age=0.5)
-        if start is None or len(start) < 2:
-            return False
-        deadline = time.monotonic() + float(self.home_dock_blind_reverse_timeout)
-        contact_since = None
+            step = min(
+                abs(longitudinal), float(self.home_dock_laser_tag_step))
+            completion = max(0.005, step - 0.01)
+            speed = 0.04 if longitudinal < 0.0 else -0.04
+            if not self._direct_drive_distance(
+                    step, speed, f'{label} longitudinal segment',
+                    completion_distance=completion,
+                    use_odom=False,
+                    timeout_sec=step / 0.04 + 2.0):
+                return False
+        self._stop_direct_cmd()
+        logger.error('%s tag_0 convergence timed out', label)
+        return False
+
+    def _laser_dock_scan_distance(self):
+        with self._scan_lock:
+            scan = self._last_scan
+            scan_time = float(getattr(self.server, '_last_scan_monotonic', 0.0))
+            generation = int(getattr(self.server, '_scan_generation', 0))
+        if scan is None or generation <= 0 or time.monotonic() - scan_time > 0.5:
+            return None
+
+        max_x = (
+            float(self.home_dock_laser_rear_contact_offset) +
+            float(self.home_dock_laser_max_reverse_distance))
+        points = []
+        angle = float(scan.angle_min)
+        for raw_range in scan.ranges:
+            if math.isfinite(raw_range) and scan.range_min <= raw_range <= scan.range_max:
+                lx = float(raw_range) * math.cos(angle)
+                ly = float(raw_range) * math.sin(angle)
+                if self.queue_stuck_laser_flip_y:
+                    ly = -ly
+                x = (
+                    self.queue_stuck_laser_offset_x +
+                    self.queue_stuck_laser_cos_yaw * lx -
+                    self.queue_stuck_laser_sin_yaw * ly)
+                y = (
+                    self.queue_stuck_laser_offset_y +
+                    self.queue_stuck_laser_sin_yaw * lx +
+                    self.queue_stuck_laser_cos_yaw * ly)
+                if 0.10 <= x <= max_x and abs(y) <= 0.14:
+                    points.append(x)
+            angle += float(scan.angle_increment)
+        if len(points) < 3:
+            return None
+        nearest = min(points)
+        cluster = sorted(value for value in points if value <= nearest + 0.08)
+        if len(cluster) < 3:
+            return None
+        middle = len(cluster) // 2
+        distance = (
+            cluster[middle] if len(cluster) % 2 else
+            0.5 * (cluster[middle - 1] + cluster[middle]))
+        return distance, generation
+
+    def _measure_laser_dock_reverse_distance(self, label):
+        deadline = time.monotonic() + 2.5
+        samples = []
+        last_generation = -1
+        self._stop_direct_cmd()
+        while time.monotonic() < deadline and len(samples) < 5:
+            measured = self._laser_dock_scan_distance()
+            if measured is not None and measured[1] != last_generation:
+                samples.append(measured[0])
+                last_generation = measured[1]
+            time.sleep(0.05)
+        if len(samples) < 5:
+            logger.error('%s failed: insufficient fresh centered laser samples', label)
+            return None
+        samples.sort()
+        obstacle_distance = samples[len(samples) // 2]
+        reverse_distance = (
+            obstacle_distance - float(self.home_dock_laser_rear_contact_offset))
+        if not 0.05 <= reverse_distance <= float(
+                self.home_dock_laser_max_reverse_distance):
+            logger.error(
+                '%s refused laser distance: obstacle=%.3f reverse=%.3f',
+                label, obstacle_distance, reverse_distance)
+            return None
+        logger.info(
+            '%s measured obstacle %.3f m from base_link; reverse target %.3f m',
+            label, obstacle_distance, reverse_distance)
+        return reverse_distance
+
+    def _laser_dock_amcl_sample(self):
+        snapshot = getattr(self.server, '_amcl_snapshot', None)
+        if not callable(snapshot):
+            return None
+        sample = snapshot()
+        if not isinstance(sample, dict):
+            return None
         try:
-            while time.monotonic() < deadline:
+            x = float(sample['x'])
+            y = float(sample['y'])
+            age = float(sample['age_sec'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (
+            not all(math.isfinite(value) for value in (x, y, age)) or
+            age < 0.0 or
+            age > float(self.home_dock_laser_amcl_max_age_sec)
+        ):
+            return None
+        return x, y
+
+    def _reverse_laser_dock_until_charge(
+            self, label, target_yaw, target_pose, reverse_distance):
+        # 仅这条激光回退倒车：测距只作记录。AMCL 新鲜度、里程计年龄、打滑窗口、
+        # 硬距离和倒车时限都不中止。中线偏差只参与转向保持。
+        reverse_speed = abs(float(self.home_dock_laser_reverse_speed))
+        creep_speed = abs(float(self.home_dock_laser_contact_creep_speed))
+        contact_since = None
+        reverse_logged = False
+        start_xy = None
+        try:
+            while True:
                 if self._recovery_canceled():
                     return None
                 if self.server._is_charge_signal_active():
@@ -2342,59 +2420,92 @@ class NavigationTaskManager:
                     if contact_since is None:
                         contact_since = now
                     elif (now - contact_since >=
-                          float(self.home_dock_blind_charge_confirm_sec)):
+                          float(self.home_dock_laser_charge_confirm_sec)):
                         logger.info('%s confirmed charging contact', label)
                         return True
                     time.sleep(0.05)
                     continue
                 contact_since = None
 
-                current = self._get_latest_odom_pose(max_age=0.5)
-                if current is None or len(current) < 3:
-                    logger.error('%s stopped: odometry became unavailable', label)
-                    return False
-                distance = self._distance_xy(
-                    start[0], start[1], current[0], current[1])
-                if distance >= float(self.home_dock_blind_reverse_distance):
-                    logger.warning(
-                        '%s stopped at reverse limit %.3f m', label, distance)
-                    return False
-                yaw_error = self._normalize_angle(float(target_yaw) - float(current[2]))
-                angular = max(-0.08, min(0.08, 0.7 * yaw_error))
-                self._publish_direct_cmd(
-                    -abs(float(self.home_dock_blind_reverse_speed)), angular)
+                current = self._get_latest_odom_pose()
+                lateral = 0.0
+                yaw_error = 0.0
+                traveled = None
+                if current is not None and len(current) >= 3:
+                    if start_xy is None:
+                        start_xy = (float(current[0]), float(current[1]))
+                    traveled = self._distance_xy(
+                        start_xy[0], start_xy[1],
+                        float(current[0]), float(current[1]))
+                    _, lateral, _ = self._home_dock_frame_error(
+                        current[0], current[1], current[2], target_pose)
+                    yaw_error = self._normalize_angle(
+                        float(target_yaw) - float(current[2]))
+                if not reverse_logged:
+                    if current is not None and len(current) >= 3:
+                        logger.info(
+                            '%s reverse started after yaw acceptance; lateral %.3f m',
+                            label, lateral)
+                    else:
+                        logger.info(
+                            '%s reverse started after yaw acceptance; '
+                            'odometry unavailable',
+                            label)
+                    if reverse_distance is None:
+                        logger.info(
+                            '%s measured reverse distance unavailable; '
+                            'continuing until charge',
+                            label)
+                    else:
+                        logger.info(
+                            '%s measured reverse distance %.3f m is not a stop limit',
+                            label, float(reverse_distance))
+                    reverse_logged = True
+                speed = reverse_speed
+                if (
+                    reverse_distance is not None and
+                    traveled is not None and
+                    traveled >= float(reverse_distance)
+                ):
+                    speed = creep_speed
+                angular = (
+                    float(self.home_dock_laser_yaw_hold_gain) * yaw_error -
+                    float(self.home_dock_laser_lateral_hold_gain) * lateral)
+                angular_limit = abs(float(self.home_dock_laser_angular_max))
+                angular = max(-angular_limit, min(angular_limit, angular))
+                self._publish_direct_cmd(-speed, angular)
                 time.sleep(0.05)
-            logger.warning('%s stopped at reverse timeout', label)
-            return False
         finally:
             self._stop_direct_cmd()
 
-    def _run_blind_dock_fallback(self, frozen_pose):
-        attempts = int(self.home_dock_blind_max_attempts)
-        offset = float(self.home_dock_blind_lateral_offset)
-        offsets = (0.0, offset, -offset)
-        for index in range(attempts):
-            if self._recovery_canceled():
-                return 'canceled'
-            label = 'Blind dock fallback %d/%d' % (index + 1, attempts)
-            target = self._blind_dock_offset_pose(frozen_pose, offsets[index])
-            if not self._prepare_blind_dock_staging(target, label):
-                self._stop_direct_cmd()
-                return 'failed'
-            result = self._blind_reverse_until_charge(
-                label, self._home_back_in_yaw(float(target.get('theta', 0.0))))
-            if result is True:
-                return 'charging'
-            if result is None:
-                return 'canceled'
-
-            # 每次失败都先离开桩体；最后一次也不让机器人停在顶压位置。
-            if not self._direct_forward(
-                    self.home_dock_blind_retry_retreat, 0.05,
-                    f'{label} retreat after no contact', use_odom=True,
-                    timeout_sec=self.home_dock_back_in_direct_timeout):
-                return 'failed'
-        logger.error('Blind docking fallback failed after %d bounded attempts', attempts)
+    def _run_laser_dock_fallback(self, map_pose):
+        label = 'Laser dock fallback'
+        if not self._prepare_laser_dock_tag0(map_pose, label):
+            return 'failed'
+        reverse_distance = self._measure_laser_dock_reverse_distance(label)
+        if reverse_distance is None:
+            logger.warning(
+                '%s measured reverse distance unavailable; '
+                'continuing to yaw turn and reverse until charge',
+                label)
+        back_yaw = self._home_back_in_yaw(float(map_pose.get('theta', 0.0)))
+        if not self._direct_align_yaw(
+                back_yaw, self.home_dock_back_in_yaw_tolerance,
+                self.home_dock_back_in_align_timeout,
+                self.home_dock_back_in_align_min_speed,
+                self.home_dock_back_in_align_max_speed,
+                f'{label} back-in yaw'):
+            return 'failed'
+        frozen_pose = self._freeze_home_dock_pose_in_odom(map_pose)
+        if frozen_pose is None:
+            return 'failed'
+        result = self._reverse_laser_dock_until_charge(
+            label, self._home_back_in_yaw(float(frozen_pose['theta'])),
+            frozen_pose, reverse_distance)
+        if result is True:
+            return 'charging'
+        if result is None:
+            return 'canceled'
         return 'failed'
 
     def _go_home_dist_to_tag(self, pose):
@@ -2533,7 +2644,8 @@ class NavigationTaskManager:
                      self.home_dock_back_in_line_align_attempts)
         return False
 
-    def _align_home_dock_lateral(self, pose, label, use_odom=False):
+    def _align_home_dock_lateral(
+            self, pose, label, use_odom=False, tolerance=None):
         """Closed-loop lateral alignment in one consistent reference frame.
 
         The old implementation moved at most one 2.5 cm step and returned
@@ -2546,6 +2658,9 @@ class NavigationTaskManager:
         max_lateral = max(
             self.home_dock_back_in_y_tolerance,
             float(getattr(self, 'home_dock_back_in_y_direct_max', 0.35)))
+        target_tolerance = (
+            float(self.home_dock_back_in_y_tolerance)
+            if tolerance is None else max(0.001, float(tolerance)))
         step = max(0.005, float(getattr(
             self, 'home_dock_back_in_y_direct_step', 0.025)))
         tag0_theta = self._normalize_angle(float(pose.get('theta', 0.0)))
@@ -2586,9 +2701,9 @@ class NavigationTaskManager:
             logger.info(
                 "%s lateral alignment %d/%d: error=%.3f m tolerance=%.3f m frame=%s",
                 label, attempt, max_attempts, lateral,
-                self.home_dock_back_in_y_tolerance,
+                target_tolerance,
                 'odom' if use_odom else 'map')
-            if abs(lateral) <= self.home_dock_back_in_y_tolerance:
+            if abs(lateral) <= target_tolerance:
                 logger.info(
                     "%s lateral alignment verified: residual=%.3f m",
                     label, lateral)

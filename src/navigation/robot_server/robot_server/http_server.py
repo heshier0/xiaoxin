@@ -417,29 +417,51 @@ HOME_DOCK_FORWARD_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_SPEED", 
 HOME_DOCK_FORWARD_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_TIMEOUT", "20.0"))
 HOME_DOCK_APPROACH_RETRIES = int(os.environ.get("ROBOT_HOME_DOCK_APPROACH_RETRIES", "2"))
 HOME_DOCK_APPROACH_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_TIMEOUT", "90.0"))
-HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "180.0"))
-HOME_DOCK_BACK_IN_YAW_TOLERANCE = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_YAW_TOLERANCE", "0.05"))
+HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "240.0"))
+# 倒车前朝向验收。0.15 rad（约 8.6°）是 0.30 m 倒车、0.05 m 横向保护下的上限。
+HOME_DOCK_BACK_IN_YAW_TOLERANCE = float(os.environ.get(
+    "ROBOT_HOME_DOCK_BACK_IN_YAW_TOLERANCE", "0.15"))
 HOME_DOCK_BACK_IN_ALIGN_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_TIMEOUT", "30.0"))
 HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MIN_SPEED", "0.025"))
 HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED", "0.12"))
 HOME_DOCK_BACK_IN_DIRECT_TIMEOUT = float(
     os.environ.get("ROBOT_HOME_DOCK_BACK_IN_DIRECT_TIMEOUT", "8.0"))
-HOME_DOCK_BLIND_FALLBACK_ENABLED = _env_flag(
-    "ROBOT_HOME_DOCK_BLIND_FALLBACK_ENABLED", "true")
-HOME_DOCK_BLIND_MAX_ATTEMPTS = int(os.environ.get(
-    "ROBOT_HOME_DOCK_BLIND_MAX_ATTEMPTS", "3"))
-HOME_DOCK_BLIND_REVERSE_DISTANCE = float(os.environ.get(
-    "ROBOT_HOME_DOCK_BLIND_REVERSE_DISTANCE", "0.40"))
-HOME_DOCK_BLIND_REVERSE_SPEED = float(os.environ.get(
-    "ROBOT_HOME_DOCK_BLIND_REVERSE_SPEED", "0.025"))
-HOME_DOCK_BLIND_REVERSE_TIMEOUT = float(os.environ.get(
-    "ROBOT_HOME_DOCK_BLIND_REVERSE_TIMEOUT", "22.0"))
-HOME_DOCK_BLIND_RETRY_RETREAT = float(os.environ.get(
-    "ROBOT_HOME_DOCK_BLIND_RETRY_RETREAT", "0.20"))
-HOME_DOCK_BLIND_LATERAL_OFFSET = float(os.environ.get(
-    "ROBOT_HOME_DOCK_BLIND_LATERAL_OFFSET", "0.03"))
-HOME_DOCK_BLIND_CHARGE_CONFIRM_SEC = float(os.environ.get(
-    "ROBOT_HOME_DOCK_BLIND_CHARGE_CONFIRM_SEC", "1.0"))
+HOME_DOCK_LASER_FALLBACK_ENABLED = _env_flag(
+    "ROBOT_HOME_DOCK_LASER_FALLBACK_ENABLED", "true")
+HOME_DOCK_LASER_REVERSE_SPEED = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_REVERSE_SPEED", "0.025"))
+HOME_DOCK_LASER_MAX_REVERSE_DISTANCE = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_MAX_REVERSE_DISTANCE", "0.80"))
+HOME_DOCK_LASER_REAR_CONTACT_OFFSET = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_REAR_CONTACT_OFFSET", "0.24223"))
+HOME_DOCK_LASER_TAG_XY_TOLERANCE = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_TAG_XY_TOLERANCE", "0.035"))
+HOME_DOCK_LASER_TAG_YAW_TOLERANCE = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_TAG_YAW_TOLERANCE", "0.040"))
+HOME_DOCK_LASER_TAG_STEP = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_TAG_STEP", "0.20"))
+HOME_DOCK_LASER_TAG_TIMEOUT = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_TAG_TIMEOUT", "180.0"))
+HOME_DOCK_LASER_CONTACT_CREEP_DISTANCE = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_CONTACT_CREEP_DISTANCE", "0.05"))
+HOME_DOCK_LASER_CONTACT_CREEP_SPEED = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_CONTACT_CREEP_SPEED", "0.01"))
+HOME_DOCK_LASER_YAW_HOLD_GAIN = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_YAW_HOLD_GAIN", "0.35"))
+HOME_DOCK_LASER_LATERAL_HOLD_GAIN = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_LATERAL_HOLD_GAIN", "0.60"))
+HOME_DOCK_LASER_ANGULAR_MAX = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_ANGULAR_MAX", "0.05"))
+HOME_DOCK_LASER_LATERAL_ABORT = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_LATERAL_ABORT", "0.05"))
+HOME_DOCK_LASER_STALL_WINDOW_SEC = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_STALL_WINDOW_SEC", "2.0"))
+HOME_DOCK_LASER_STALL_MIN_PROGRESS = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_STALL_MIN_PROGRESS", "0.01"))
+HOME_DOCK_LASER_AMCL_MAX_AGE_SEC = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_AMCL_MAX_AGE_SEC", "1.0"))
+HOME_DOCK_LASER_CHARGE_CONFIRM_SEC = float(os.environ.get(
+    "ROBOT_HOME_DOCK_LASER_CHARGE_CONFIRM_SEC", "1.0"))
 GO_HOME_BEHAVIOR_TREE = os.environ.get(
     "ROBOT_GO_HOME_BEHAVIOR_TREE",
     _default_go_home_behavior_tree())
@@ -843,21 +865,43 @@ class NavigationServer:
         self.home_dock_back_in_align_max_speed = HOME_DOCK_BACK_IN_ALIGN_MAX_SPEED
         self.home_dock_back_in_direct_timeout = max(
             3.0, HOME_DOCK_BACK_IN_DIRECT_TIMEOUT)
-        self.home_dock_blind_fallback_enabled = HOME_DOCK_BLIND_FALLBACK_ENABLED
-        self.home_dock_blind_max_attempts = min(
-            3, max(1, HOME_DOCK_BLIND_MAX_ATTEMPTS))
-        self.home_dock_blind_reverse_distance = max(
-            0.05, HOME_DOCK_BLIND_REVERSE_DISTANCE)
-        self.home_dock_blind_reverse_speed = min(
-            0.04, max(0.01, HOME_DOCK_BLIND_REVERSE_SPEED))
-        self.home_dock_blind_reverse_timeout = max(
-            3.0, HOME_DOCK_BLIND_REVERSE_TIMEOUT)
-        self.home_dock_blind_retry_retreat = max(
-            0.05, HOME_DOCK_BLIND_RETRY_RETREAT)
-        self.home_dock_blind_lateral_offset = min(
-            0.05, max(0.0, HOME_DOCK_BLIND_LATERAL_OFFSET))
-        self.home_dock_blind_charge_confirm_sec = max(
-            0.2, HOME_DOCK_BLIND_CHARGE_CONFIRM_SEC)
+        self.home_dock_laser_fallback_enabled = HOME_DOCK_LASER_FALLBACK_ENABLED
+        self.home_dock_laser_reverse_speed = min(
+            0.04, max(0.01, HOME_DOCK_LASER_REVERSE_SPEED))
+        self.home_dock_laser_max_reverse_distance = min(
+            1.20, max(0.10, HOME_DOCK_LASER_MAX_REVERSE_DISTANCE))
+        self.home_dock_laser_rear_contact_offset = max(
+            0.05, HOME_DOCK_LASER_REAR_CONTACT_OFFSET)
+        self.home_dock_laser_tag_xy_tolerance = min(
+            0.05, max(0.005, HOME_DOCK_LASER_TAG_XY_TOLERANCE))
+        self.home_dock_laser_tag_yaw_tolerance = min(
+            0.10, max(0.01, HOME_DOCK_LASER_TAG_YAW_TOLERANCE))
+        self.home_dock_laser_tag_step = min(
+            0.30, max(0.05, HOME_DOCK_LASER_TAG_STEP))
+        self.home_dock_laser_tag_timeout = max(
+            20.0, HOME_DOCK_LASER_TAG_TIMEOUT)
+        self.home_dock_laser_contact_creep_distance = min(
+            0.10, max(0.0, HOME_DOCK_LASER_CONTACT_CREEP_DISTANCE))
+        self.home_dock_laser_contact_creep_speed = min(
+            self.home_dock_laser_reverse_speed,
+            max(0.005, HOME_DOCK_LASER_CONTACT_CREEP_SPEED))
+        self.home_dock_laser_yaw_hold_gain = max(
+            0.0, HOME_DOCK_LASER_YAW_HOLD_GAIN)
+        self.home_dock_laser_lateral_hold_gain = max(
+            0.0, HOME_DOCK_LASER_LATERAL_HOLD_GAIN)
+        self.home_dock_laser_angular_max = min(
+            0.10, max(0.01, HOME_DOCK_LASER_ANGULAR_MAX))
+        self.home_dock_laser_lateral_abort = max(
+            self.home_dock_back_in_y_tolerance,
+            HOME_DOCK_LASER_LATERAL_ABORT)
+        self.home_dock_laser_stall_window_sec = max(
+            0.5, HOME_DOCK_LASER_STALL_WINDOW_SEC)
+        self.home_dock_laser_stall_min_progress = max(
+            0.002, HOME_DOCK_LASER_STALL_MIN_PROGRESS)
+        self.home_dock_laser_amcl_max_age_sec = max(
+            0.2, HOME_DOCK_LASER_AMCL_MAX_AGE_SEC)
+        self.home_dock_laser_charge_confirm_sec = max(
+            0.2, HOME_DOCK_LASER_CHARGE_CONFIRM_SEC)
         self.go_home_behavior_tree = GO_HOME_BEHAVIOR_TREE
         self.precise_behavior_tree = os.path.join(
             get_package_share_directory('slam_control'), 'behavior_trees', 'nav_precision.xml')
