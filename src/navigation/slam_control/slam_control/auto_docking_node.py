@@ -319,7 +319,7 @@ class AutoDockingNode(Node):
             'contact_creep_timeout_sec': 5.0,
             'yaw_hold_gain': 0.70,
             'yaw_hold_max': 0.08,
-            'charge_confirm_sec': 1.0,
+            'charge_confirm_sec': 0.0,
             'charge_release_sec': 0.5,
             'max_retries': 3,
             'retry_forward_speed': 0.10,
@@ -962,12 +962,10 @@ class AutoDockingNode(Node):
         dt = now - self.last_predict_time
         self.last_predict_time = now
         if self.state in self.ACTIVE_STATES and self._charging_active():
-            # 首次接触立即停住，稳定确认期间不能继续推向充电桩。
+            # 收到电信号就停车并保持，不再等待接触稳定，也不再倒车。
             self._stop()
-            if signal_stable_since(self.charge_active_since, now, self.charge_confirm_sec):
-                self._transition(DockingState.CHARGING)
-            elif now - self._last_state_publish_time >= 0.5:
-                self._publish_state()
+            self.get_logger().info('Charge contact received; motors held')
+            self._transition(DockingState.CHARGING)
             return
         elif (
             self.state == DockingState.CHARGING

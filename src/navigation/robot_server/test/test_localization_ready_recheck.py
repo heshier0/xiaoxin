@@ -351,6 +351,9 @@ class FakeServer:
     def _check_pose_health(self):
         return self.health
 
+    def _executor_health(self):
+        return True, ''
+
     def _current_localization_generation(self):
         return self._localization_generation
 

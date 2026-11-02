@@ -449,6 +449,34 @@ def test_cloud_response_requires_successful_business_code():
     assert not scope["cloud_response_success"](response)
 
 
+def test_pending_without_attempt_id_is_skipped_and_not_posted():
+    scope, calls = reporting_functions()
+    blocked = {
+        "status": "INTERRUPTED", "attempt_id": None, "task_id": None,
+        "acknowledged": False, "reason_code": "PROCESS_RESTARTED",
+        "task_kind": "RETURN_HOME",
+    }
+    real = {
+        "task_id": "task-6", "attempt_id": "attempt-6", "task_kind": "NAVIGATION",
+        "status": "INTERRUPTED", "acknowledged": False,
+        "reason_code": "PROCESS_RESTARTED",
+    }
+
+    assert not scope["report_pending_task_result"]({
+        "pending_task_results": [blocked],
+        "task_result": {"status": "SUCCEEDED", "acknowledged": True, "attempt_id": "done"},
+    })
+    assert calls == []
+    assert scope["report_pending_task_result"]({
+        "pending_task_results": [blocked, real],
+        "task_result": {"status": "SUCCEEDED", "acknowledged": True, "attempt_id": "done"},
+    })
+    assert calls[-1] == ("robot", {"json": {"attempt_id": "attempt-6"}, "timeout": 10})
+    assert all(call[1]["json"].get("attempt_id") for call in calls if call[0] == "robot")
+    assert scope["acknowledge_navigation_result"](None) is False
+    assert calls[-1][1]["json"]["attempt_id"] == "attempt-6"
+
+
 def test_recovery_stops_when_latest_result_is_already_acknowledged():
     scope, calls = reporting_functions()
     queries = []

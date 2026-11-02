@@ -439,23 +439,23 @@ def test_early_stop_uses_dock_pose_instead_of_twenty_cm_gate(monkeypatch):
         assert events == [expected]
 
 
-def test_charge_contact_stops_before_debounce_confirmation(monkeypatch):
+def test_charge_contact_stops_immediately(monkeypatch):
     node = docking_pose_node()
     now = [10.0]
     monkeypatch.setattr('slam_control.auto_docking_node.time.monotonic', lambda: now[0])
     node.state = DockingState.BACK_IN_CONTACT
     node.last_predict_time = 9.95
     node._charging_active = lambda: True
-    node.charge_active_since = 9.9
+    node.charge_active_since = 9.99
     node.charge_confirm_sec = 1.0
     node._last_state_publish_time = 10.0
     stops, states = [], []
     node._stop = lambda: stops.append(True)
     node._transition = lambda state: states.append(state)
+    node.get_logger = lambda: types.SimpleNamespace(
+        info=lambda *_: None, error=lambda *_: None)
     node._control_loop()
-    assert stops == [True] and not states
-    now[0] = 11.0
-    node._control_loop()
+    assert stops == [True]
     assert states == [DockingState.CHARGING]
 
 

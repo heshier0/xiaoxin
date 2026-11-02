@@ -731,6 +731,50 @@ def test_idle_accepts_go_home_with_unreported_result_and_preserves_it(tmp_path):
     assert restored.get_pending_task_results() == []
 
 
+def test_restart_without_attempt_id_is_not_left_unacknowledged(tmp_path):
+    server = FakeServer((0.0, 0.0, 0.0))
+    server.state_dir_path = str(tmp_path)
+    manager = NavigationTaskManager(server, RobotState, TaskResult)
+    running = {
+        "task_kind": "RETURN_HOME", "status": "RUNNING",
+        "attempt_id": None, "task_id": None, "acknowledged": True,
+    }
+    manager._persist_task_result(running)
+
+    restored = NavigationTaskManager(server, RobotState, TaskResult)
+    result = restored.get_task_result()
+    assert result["status"] == "INTERRUPTED"
+    assert result["reason_code"] == "PROCESS_RESTARTED"
+    assert result["acknowledged"] is True
+    assert restored.get_pending_task_results() == []
+
+
+def test_pending_without_attempt_id_is_dropped_on_load(tmp_path):
+    server = FakeServer((0.0, 0.0, 0.0))
+    server.state_dir_path = str(tmp_path)
+    manager = NavigationTaskManager(server, RobotState, TaskResult)
+    blocked = {
+        "task_kind": "RETURN_HOME", "status": "INTERRUPTED",
+        "attempt_id": None, "task_id": None, "acknowledged": False,
+        "reason_code": "PROCESS_RESTARTED",
+    }
+    real = {
+        "task_id": "task", "attempt_id": "attempt-1", "status": "INTERRUPTED",
+        "acknowledged": False, "task_kind": "NAVIGATION",
+    }
+    current = {
+        "task_id": "current", "attempt_id": "current-attempt",
+        "status": "SUCCEEDED", "acknowledged": True,
+    }
+    manager._pending_task_results = [blocked, real]
+    manager._persist_task_result(current)
+
+    restored = NavigationTaskManager(server, RobotState, TaskResult)
+    assert restored.get_pending_task_results() == [real]
+    reloaded = NavigationTaskManager(server, RobotState, TaskResult)
+    assert reloaded.get_pending_task_results() == [real]
+
+
 def test_task_remains_busy_until_cleanup_finishes():
     manager = make_manager((0.0, 0.0, 0.0))
     cleanup_started = threading.Event()
@@ -1860,6 +1904,34 @@ def legacy_blind_staging_reuses_lateral_alignment_beyond_old_gate(monkeypatch):
     assert manager._prepare_blind_dock_staging(pose, "test reused lateral")
     assert lateral_calls == [
         (pose, "test reused lateral", {"use_odom": True})]
+
+
+def test_charge_edge_completes_docking_after_signal_drops(monkeypatch):
+    manager = make_manager((0.25, 0.08, math.pi))
+    statuses = iter(("BACK_IN_CONTACT", "FAILED"))
+    canceled = []
+    anchors = []
+    manager.server.docking_client = types.SimpleNamespace(
+        start_docking=lambda: True,
+        cancel_docking=lambda: canceled.append(True) or True,
+        get_status=lambda: next(statuses),
+    )
+    manager.server._charge_contact_since = lambda _started: True
+    manager.server._on_docking_charge_confirmed = (
+        lambda pose: anchors.append(pose) or True)
+    monkeypatch.setattr(
+        manager, "_prepare_home_docking_pose",
+        lambda _pose, **_kw: TaskResult.SUCCEEDED)
+    monkeypatch.setattr(
+        "robot_server.navigation_task_manager.time.sleep", lambda _duration: None)
+
+    result = manager._complete_go_home_docking(
+        {"x": 0.25, "y": 0.08, "theta": math.pi})
+
+    assert result == TaskResult.SUCCEEDED
+    assert canceled == [True]
+    assert anchors
+    assert manager.server.state == RobotState.CHARGING
 
 
 def test_complete_go_home_docking_rejects_transient_charging_status(monkeypatch):

@@ -566,6 +566,7 @@ class NavigationServer:
         self._charge_signal_lock = threading.Lock()
         self._charge_signal_active = None
         self._charge_signal_time = 0.0
+        self._charge_contact_edge_time = 0.0
         # 现场只允许机器人从充电桩开机；即使 MCU 未重发接触信号，
         # 首个运动任务也必须先脱桩。
         self._dock_departure_pending = True
@@ -597,6 +598,12 @@ class NavigationServer:
 
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.navigator)
+        self._executor_state_lock = threading.Lock()
+        self._executor_started = False
+        self._executor_failed = threading.Event()
+        self._executor_failure_reason = None
+        self._executor_failure_callback = None
+        self._shutdown_requested = threading.Event()
         self.cmd_vel_pub = self.navigator.create_publisher(Twist, DIRECT_CMD_TOPIC, 10)
         self.raw_cmd_vel_pub = self.navigator.create_publisher(Twist, DOCK_DIRECT_CMD_TOPIC, 10)
         self.docking_collision_bypass_pub = self.navigator.create_publisher(
@@ -606,16 +613,19 @@ class NavigationServer:
             '/depth_obstacle_filter/status',
             self._depth_status_callback,
             10)
-        self.relocalization_status_sub = self.navigator.create_subscription(
-            String,
-            '/cartographer/relocalization_status',
-            self._relocalization_status_callback,
-            10)
-        self.localization_drift_status_sub = self.navigator.create_subscription(
-            String,
-            '/localization_drift_diagnostics',
-            self._localization_drift_status_callback,
-            10)
+        self.relocalization_status_sub = None
+        self.localization_drift_status_sub = None
+        if getattr(self, 'localization_backend', None) != 'amcl':
+            self.relocalization_status_sub = self.navigator.create_subscription(
+                String,
+                '/cartographer/relocalization_status',
+                self._relocalization_status_callback,
+                10)
+            self.localization_drift_status_sub = self.navigator.create_subscription(
+                String,
+                '/localization_drift_diagnostics',
+                self._localization_drift_status_callback,
+                10)
         self._docking_collision_bypass_active = False
         logger.info("Direct finalize cmd_vel publisher uses %s", DIRECT_CMD_TOPIC)
         logger.info("Go-home dock direct cmd_vel publisher uses %s", DOCK_DIRECT_CMD_TOPIC)
@@ -965,9 +975,26 @@ class NavigationServer:
         self._setup_log_subscription()
 
         self._setup_routes()
-        self.spin_thread.start()
 
         # Fixed-dock startup starts in set_nav_handle(), after the active map is known.
+
+    def _start_ros_executor(self):
+        """全部 ROS 对象构造完成后，仅启动一次 executor。"""
+        with self._executor_state_lock:
+            if self._executor_started:
+                return False
+            if self._executor_failed.is_set():
+                raise RuntimeError(self._executor_failure_reason)
+            self._executor_started = True
+            self.spin_thread.start()
+            return True
+
+    def _executor_health(self):
+        if self._executor_failed.is_set():
+            return False, self._executor_failure_reason or 'ROS executor failed'
+        if not self._executor_started or not self.spin_thread.is_alive():
+            return False, 'ROS executor is not running'
+        return True, ''
 
     def _start_localization_bootstrap(self):
         if self._localization_bootstrap_started:
@@ -1694,6 +1721,13 @@ class NavigationServer:
         with self._relocalization_transaction_lock:
             return self._restore_initial_pose_when_ready_locked(generation)
 
+    def _start_pose_restore_for_generation(self, generation):
+        threading.Thread(
+            target=self._restore_initial_pose_when_ready,
+            args=(generation,),
+            name="PoseRestorer",
+            daemon=True).start()
+
     def _restore_initial_pose_when_ready_locked(self, generation=None):
         try:
             if generation is None:
@@ -2417,10 +2451,13 @@ class NavigationServer:
             logger.warning("Ignoring unknown charge_state value from /alarm_state: %s", raw_value)
             return
         with self._charge_signal_lock:
+            was_active = self._charge_signal_active is True
             self._charge_signal_active = (raw_value == 0)
             self._charge_signal_time = time.monotonic()
             if raw_value == 0:
                 self._dock_departure_pending = True
+                if not was_active:
+                    self._charge_contact_edge_time = self._charge_signal_time
         self._bag_recorder.charge(raw_value == 0)
 
     def _localization_drift_callback(self, msg):
@@ -2460,6 +2497,12 @@ class NavigationServer:
         if not drift_ok:
             return False, drift_reason
         return True, reason
+
+    def _charge_contact_since(self, started_at):
+        """本次动作开始后是否出现过充电接触上升沿。"""
+        with self._charge_signal_lock:
+            edge = self._charge_contact_edge_time
+        return float(edge) >= float(started_at)
 
     def _is_charge_signal_active(self, max_age=None):
         with self._charge_signal_lock:
@@ -2605,7 +2648,11 @@ class NavigationServer:
                 self._static_map_received_generation = map_generation
                 logger.info(f"Static map received: {msg.info.width}x{msg.info.height}, resolution={msg.info.resolution}")
         except Exception as e:
-            logger.error(f"Error processing static map: {e}")
+            logger.exception("Error processing static map: %s", e)
+            return
+        callback = getattr(self, '_on_static_map_ready', None)
+        if callback is not None:
+            callback(map_generation)
 
     def _global_ros_spin(self):
         """替代 DockingClient 里的独立 spin，统一由一个执行器管理"""
@@ -2613,7 +2660,25 @@ class NavigationServer:
             logger.info("Global ROS Executor started.")
             self.executor.spin()
         except Exception as e:
-            logger.error(f"Global Executor error: {e}")
+            if self._shutdown_requested.is_set():
+                logger.info("Global ROS Executor stopped during shutdown: %s", e)
+                return
+            reason = f'ROS executor failed: {e}'
+            with self._executor_state_lock:
+                self._executor_failure_reason = reason
+                self._executor_failed.set()
+            self._navigation_localization_ready.clear()
+            self._mark_pose_untrusted(reason)
+            logger.exception("Global ROS Executor failed")
+            try:
+                self.task_manager._set_navigation_failure(
+                    'ROS_EXECUTOR_FAILED', reason)
+                self.task_manager.cancel()
+            except Exception:
+                logger.exception("Failed to cancel task after ROS executor failure")
+            callback = self._executor_failure_callback
+            if callback is not None:
+                callback()
 
     # 录制细节由独立模块处理，导航只提供生命周期和关联任务信息。
     def _start_bag_record(self, task_label="task", topics=None, diagnostic=False):
@@ -3202,6 +3267,13 @@ class NavigationServer:
         return True
 
     def _enforce_pose_health_or_lock(self, context):
+        executor_ok, executor_reason = self._executor_health()
+        if not executor_ok:
+            self._mark_pose_untrusted(executor_reason)
+            logger.error(
+                "Navigation request blocked because ROS executor failed: %s",
+                executor_reason)
+            return False
         if self._manual_relocalization_required:
             status = self._get_localization_status()
             ok, reason = self._check_pose_health()
@@ -3294,7 +3366,12 @@ class NavigationServer:
             relocalization.get('source') or '')
         is_manual_relocalization = (
             relocalization_source == 'manual_initial_pose')
-        if self._manual_relocalization_required:
+        executor_ok, executor_reason = self._executor_health()
+        if not executor_ok:
+            error_code = 'ros_executor_failed'
+            message = 'The ROS executor is unavailable.'
+            reason = executor_reason
+        elif self._manual_relocalization_required:
             error_code = 'manual_relocalization_required'
             message = 'Localization requires a new initial pose.'
             reason = failure_reason or 'manual relocalization is required'
@@ -3406,7 +3483,8 @@ class NavigationServer:
                     'status': 'error', 'accepted': False, 'retryable': True,
                     'error_code': 'NAV2_DATA_UNAVAILABLE', 'error': reason}), 503
             return None
-        return jsonify(self._localization_failure_payload(context)), 409
+        payload = self._localization_failure_payload(context)
+        return jsonify(payload), (503 if payload['error_code'] == 'ros_executor_failed' else 409)
 
     def _get_localization_client_status(self):
         status = self._get_localization_status()
@@ -5540,25 +5618,49 @@ class NavigationServer:
             # returns. Queued callbacks retain their old generation.
             self._setup_static_map_subscription(generation)
         if changed:
-            threading.Thread(
-                target=self._restore_initial_pose_when_ready,
-                args=(generation,),
-                name="PoseRestorer",
-                daemon=True).start()
+            self._start_pose_restore_for_generation(generation)
             return jsonify({'status': 'success'})
         return jsonify({'error': 'fail'}), 410
 
     def set_nav_handle(self, navigation_manager: SlamProcessManager):
+        if (
+                self.navigation_manager is not None
+                and self.navigation_manager is not navigation_manager
+        ):
+            raise RuntimeError('navigation manager is already bound')
         self.navigation_manager = navigation_manager
+        self._start_ros_executor()
         self._start_localization_bootstrap()
 
     def start(self, use_thread=False):
+        if not self._executor_started:
+            raise RuntimeError('set_nav_handle() must be called before start()')
         if use_thread:
             t = threading.Thread(target=self.app.run, kwargs={'host':self.host, 'port':self.port, 'debug':self.debug, 'use_reloader':False}, daemon=True)
             t.start()
         else:
             self.app.run(host=self.host, port=self.port, debug=self.debug)
 
+    def shutdown(self):
+        """先停止 executor 并等待线程退出，再销毁其管理的 ROS 对象。"""
+        self._shutdown_requested.set()
+        try:
+            self.executor.shutdown()
+        except Exception:
+            logger.exception("Failed to shut down ROS executor")
+        if self.spin_thread.is_alive() and threading.current_thread() is not self.spin_thread:
+            self.spin_thread.join(timeout=5.0)
+        if self.spin_thread.is_alive():
+            logger.error("ROS executor thread did not stop within 5 seconds")
+            return False
+        try:
+            if self.docking_client is not None:
+                self.docking_client.node.destroy_node()
+            self.navigator.destroy_node()
+        except Exception:
+            logger.exception("Failed to destroy ROS nodes during shutdown")
+            return False
+        return True
+
 if __name__ == '__main__':
-    server = NavigationServer(debug=False)
-    server.start()
+    raise SystemExit('Use the open_server entry point so the map manager is bound first.')

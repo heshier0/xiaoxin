@@ -1299,6 +1299,9 @@ def send_pending_task_updates(task_id=None):
 
 def acknowledge_navigation_result(attempt_id):
     """确认响应丢失不结束调度，原结果继续保留供后台补报。"""
+    if not attempt_id:
+        logger.warning("结果确认缺少 attempt_id，已跳过")
+        return False
     with dispatch_store() as db:
         db.execute('INSERT OR IGNORE INTO consumed_results VALUES (?)', (attempt_id,))
     for attempt in range(3):
@@ -1877,11 +1880,20 @@ def wait_robot_arrive(attempt_id, max_wait_time=600):
 # ===================== Java 任务转发 =====================
 def report_pending_task_result(nav_state=None):
     nav_state = nav_state or query_robot_nav_state()
-    pending = (nav_state or {}).get("pending_task_results") or []
-    result = pending[0] if pending else (nav_state or {}).get("task_result") or {}
-    if (not result or result.get("status") == "RUNNING" or
-            result.get("acknowledged", True)):
-        return False
+    pending = [record for record in ((nav_state or {}).get("pending_task_results") or [])
+               if isinstance(record, dict)]
+    if pending:
+        result = next((
+            record for record in pending
+            if record.get("attempt_id") and record.get("status") != "RUNNING"
+            and not record.get("acknowledged", True)), None)
+        if result is None:
+            return False
+    else:
+        result = (nav_state or {}).get("task_result") or {}
+        if (not result.get("attempt_id") or result.get("status") == "RUNNING" or
+                result.get("acknowledged", True)):
+            return False
 
     if navigation_result_consumed(result.get('attempt_id')):
         return acknowledge_navigation_result(result['attempt_id'])

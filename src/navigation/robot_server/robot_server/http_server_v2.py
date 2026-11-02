@@ -19,6 +19,7 @@ import threading
 import time
 from collections import deque
 
+import rclpy
 from flask import jsonify, request
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from std_srvs.srv import Empty
@@ -52,6 +53,13 @@ class NavigationServerV2(NavigationServer):
         self._startup_dock_prior = None
         self._startup_dock_guard_active = False
         self._startup_dock_drift_reported = False
+        self._amcl_bootstrap_lock = threading.Lock()
+        self._amcl_bootstrap_thread = None
+        self._amcl_bootstrap_generation = None
+        self._amcl_bootstrap_state = 'idle'
+        self._amcl_bootstrap_monitor_started = False
+        self._docking_pose_snapshot = None
+        self._docking_pose_restore_on_end = False
         #self._dock_amcl_saved_parameters = None
         #self._dock_amcl_hold = False
 
@@ -127,18 +135,6 @@ class NavigationServerV2(NavigationServer):
         self.layered_recovery_enabled = True
         self.post_goal_self_localization_enabled = False
         self.require_depth_obstacles = False
-
-        # The base compatibility class still defines Cartographer diagnostic
-        # subscriptions. Navigation v2 must not consume those topics even if a
-        # stale Cartographer process exists during an upgrade/restart.
-        for attr in ('relocalization_status_sub', 'localization_drift_status_sub'):
-            subscription = getattr(self, attr, None)
-            if subscription is not None:
-                try:
-                    self.navigator.destroy_subscription(subscription)
-                except Exception as error:
-                    logger.debug('Unable to destroy legacy %s: %s', attr, error)
-                setattr(self, attr, None)
 
         logger.info(
             'Navigation v2 build: %s; localization=AMCL; '
@@ -381,6 +377,56 @@ class NavigationServerV2(NavigationServer):
             x, y, theta, xy_std=xy_std, yaw_std=yaw_std)
         return True, '', start_seq
 
+    def _current_map_pose_or_none(self):
+        try:
+            if not self.navigator.tf_buffer.can_transform(
+                    'map', 'base_link', rclpy.time.Time()):
+                return None
+            x, y, yaw = self.navigator.getCurrentPose()
+        except Exception as error:
+            logger.warning('Docking pose snapshot cannot read map pose: %s', error)
+            return None
+        if not all(math.isfinite(float(value)) for value in (x, y, yaw)):
+            return None
+        return (float(x), float(y), float(yaw))
+
+    def _begin_docking_localization(self):
+        """记住倒车前的地图位姿。对桩期间里程计打滑不能留给下一次导航。"""
+        self._docking_pose_snapshot = None
+        self._docking_pose_restore_on_end = True
+        self._refresh_docking_pose_snapshot()
+        if self._docking_pose_snapshot is not None:
+            logger.info(
+                'Docking localization snapshot: x=%.3f y=%.3f yaw=%.3f',
+                *self._docking_pose_snapshot)
+        return True
+
+    def _refresh_docking_pose_snapshot(self):
+        if not self._docking_pose_restore_on_end:
+            return
+        pose = self._current_map_pose_or_none()
+        if pose is None:
+            return
+        self._docking_pose_snapshot = pose
+
+    def _set_docking_pose_restore(self, enabled):
+        self._docking_pose_restore_on_end = bool(enabled)
+
+    def _end_docking_localization(self):
+        snapshot = self._docking_pose_snapshot
+        restore = self._docking_pose_restore_on_end
+        self._docking_pose_snapshot = None
+        self._docking_pose_restore_on_end = False
+        if not restore or snapshot is None:
+            return
+        logger.warning(
+            'Restoring AMCL pose captured before docking reverse: '
+            'x=%.3f y=%.3f yaw=%.3f', *snapshot)
+        ok, reason, _start_seq = self._publish_amcl_prior(
+            snapshot[0], snapshot[1], snapshot[2], 0.20, 0.12)
+        if not ok:
+            logger.warning('Pre-dock AMCL pose restore failed: %s', reason)
+
     def _on_docking_charge_confirmed(self, home_pose=None):
         """Best-effort AMCL re-anchor after physical charge contact.
 
@@ -394,6 +440,7 @@ class NavigationServerV2(NavigationServer):
         Charging success must never be revoked because AMCL re-anchoring fails;
         failure only leaves localization untrusted until it recovers.
         """
+        self._set_docking_pose_restore(False)
         try:
             dock_pose = None
             if isinstance(home_pose, dict):
@@ -459,11 +506,74 @@ class NavigationServerV2(NavigationServer):
             return
         self._localization_bootstrap_started = True
         generation = self._current_localization_generation()
-        threading.Thread(
-            target=self._restore_initial_pose_when_ready,
-            args=(generation,),
-            name='AmclDockBootstrap',
-            daemon=True).start()
+        self._schedule_amcl_bootstrap(generation)
+        if not self._amcl_bootstrap_monitor_started:
+            self._amcl_bootstrap_monitor_started = True
+            threading.Thread(
+                target=self._amcl_bootstrap_recovery_loop,
+                name='AmclDockBootstrapRecovery',
+                daemon=True).start()
+
+    def _startup_dock_prior_still_safe(self):
+        task_active = bool(self.task_manager and self.task_manager.active.is_set())
+        return self._dock_departure_pending and not task_active and self._get_state() in (
+            RobotState.IDLE, RobotState.CHARGING)
+
+    def _schedule_amcl_bootstrap(self, generation):
+        if generation != self._current_localization_generation():
+            return False
+        executor_ok, reason = self._executor_health()
+        if not executor_ok:
+            self._mark_pose_untrusted(reason, generation)
+            self._amcl_bootstrap_state = 'executor_failed'
+            return False
+        if not self._startup_dock_prior_still_safe():
+            self._mark_pose_untrusted(
+                'AMCL startup dock prior is no longer safe after robot movement',
+                generation)
+            self._amcl_bootstrap_state = 'manual_pose_required'
+            return False
+        with self._amcl_bootstrap_lock:
+            if self._amcl_bootstrap_thread is not None and self._amcl_bootstrap_thread.is_alive():
+                return False
+            self._amcl_bootstrap_generation = generation
+            self._amcl_bootstrap_thread = threading.Thread(
+                target=self._restore_initial_pose_when_ready,
+                args=(generation,),
+                name='AmclDockBootstrap',
+                daemon=True)
+            self._amcl_bootstrap_thread.start()
+            return True
+
+    def _on_static_map_ready(self, generation):
+        if self._amcl_bootstrap_state == 'waiting_map':
+            self._schedule_amcl_bootstrap(generation)
+
+    def _start_pose_restore_for_generation(self, generation):
+        return self._schedule_amcl_bootstrap(generation)
+
+    def _amcl_bootstrap_recovery_loop(self):
+        """只在明确依赖就绪时恢复，不重复已失败的收敛流程。"""
+        while not self._shutdown_requested.wait(0.5):
+            if self._executor_failed.is_set():
+                return
+            if self._navigation_localization_ready.is_set():
+                continue
+            dependency_ready = False
+            if self._amcl_bootstrap_state == 'waiting_map':
+                with self._static_map_lock:
+                    dependency_ready = (
+                        self._static_map_received
+                        and self._static_map_received_generation ==
+                        self._static_map_expected_generation)
+            elif self._amcl_bootstrap_state == 'waiting_initialpose':
+                try:
+                    dependency_ready = self.navigator.count_subscribers('initialpose') > 0
+                except Exception:
+                    dependency_ready = False
+            if dependency_ready:
+                self._schedule_amcl_bootstrap(
+                    self._current_localization_generation())
 
     def _restore_initial_pose_when_ready(self, generation=None):
         """Initialize AMCL from the calibrated dock prior.
@@ -476,7 +586,14 @@ class NavigationServerV2(NavigationServer):
             generation = self._current_localization_generation()
         if generation != self._current_localization_generation():
             return False
+        if not self._startup_dock_prior_still_safe():
+            self._amcl_bootstrap_state = 'manual_pose_required'
+            self._mark_pose_untrusted(
+                'AMCL startup dock prior is no longer safe after robot movement',
+                generation)
+            return False
 
+        self._amcl_bootstrap_state = 'running'
         self._navigation_localization_ready.clear()
         self._pose_restore_done.clear()
         self._localization_switching.set()
@@ -485,12 +602,28 @@ class NavigationServerV2(NavigationServer):
         try:
             if not self._wait_static_map_received(
                     self.amcl_startup_timeout_sec, generation):
+                executor_ok, executor_reason = self._executor_health()
+                with self._static_map_lock:
+                    expected_map_generation = self._static_map_expected_generation
+                    received_map_generation = self._static_map_received_generation
+                if not executor_ok:
+                    self._amcl_bootstrap_state = 'executor_failed'
+                    self._mark_pose_untrusted(executor_reason, generation)
+                    return False
+                self._amcl_bootstrap_state = 'waiting_map'
                 self._mark_pose_untrusted(
                     'AMCL startup waiting for static map', generation)
+                logger.warning(
+                    'AMCL startup map wait expired: executor_alive=%s '
+                    'localization_generation=%s expected_map_generation=%s '
+                    'received_map_generation=%s',
+                    self.spin_thread.is_alive(), generation,
+                    expected_map_generation, received_map_generation)
                 return False
 
             pose = self._resolve_startup_pose()
             if not pose:
+                self._amcl_bootstrap_state = 'missing_dock_prior'
                 self._mark_pose_untrusted(
                     'AMCL startup requires dock/tag_0 prior', generation)
                 return False
@@ -504,6 +637,9 @@ class NavigationServerV2(NavigationServer):
                 expected[0], expected[1], expected[2],
                 self.amcl_startup_xy_std, self.amcl_startup_yaw_std)
             if not ok:
+                self._amcl_bootstrap_state = (
+                    'waiting_initialpose'
+                    if 'subscriber unavailable' in reason else 'failed')
                 self._mark_pose_untrusted(reason, generation)
                 return False
 
@@ -513,6 +649,7 @@ class NavigationServerV2(NavigationServer):
                 expected_pose=expected,
                 max_seed_distance=max(0.20, 3.0 * self.amcl_startup_xy_std))
             if converged is None:
+                self._amcl_bootstrap_state = 'convergence_failed'
                 self._mark_pose_untrusted(
                     'AMCL did not converge from dock prior', generation)
                 return False
@@ -525,6 +662,7 @@ class NavigationServerV2(NavigationServer):
                 'AMCL converged from fixed-dock startup prior')
             self._manual_relocalization_required = False
             self._navigation_localization_ready.set()
+            self._amcl_bootstrap_state = 'ready'
             logger.info(
                 'AMCL startup READY: pose=(%.3f, %.3f, %.3f), '
                 'dock prior=(%.3f, %.3f, %.3f)',
@@ -537,6 +675,10 @@ class NavigationServerV2(NavigationServer):
                 self._pose_restore_done.set()
 
     def _try_recover_startup_localization_ready(self, context):
+        executor_ok, reason = self._executor_health()
+        if not executor_ok:
+            self._mark_pose_untrusted(reason)
+            return False
         if self._navigation_localization_ready.is_set():
             return True
         ok, reason = self._amcl_runtime_health(
@@ -707,7 +849,14 @@ class NavigationServerV2(NavigationServer):
                 False if mapping_transition else self._navigation_localization_ready.is_set()),
             'pose_trusted': self._pose_trusted.is_set(),
             'process_state': process_state,
+            'startup_state': self._amcl_bootstrap_state,
         }
+        executor_ok, executor_reason = self._executor_health()
+        status['executor_healthy'] = executor_ok
+        if not executor_ok:
+            status['executor_error'] = executor_reason
+            status['navigation_ready'] = False
+            status['pose_trusted'] = False
         drift = self._startup_dock_drift(sample)
         if drift is not None:
             status['navigation_ready'] = False
@@ -745,7 +894,12 @@ class NavigationServerV2(NavigationServer):
     def _localization_failure_payload(self, context):
         localization = self._get_localization_status()
         process_state = str(localization.get('process_state', ''))
-        if process_state.startswith('MAPPING'):
+        executor_ok, executor_reason = self._executor_health()
+        if not executor_ok:
+            code = 'ros_executor_failed'
+            message = 'The ROS executor is unavailable.'
+            reason = executor_reason
+        elif process_state.startswith('MAPPING'):
             code = 'mapping_active'
             message = 'Navigation is unavailable while Cartographer mapping is active.'
             reason = f'mapping mode owns the lidar/map pipeline ({process_state})'

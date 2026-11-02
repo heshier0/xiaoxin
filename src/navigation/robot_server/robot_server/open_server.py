@@ -62,13 +62,21 @@ def main():
         host='0.0.0.0',
         port=args.port,
         debug=args.debug)
+
+    def _stop_server(*_args):
+        raise SystemExit(1 if server._executor_failed.is_set() else 0)
+
+    signal.signal(signal.SIGTERM, _stop_server)
+    signal.signal(signal.SIGINT, _stop_server)
+    server._executor_failure_callback = (
+        lambda: os.kill(os.getpid(), signal.SIGTERM))
     server.set_nav_handle(navigation_manager)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         server.start(use_thread=False)
     finally:
         server._bag_recorder.close()
         navigation_manager.carto.stop()
+        server.shutdown()
 
 if __name__ == "__main__":
     main()

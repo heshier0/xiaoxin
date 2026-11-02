@@ -96,8 +96,8 @@ auto_docking_node:
     contact_creep_timeout_sec: 5.0
     yaw_hold_gain: 0.70
     yaw_hold_max: 0.08
-    # MCU 触点必须稳定，过滤本轮出现的不足 0.1 秒瞬时脉冲。
-    charge_confirm_sec: 1.0
+    # 收到电信号立即停车。该参数不再作为继续倒车的确认时间。
+    charge_confirm_sec: 0.0
     charge_release_sec: 0.5
 
     max_retries: 3

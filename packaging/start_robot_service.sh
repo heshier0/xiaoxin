@@ -99,8 +99,16 @@ echo 'Starting robot_server...'
 pkill -f '/opt/ros/humble/bin/ros2 run robot_server open_server|robot_server/open_server' 2>/dev/null || true
 sleep 0.5
 ros2 run robot_server open_server --port "${ROBOT_HTTP_PORT}" --ros-args --disable-external-lib-logs &
+OPEN_SERVER_PID=$!
 sleep 3
 echo 'Starting navigation...'
 launch_ros slam_control navigation.launch.py &
 
-while :; do sleep 10; done
+if wait "${OPEN_SERVER_PID}"; then
+  echo 'open_server exited unexpectedly'
+  exit 1
+else
+  status=$?
+  echo "open_server failed with status ${status}"
+  exit "${status}"
+fi

@@ -125,14 +125,26 @@ class NavigationTaskManager:
         self._recovery_lock = threading.Lock()
         self._recovery_status = {'level': 0, 'state': 'idle'}
         self._task_result = self._load_task_result()
+        dropped_unackable = getattr(self, "_dropped_unackable_pending", 0)
+        if dropped_unackable:
+            logger.warning(
+                "丢弃 %s 条没有 attempt_id 的待确认结果，避免空编号反复调用确认接口",
+                dropped_unackable)
         if self._task_result and self._task_result.get("status") == "RUNNING":
+            attempt_id = self._task_result.get("attempt_id")
+            task_id = self._task_result.get("task_id")
+            if task_id and not attempt_id:
+                logger.warning(
+                    "重启中断的任务没有 attempt_id，不再等待确认: task_id=%s", task_id)
             self._task_result.update({
                 "status": "INTERRUPTED",
                 "reason_code": "PROCESS_RESTARTED",
                 "reason": "Robot service restarted before the task reached a terminal state.",
                 "finished_at": time.time(),
-                "acknowledged": False,
+                "acknowledged": not (task_id and attempt_id),
             })
+            self._persist_task_result(self._task_result)
+        elif dropped_unackable:
             self._persist_task_result(self._task_result)
 
     def __getattr__(self, name):
@@ -226,7 +238,12 @@ class NavigationTaskManager:
                         self._request_history + self._pending_task_results + [self._task_result or {}]):
                     return False
                 if self._task_result and not self._task_result.get("acknowledged", True):
-                    self._pending_task_results.append(dict(self._task_result))
+                    if self._task_result.get("attempt_id"):
+                        self._pending_task_results.append(dict(self._task_result))
+                    else:
+                        logger.warning(
+                            "丢弃无法确认的任务结果（缺少 attempt_id）: status=%s task_id=%s",
+                            self._task_result.get("status"), self._task_result.get("task_id"))
                 self._task_result = dict(task_context or {})
                 self._task_result.update({
                     "status": "RUNNING",
@@ -627,9 +644,17 @@ class NavigationTaskManager:
             if isinstance(history, list):
                 self._request_history = [r for r in history if isinstance(r, dict)][-256:]
             if isinstance(pending, list):
-                self._pending_task_results = [
-                    record for record in pending if isinstance(record, dict)
-                    and not record.get("acknowledged", True)]
+                kept = []
+                dropped = 0
+                for record in pending:
+                    if not isinstance(record, dict) or record.get("acknowledged", True):
+                        continue
+                    if not record.get("attempt_id"):
+                        dropped += 1
+                        continue
+                    kept.append(record)
+                self._pending_task_results = kept
+                self._dropped_unackable_pending = dropped
             return data
         except FileNotFoundError:
             return None
@@ -1225,6 +1250,9 @@ class NavigationTaskManager:
         optionally use this event as an absolute landmark, but failure is
         deliberately non-fatal because physical charging has already succeeded.
         """
+        keeper = getattr(self.server, '_set_docking_pose_restore', None)
+        if callable(keeper):
+            keeper(False)
         hook = getattr(self.server, '_on_docking_charge_confirmed', None)
         if not callable(hook):
             return
@@ -1271,6 +1299,7 @@ class NavigationTaskManager:
                     return self.TaskResult.FAILED
                 local_frame_held = True
             server._set_docking_collision_bypass(True, "go_home_dock_backin")
+            dock_started_at = time.monotonic()
             if not server.docking_client.start_docking():
                 logger.error("Failed to start ArUco docking; check calibration_confirmed.")
                 self._go_home_failure = (
@@ -1295,11 +1324,30 @@ class NavigationTaskManager:
                 if docking_status in active_states:
                     docking_started = True
                     last_docking_status = docking_status
+                    if docking_status in {
+                            "SEARCH_ARUCO", "VISUAL_APPROACH",
+                            "ODOM_APPROACH", "TURN_TO_DOCK"}:
+                        remember = getattr(
+                            server, '_refresh_docking_pose_snapshot', None)
+                        if callable(remember):
+                            remember()
+                contact_since = getattr(server, '_charge_contact_since', None)
+                contact_edge = (
+                    docking_started and callable(contact_since) and
+                    contact_since(dock_started_at))
+                live_contact = False
+                is_active = getattr(server, '_is_charge_signal_active', None)
+                if callable(is_active):
+                    live_contact = bool(is_active())
+                if docking_started and (
+                        contact_edge or
+                        (docking_status == "CHARGING" and live_contact)):
+                    if docking_status in active_states and server.docking_client:
+                        server.docking_client.cancel_docking()
+                    server._set_state(self.RobotState.CHARGING)
+                    self._notify_charge_confirmed_localization(pose)
+                    return self.TaskResult.SUCCEEDED
                 elif docking_status == "CHARGING" and docking_started:
-                    if server._is_charge_signal_active():
-                        server._set_state(self.RobotState.CHARGING)
-                        self._notify_charge_confirmed_localization(pose)
-                        return self.TaskResult.SUCCEEDED
                     logger.warning(
                         "Ignoring CHARGING status without live charge signal.")
                 elif docking_status == "CHARGING" and not stale_charging_logged:
@@ -2407,7 +2455,6 @@ class NavigationTaskManager:
         # 硬距离和倒车时限都不中止。中线偏差只参与转向保持。
         reverse_speed = abs(float(self.home_dock_laser_reverse_speed))
         creep_speed = abs(float(self.home_dock_laser_contact_creep_speed))
-        contact_since = None
         reverse_logged = False
         start_xy = None
         try:
@@ -2416,16 +2463,8 @@ class NavigationTaskManager:
                     return None
                 if self.server._is_charge_signal_active():
                     self._stop_direct_cmd()
-                    now = time.monotonic()
-                    if contact_since is None:
-                        contact_since = now
-                    elif (now - contact_since >=
-                          float(self.home_dock_laser_charge_confirm_sec)):
-                        logger.info('%s confirmed charging contact', label)
-                        return True
-                    time.sleep(0.05)
-                    continue
-                contact_since = None
+                    logger.info('%s charge contact received; stopping', label)
+                    return True
 
                 current = self._get_latest_odom_pose()
                 lateral = 0.0
