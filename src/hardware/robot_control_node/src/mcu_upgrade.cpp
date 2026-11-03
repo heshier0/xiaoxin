@@ -188,4 +188,8 @@ bool is_upgrade_ack_frame(const std::vector<uint8_t>& frame) {
            frame[10] == static_cast<uint8_t>(expected_crc >> 8);
 }
 
+bool http_download_complete(uint8_t percent) {
+    return percent >= 98;
+}
+
 }  // namespace mcu_upgrade

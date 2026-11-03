@@ -163,7 +163,7 @@ HTTP 调用方可通过 `GET /stm32Upgrade/status?requestId=<id>` 查询最新�
 ros2 topic echo /upgrade_status --qos-durability transient_local
 ```
 
-`state` 依次可能为 `COMMAND_SENT`、`COMMAND_ACKNOWLEDGED`、`HTTP_DOWNLOADING`、`YMODEM_TRANSFERRING`、`TRANSFER_COMPLETED` 或 `FAILED`。进度消息同时包含 `percent`、`deviceAddress`、`targetIds` 和 `completedIds`；`TRANSFER_COMPLETED` 只表示固件传输完成，不表示已验证设备重启后的版本。
+`state` 依次可能为 `COMMAND_SENT`、`COMMAND_ACKNOWLEDGED`、`HTTP_DOWNLOADING`、`YMODEM_TRANSFERRING`、`TRANSFER_COMPLETED` 或 `FAILED`。所有固件统一在 HTTP 达到 98% 时完成并释放升级占用；Y-Modem 不参与完成判定。默认 120 秒内未达到 98% 则失败。进度消息同时包含 `percent`、`httpPercent`、`deviceAddress`、`targetIds` 和 `completedIds`；`TRANSFER_COMPLETED` 不表示已验证设备重启后的版本。
 
 ### 4.3 手部动作（`hand_action_server`，同进程）
 

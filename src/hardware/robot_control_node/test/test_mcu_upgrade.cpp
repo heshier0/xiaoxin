@@ -48,4 +48,8 @@ int main() {
     auto corrupt_ack = ack_frame;
     corrupt_ack.back() ^= 1;
     assert(!mcu_upgrade::is_upgrade_ack_frame(corrupt_ack));
+
+    assert(!mcu_upgrade::http_download_complete(97));
+    assert(mcu_upgrade::http_download_complete(98));
+    assert(mcu_upgrade::http_download_complete(100));
 }

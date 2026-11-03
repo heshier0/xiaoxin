@@ -83,6 +83,7 @@ private:
     rclcpp::TimerBase::SharedPtr joint_state_timer_;
     rclcpp::TimerBase::SharedPtr joint_state_diagnostic_timer_;
     rclcpp::TimerBase::SharedPtr emergency_recovery_timer_;
+    rclcpp::TimerBase::SharedPtr upgrade_timeout_timer_;
 
     rclcpp::CallbackGroup::SharedPtr base_command_callback_group_;
     rclcpp::CallbackGroup::SharedPtr head_command_callback_group_;
@@ -131,6 +132,7 @@ private:
     std::string power_log_path_;
     std::string upgrade_server_host_;
     uint16_t upgrade_http_port_{4333};
+    double upgrade_http_timeout_sec_{120.0};
     std::mutex upgrade_mutex_;
     mcu_upgrade::Target upgrade_target_{};
     std::string upgrade_request_id_;
@@ -138,6 +140,8 @@ private:
     uint16_t upgrade_checksum_{0};
     uint32_t upgrade_file_size_{0};
     uint8_t upgrade_http_progress_{255};
+    int64_t upgrade_http_deadline_ns_{0};
+    bool upgrade_http_complete_{false};
     std::unordered_map<uint16_t, uint8_t> upgrade_device_progress_;
     std::unordered_set<uint16_t> upgrade_completed_devices_;
     bool upgrade_command_acknowledged_{false};
@@ -210,6 +214,7 @@ private:
     void send_upgrade_command_();
     void handle_upgrade_ack_();
     void handle_upgrade_progress_(const mcu_upgrade::Progress& progress);
+    void on_upgrade_timeout_();
     void publish_upgrade_status_(const std::string& state, const std::string& step,
                                  const mcu_upgrade::Progress* progress = nullptr,
                                  bool finished = false);

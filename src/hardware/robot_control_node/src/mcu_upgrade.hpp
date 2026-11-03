@@ -38,4 +38,6 @@ bool parse_progress_frame(const std::vector<uint8_t>& frame, Progress& progress)
 
 bool is_upgrade_ack_frame(const std::vector<uint8_t>& frame);
 
+bool http_download_complete(uint8_t percent);
+
 }  // namespace mcu_upgrade

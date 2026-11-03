@@ -381,6 +381,8 @@ RobotNode::RobotNode() : Node("robot_controller") {
     remote_port_ = declare_parameter<uint16_t>("remote_port", 1234);
     upgrade_server_host_ = declare_parameter<std::string>("upgrade_server_host", local_ip_);
     upgrade_http_port_ = declare_parameter<uint16_t>("upgrade_http_port", 4333);
+    upgrade_http_timeout_sec_ = std::max(
+        1.0, declare_parameter<double>("upgrade_http_timeout_sec", 120.0));
     const bool enable_udp_tx_log = declare_parameter<bool>("enable_udp_tx_log", false);
     const bool enable_udp_rx_log = declare_parameter<bool>("enable_udp_rx_log", false);
     RCLCPP_INFO(this->get_logger(), "[RobotNode] Creating UdpTransport: local=%s:%d, remote=%s:%d",
@@ -846,6 +848,11 @@ RobotNode::RobotNode() : Node("robot_controller") {
         std::bind(&RobotNode::on_emergency_recovery_timer, this),
         emergency_recovery_callback_group_
     );
+    upgrade_timeout_timer_ = this->create_wall_timer(
+        std::chrono::seconds(1),
+        std::bind(&RobotNode::on_upgrade_timeout_, this),
+        system_command_callback_group_
+    );
 
     RCLCPP_INFO(get_logger(),
             "robot_controller started, local %s:%d -> remote %s:%d",
@@ -865,6 +872,7 @@ RobotNode::~RobotNode() {
     
     // 1. 首先停止所有定时器 (通知 Executor 不再调度)
     emergency_recovery_timer_->cancel();
+    upgrade_timeout_timer_->cancel();
     joint_state_timer_->cancel();
     battery_timer_->cancel();
     // ... 取消其他所有定时器
@@ -1182,6 +1190,8 @@ void RobotNode::upgrade_cb(const std_msgs::msg::String::SharedPtr msg) {
             upgrade_checksum_ = checksum;
             upgrade_file_size_ = file_size;
             upgrade_http_progress_ = 255;
+            upgrade_http_deadline_ns_ = 0;
+            upgrade_http_complete_ = false;
             upgrade_device_progress_.clear();
             upgrade_completed_devices_.clear();
             upgrade_command_acknowledged_ = false;
@@ -1213,6 +1223,8 @@ void RobotNode::send_upgrade_command_() {
         frame = mcu_upgrade::build_upgrade_frame(
             target, upgrade_checksum_, upgrade_file_size_, upgrade_server_host_,
             upgrade_http_port_, upgrade_file_name_);
+        upgrade_http_deadline_ns_ = steady_now_ns() + static_cast<int64_t>(
+            upgrade_http_timeout_sec_ * 1e9);
     }
     std::ostringstream command_hex;
     command_hex << std::hex << std::uppercase << std::setfill('0');
@@ -1226,6 +1238,7 @@ void RobotNode::send_upgrade_command_() {
         {
             std::lock_guard<std::mutex> lock(upgrade_mutex_);
             upgrade_active_ = false;
+            upgrade_http_deadline_ns_ = 0;
         }
         RCLCPP_ERROR(this->get_logger(), "发送 MCU 升级指令失败");
         publish_upgrade_status_("FAILED", "发送升级指令失败");
@@ -1264,14 +1277,24 @@ void RobotNode::handle_upgrade_progress_(const mcu_upgrade::Progress& progress) 
         }
         if (progress.status == 2) {
             upgrade_active_ = false;
+            upgrade_http_deadline_ns_ = 0;
             state = "FAILED";
             step = "STM32 报告下载或校验失败";
         } else if (progress.stage == 1) {
             if (progress.device_address != 0) return;
             duplicate = upgrade_http_progress_ == progress.percent;
             upgrade_http_progress_ = progress.percent;
-            state = "HTTP_DOWNLOADING";
-            step = "STM32 正在通过 HTTP 下载固件";
+            if (mcu_upgrade::http_download_complete(progress.percent)) {
+                upgrade_http_complete_ = true;
+                upgrade_http_deadline_ns_ = 0;
+                finished = true;
+                upgrade_active_ = false;
+                state = "TRANSFER_COMPLETED";
+                step = "HTTP 下载达到 98%，升级传输完成";
+            } else {
+                state = "HTTP_DOWNLOADING";
+                step = "STM32 正在通过 HTTP 下载固件";
+            }
         } else {
             if (std::find(upgrade_target_.device_ids.begin(), upgrade_target_.device_ids.end(),
                           progress.device_address) == upgrade_target_.device_ids.end()) {
@@ -1283,14 +1306,29 @@ void RobotNode::handle_upgrade_progress_(const mcu_upgrade::Progress& progress) 
             duplicate = found != upgrade_device_progress_.end() && found->second == progress.percent;
             upgrade_device_progress_[progress.device_address] = progress.percent;
             if (progress.percent == 100) upgrade_completed_devices_.insert(progress.device_address);
-            finished = upgrade_completed_devices_.size() == upgrade_target_.device_ids.size();
-            if (finished) upgrade_active_ = false;
-            state = finished ? "TRANSFER_COMPLETED" : "YMODEM_TRANSFERRING";
-            step = finished ? "全部目标设备固件传输完成" : "STM32 正在通过 Y-Modem 传输固件";
+            state = "YMODEM_TRANSFERRING";
+            step = "STM32 正在通过 Y-Modem 传输固件（不参与完成判定）";
         }
     }
     if (duplicate) return;
     publish_upgrade_status_(state, step, &progress, finished);
+}
+
+void RobotNode::on_upgrade_timeout_() {
+    uint8_t last_percent = 0;
+    {
+        std::lock_guard<std::mutex> lock(upgrade_mutex_);
+        if (!upgrade_active_ || upgrade_http_complete_ || upgrade_http_deadline_ns_ == 0 ||
+            steady_now_ns() < upgrade_http_deadline_ns_) {
+            return;
+        }
+        last_percent = upgrade_http_progress_ == 255 ? 0 : upgrade_http_progress_;
+        upgrade_active_ = false;
+        upgrade_http_deadline_ns_ = 0;
+    }
+    publish_upgrade_status_(
+        "FAILED",
+        "HTTP 下载超时，最后进度 " + std::to_string(last_percent) + "%（要求至少 98%）");
 }
 
 void RobotNode::publish_upgrade_status_(const std::string& state, const std::string& step,
@@ -1307,6 +1345,7 @@ void RobotNode::publish_upgrade_status_(const std::string& state, const std::str
                   {"targetIds", upgrade_target_.device_ids},
                   {"completedIds", completed_ids},
                   {"checksum", upgrade_checksum_}, {"fileSize", upgrade_file_size_},
+                  {"httpPercent", upgrade_http_progress_ == 255 ? 0 : upgrade_http_progress_},
                   {"commandAcknowledged", upgrade_command_acknowledged_},
                   {"finished", finished}};
     }

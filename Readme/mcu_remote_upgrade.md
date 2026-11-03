@@ -108,7 +108,7 @@ STM32 使用以下地址下载：
 http://<upgrade_server_host>:<upgrade_http_port>/<fileName>
 ```
 
-默认 `upgrade_server_host` 取 `robot_control_node.local_ip`，默认 `upgrade_http_port=4333`。这两个值必须是 STM32 实际可以访问的地址和端口。
+默认 `upgrade_server_host` 取 `robot_control_node.local_ip`，默认 `upgrade_http_port=4333`。这两个值必须是 STM32 实际可以访问的地址和端口。HTTP 下载超时由 `upgrade_http_timeout_sec` 控制，默认 120 秒。
 
 ## 4. ROS 接口
 
@@ -144,7 +144,7 @@ ros2 topic echo /upgrade_status --qos-durability transient_local
 | `COMMAND_ACKNOWLEDGED` | 收到 STM32 的 Modbus 写应答 |
 | `HTTP_DOWNLOADING` | STM32 正在通过 HTTP 下载固件 |
 | `YMODEM_TRANSFERRING` | STM32 正在向某个下挂设备传输固件 |
-| `TRANSFER_COMPLETED` | 本条命令的全部目标设备均上报传输 100% |
+| `TRANSFER_COMPLETED` | HTTP 下载达到 98%；不等待 Y-Modem 完成 |
 | `FAILED` | STM32 报告失败或本地发送失败 |
 | `REJECTED` | 请求字段、文件名、文件或并发状态不合法 |
 
@@ -341,22 +341,25 @@ fileSize       = 0x00011C80
 ## 10. 进度合并规则
 
 - HTTP 阶段使用地址 0，更新整个文件的下载百分比。
+- HTTP 百分比达到 98% 即认定下载完成并停止 HTTP 超时计时。
+- 所有固件均在 HTTP 达到 98% 后发布 `TRANSFER_COMPLETED` 并释放升级占用。
+- Y-Modem 上报不参与完成条件；HTTP 完成后本任务不再等待或处理后续 Y-Modem 状态。
+- 从指令发出起超过 `upgrade_http_timeout_sec` 仍未达到 98%，发布 `FAILED` 并释放升级占用。
 - Y-Modem 阶段按 `deviceAddress` 分别记录百分比。
 - 同一设备、同一百分比的重复帧不会重复发布或重复计数。
-- 某个地址首次出现 100% 后加入 `completedIds`。
-- `completedIds` 覆盖全部 `targetIds` 后发布 `TRANSFER_COMPLETED`。
+- 某个地址首次出现 100% 后可加入 `completedIds`，但不影响 `upgrade_active_`。
 - STM32 状态为 2 时立即发布 `FAILED`，失败前的百分比不再推进任务。
 
 ## 11. 完成语义和限制
 
-`TRANSFER_COMPLETED` 只表示协议上所有目标设备的数据传输达到 100%，不等于已经验证：
+`TRANSFER_COMPLETED` 只表示 STM32 的 HTTP 下载达到 98%，不等于已经验证：
 
 - Flash 写入最终结果；
 - MCU 已成功重启；
 - 新固件版本已经生效；
 - 设备功能已经恢复正常。
 
-类型 19 是 STM32 自升级，下载并校验后可能直接重启，不一定上报 HTTP 100%。如需最终确认，后续还需要补充设备恢复通信和版本读取协议。
+所有类型统一以 HTTP 98% 作为本次任务终点。后续 Y-Modem、Flash 写入、设备重启和版本切换不参与当前完成判断；如需最终确认，需要另行补充设备恢复通信和版本读取协议。
 
 当前 task service 只在内存中缓存最近状态，进程重启后不会恢复历史升级任务，也不会自动重发写 Flash 指令。
 
@@ -367,6 +370,6 @@ fileSize       = 0x00011C80
 3. 启动话题观察命令，再提交 HTTP 请求。
 4. 检查状态是否依次经过 `COMMAND_SENT`、`COMMAND_ACKNOWLEDGED`、下载和传输阶段。
 5. 核对进度中的 `deviceType`、`deviceAddress`、`checksum` 和 `fileSize`。
-6. 只在全部目标地址均为 100% 后接受 `TRANSFER_COMPLETED`。
+6. HTTP 达到 98% 后接受 `TRANSFER_COMPLETED`；Y-Modem 状态只作观察。
 7. 真机升级后人工核验设备重新上线、通信正常和版本正确。
 
