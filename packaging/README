@@ -10,9 +10,10 @@ colcon build --merge-install
 ./packaging/build-robot-xiaoxin-deb.sh
 ```
 
-产物为 `packaging/out/robot-xiaoxin_<版本>_<架构>.deb`，包含主工作空间、
-`/home/user/yesense_ws/src/install` 友导 IMU underlay、当前 `maps/` 出厂地图快照、
-ROS 运行依赖、systemd 服务和新机安装脚本。两个 install 都必须使用 merge-install。
+产物为 `packaging/out/robot-xiaoxin_<版本>_<架构>.deb`，包含主工作空间、当前 `maps/`
+出厂地图快照、ROS 运行依赖、systemd 服务、Fast DDS/sysctl 配置及当前硬件的 udev
+规则。`serial`、`yesense_interface` 和 `yesense_std_ros2` 已由主工作空间构建，主
+install 必须使用 merge-install。
 
 新出厂机器人必须是相同 CPU 架构、Ubuntu 22.04 (Jammy)，并需要联网：
 
@@ -29,6 +30,6 @@ sudo journalctl -u xiaoxin.service -f
 激光、底盘、里程计/EKF、话题检查与导航。
 
 地图、运行状态和日志分别位于 `/var/lib/robot-xiaoxin/maps`、
-`/var/lib/robot-xiaoxin/state`、`/var/log/robot-xiaoxin`。地图只在首次安装时导入，升级
+`/var/lib/robot-xiaoxin/state`、`/home/user/robot_log`。地图只在首次安装时导入，升级
 不会覆盖现场地图或状态。离线机器还需要准备 ROS 官方 APT 依赖缓存/镜像；单个 deb 不会
 包含整套 ROS 的第三方依赖。

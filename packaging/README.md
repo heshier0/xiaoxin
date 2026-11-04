@@ -65,7 +65,7 @@ INSTALL_BASE="$PWD/install-release-${RELEASE_VERSION}" \
 ```
 
 产物为 `packaging/out/robot-xiaoxin_<版本>_arm64.deb`，包含主工作区 install、当前地图
-快照、ROS 和系统依赖声明、systemd 服务、DDS/sysctl 配置及友导 IMU udev 规则。
+快照、ROS 和系统依赖声明、systemd 服务、Fast DDS/sysctl 配置及当前硬件的 udev 规则。
 
 直接安装
 --------
@@ -90,8 +90,7 @@ sudo systemctl start xiaoxin.service
 sudo journalctl -u xiaoxin.service -f
 ```
 
-服务以 `robot` 用户运行，并加入存在的 `dialout`、`video`、`plugdev` 组。友导 IMU 的
-udev 规则由 deb 安装并自动重新加载。
+服务以 `robot` 用户运行，并加入存在的 `dialout`、`video`、`plugdev` 组。
 
 地图、运行状态和日志分别位于 `/var/lib/robot-xiaoxin/maps`、
 `/var/lib/robot-xiaoxin/state`、`/home/user/robot_log`。地图只在首次安装时导入，升级

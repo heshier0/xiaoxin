@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Package a tested colcon --merge-install tree.  It never copies build/.
+# 打包已验证的 colcon --merge-install 产物，不复制 build/。
 set -Eeuo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_BASE="${INSTALL_BASE:-${ROOT}/install}"
-YESENSE_INSTALL="${YESENSE_INSTALL:-/home/user/yesense_ws/src/install}"
 OUTDIR="${ROOT}/packaging/out"
 VERSION="${VERSION:-$(sed -n 's/^Version:[[:space:]]*//p' "${ROOT}/VERSION" | head -n1)}"
 ARCH="$(dpkg-architecture -qDEB_HOST_ARCH)"
@@ -18,24 +17,24 @@ for command in dpkg-deb dpkg-architecture dpkg-query dpkg-shlibdeps file ldd; do
 done
 [[ -f /opt/ros/humble/setup.bash ]] || die "打包机必须安装 ROS 2 Humble"
 [[ -d "${INSTALL_BASE}" ]] || die "找不到 install: ${INSTALL_BASE}"
-[[ -d "${YESENSE_INSTALL}" ]] || die "找不到友导 IMU install: ${YESENSE_INSTALL}"
 [[ -d "${ROOT}/maps" ]] || die "找不到地图目录: ${ROOT}/maps"
 if find "${INSTALL_BASE}" -type l -print -quit | grep -q .; then
   die "${INSTALL_BASE} 含符号链接。请先在机器人上执行 colcon build --merge-install。"
 fi
-if find "${YESENSE_INSTALL}" -type l -print -quit | grep -q .; then
-  die "${YESENSE_INSTALL} 含符号链接。请先用 --merge-install 编译友导 IMU 工作空间。"
-fi
+for package in serial yesense_interface yesense_std_ros2; do
+  [[ -f "${INSTALL_BASE}/share/ament_index/resource_index/packages/${package}" ]] ||
+    die "${INSTALL_BASE} 缺少 ${package}，请重新构建完整主工作区"
+done
 
 mkdir -p "${PKGROOT}/DEBIAN" \
   "${PKGROOT}/opt/robot-xiaoxin/install" \
-  "${PKGROOT}/opt/robot-xiaoxin/underlay/yesense/install" \
   "${PKGROOT}/opt/robot-xiaoxin/factory/maps" \
   "${PKGROOT}/usr/lib/robot-xiaoxin" \
+  "${PKGROOT}/usr/lib/sysctl.d" \
   "${PKGROOT}/lib/systemd/system" \
+  "${PKGROOT}/lib/udev/rules.d" \
   "${PKGROOT}/etc/robot-xiaoxin"
 cp -a "${INSTALL_BASE}/." "${PKGROOT}/opt/robot-xiaoxin/install/"
-cp -a "${YESENSE_INSTALL}/." "${PKGROOT}/opt/robot-xiaoxin/underlay/yesense/install/"
 cp -a "${ROOT}/maps/." "${PKGROOT}/opt/robot-xiaoxin/factory/maps/"
 install -m 0755 "${ROOT}/packaging/start_robot_service.sh" \
   "${PKGROOT}/usr/lib/robot-xiaoxin/start_robot_service.sh"
@@ -45,17 +44,20 @@ install -m 0644 "${ROOT}/packaging/xiaoxin.service" \
   "${PKGROOT}/lib/systemd/system/xiaoxin.service"
 install -m 0644 "${ROOT}/packaging/robot-xiaoxin.env" \
   "${PKGROOT}/etc/robot-xiaoxin/default.env"
+install -m 0644 "${ROOT}/packaging/config/fastdds_tuning.xml" \
+  "${PKGROOT}/etc/robot-xiaoxin/fastdds_tuning.xml"
+install -m 0644 "${ROOT}/packaging/config/99-zz-robot-dds.conf" \
+  "${PKGROOT}/usr/lib/sysctl.d/99-zz-robot-dds.conf"
+install -m 0644 "${ROOT}/packaging/udev/99-xiaoxin-hardware.rules" \
+  "${PKGROOT}/lib/udev/rules.d/99-xiaoxin-hardware.rules"
 
 RUNTIME_ROOT="${PKGROOT}/opt/robot-xiaoxin"
 RUNTIME_LIB_DIR="${RUNTIME_ROOT}/install/lib"
-YESENSE_RUNTIME_LIB_DIR="${RUNTIME_ROOT}/underlay/yesense/install/lib"
-# Keep runtime libraries installed by hand (for example libserial) with the
-# package. dpkg-shlibdeps cannot express a dependency for a library that no
-# Debian package owns.
+# 把未由 Debian 包管理的运行库（例如 libserial）一并打包。
 while :; do
   copied=0
   while IFS= read -r -d '' elf; do
-    ldd_output="$(LD_LIBRARY_PATH="${RUNTIME_LIB_DIR}:${YESENSE_RUNTIME_LIB_DIR}:/opt/ros/humble/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ldd "${elf}")"
+    ldd_output="$(LD_LIBRARY_PATH="${RUNTIME_LIB_DIR}:/opt/ros/humble/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ldd "${elf}")"
     grep -q 'not found' <<<"${ldd_output}" && die "未解析动态库: ${elf}\n${ldd_output}"
     while IFS= read -r library; do
       [[ -n "${library}" && -f "${library}" ]] || continue
@@ -104,12 +106,12 @@ mapfile -d '' ELF_FILES < <(
 SHLIB_DEPS=""
 if ((${#ELF_FILES[@]})); then
   SHLIB_DEPS="$(cd "${STAGE}" && dpkg-shlibdeps --ignore-missing-info -O \
-    -l"${RUNTIME_LIB_DIR}" -l"${YESENSE_RUNTIME_LIB_DIR}" \
+    -l"${RUNTIME_LIB_DIR}" \
     "${ELF_FILES[@]}" 2>/dev/null |
     sed -n 's/^shlibs:Depends=//p' | paste -sd, -)"
 fi
 
-RUNTIME_DEPS='ros-humble-ros-base, ros-humble-navigation2, ros-humble-nav2-bringup, ros-humble-robot-localization, ros-humble-realsense2-camera, ros-humble-rosbridge-suite, ros-humble-tf2-ros, ros-humble-pcl-conversions, ros-humble-rclcpp-components, ros-humble-ros2bag, ros-humble-rosbag2-storage-default-plugins, ros-humble-rosbag2-compression-zstd, python3-yaml, python3-numpy, python3-requests, python3-pil, libpcap0.8, adduser, acl'
+RUNTIME_DEPS='ros-humble-ros-base, ros-humble-navigation2, ros-humble-nav2-bringup, ros-humble-robot-localization, ros-humble-realsense2-camera, ros-humble-rosbridge-suite, ros-humble-tf2-ros, ros-humble-pcl-conversions, ros-humble-rclcpp-components, ros-humble-ros2bag, ros-humble-rosbag2-storage-default-plugins, ros-humble-rosbag2-compression-zstd, python3-yaml, python3-numpy, python3-requests, python3-pil, libpcap0.8, adduser, acl, procps, udev'
 [[ -z "${SHLIB_DEPS}" ]] || RUNTIME_DEPS+=", ${SHLIB_DEPS}"
 cat > "${PKGROOT}/DEBIAN/control" <<EOF
 Package: robot-xiaoxin
@@ -122,7 +124,9 @@ Depends: ${RUNTIME_DEPS}
 Description: Xiaoxin robot runtime for ROS 2 Humble
  Complete tested ROS workspace and systemd service for a Xiaoxin robot.
 EOF
-printf '%s\n' /etc/robot-xiaoxin/default.env > "${PKGROOT}/DEBIAN/conffiles"
+printf '%s\n' \
+  /etc/robot-xiaoxin/default.env \
+  /etc/robot-xiaoxin/fastdds_tuning.xml > "${PKGROOT}/DEBIAN/conffiles"
 cat > "${PKGROOT}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
@@ -144,6 +148,12 @@ if [ -d /run/systemd/system ]; then
   systemctl daemon-reload
   systemctl enable xiaoxin.service >/dev/null
 fi
+if [ -d /run/udev ]; then
+  udevadm control --reload-rules
+  udevadm trigger --subsystem-match=tty
+  udevadm trigger --subsystem-match=usb
+fi
+sysctl -p /usr/lib/sysctl.d/99-zz-robot-dds.conf >/dev/null || true
 EOF
 chmod 0755 "${PKGROOT}/DEBIAN/postinst"
 

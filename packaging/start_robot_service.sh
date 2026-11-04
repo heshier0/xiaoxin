@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Packaged form of the production startup sequence.  Its readiness order is
-# intentional: chassis -> wheel/EKF -> required sensor topics -> navigation.
+# 打包版生产启动流程；顺序为底盘、轮速/EKF、必要传感器话题、导航。
 set -Eeuo pipefail
 
 : "${ROBOT_LOG_DIR:=/home/user/robot_log}"
@@ -25,7 +24,6 @@ export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-31}"
 export RCUTILS_CONSOLE_OUTPUT_FORMAT='[{severity} {date_time_with_ms}] [{name}]: {message}'
 source /opt/ros/humble/setup.bash
 source /opt/robot-xiaoxin/install/setup.bash
-source /opt/robot-xiaoxin/underlay/yesense/install/setup.bash
 
 : "${ROBOT_XIAOXIN_WS:=/var/lib/robot-xiaoxin}"
 : "${ROBOT_MAP_DIR:=${ROBOT_XIAOXIN_WS}/maps}"
