@@ -13,6 +13,10 @@ constexpr size_t kHostLength = 32;
 constexpr size_t kFileNameLength = 32;
 constexpr size_t kRegisterDataLength = 98;
 
+// 固件在 HTTP 阶段实测最多只上报到 97~98%，不会出现 100%，
+// 因此达到 95% 即视为整个固件包已下载完成。
+constexpr uint8_t kHttpDownloadDonePercent = 95;
+
 void append_u16(std::vector<uint8_t>& output, uint16_t value) {
     output.push_back(static_cast<uint8_t>(value >> 8));
     output.push_back(static_cast<uint8_t>(value & 0xff));
@@ -189,7 +193,7 @@ bool is_upgrade_ack_frame(const std::vector<uint8_t>& frame) {
 }
 
 bool http_download_complete(uint8_t percent) {
-    return percent >= 98;
+    return percent >= kHttpDownloadDonePercent;
 }
 
 }  // namespace mcu_upgrade

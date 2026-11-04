@@ -1,9 +1,12 @@
-<!-- 每秒重规划；清图、等待和脱困统一交由任务管理层，避免两层恢复相互叠加。 -->
+<!-- 每秒重规划并平滑 A* 路径；清图、等待和脱困统一交由任务管理层。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <PipelineSequence name="NavigateWithContinuousReplanning">
       <RateController hz="1.0">
-        <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+        <Sequence name="ComputeAndSmoothPath">
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+          <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother" max_smoothing_duration="0.4"/>
+        </Sequence>
       </RateController>
       <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
     </PipelineSequence>

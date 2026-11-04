@@ -1290,7 +1290,7 @@ void RobotNode::handle_upgrade_progress_(const mcu_upgrade::Progress& progress) 
                 finished = true;
                 upgrade_active_ = false;
                 state = "TRANSFER_COMPLETED";
-                step = "HTTP 下载达到 98%，升级传输完成";
+                step = "HTTP 下载达到 95%，升级传输完成";
             } else {
                 state = "HTTP_DOWNLOADING";
                 step = "STM32 正在通过 HTTP 下载固件";
@@ -1328,7 +1328,7 @@ void RobotNode::on_upgrade_timeout_() {
     }
     publish_upgrade_status_(
         "FAILED",
-        "HTTP 下载超时，最后进度 " + std::to_string(last_percent) + "%（要求至少 98%）");
+        "HTTP 下载超时，最后进度 " + std::to_string(last_percent) + "%（要求至少 95%）");
 }
 
 void RobotNode::publish_upgrade_status_(const std::string& state, const std::string& step,

@@ -59,6 +59,22 @@ def test_safe_rotation_is_released_after_collision_output_goes_silent():
     assert node._pub.messages[0].angular.z == 0.18
 
 
+def test_unsafe_rotation_is_stopped_even_when_collision_monitor_allows_it():
+    node = _rotation_node()
+    node._last_scan.ranges = [2.0] * 720
+    node._last_scan.ranges[359] = 0.10
+    raw_cmd = Twist()
+    raw_cmd.angular.z = 0.18
+    collision_cmd = Twist()
+    collision_cmd.angular.z = 0.18
+
+    node._process_collision_cmd(
+        raw_cmd, collision_cmd, node._last_scan, 0.0, False)
+
+    assert node._pub.messages[-1].linear.x == 0.0
+    assert node._pub.messages[-1].angular.z == 0.0
+
+
 def _rotation_node():
     node = object.__new__(RotationSafetyFilter)
     node._lock = threading.Lock()

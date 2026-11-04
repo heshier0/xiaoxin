@@ -50,6 +50,19 @@ def test_bed_corner_echoes_enter_full_width_stop_zone(profile):
         assert min(xs) <= 0.415 <= max(xs) and min(ys) <= y <= max(ys)
 
 
+@pytest.mark.parametrize('profile', ['origin', 'depth_obstacles'])
+def test_final_safety_chain_is_the_only_realtime_collision_authority(profile):
+    params = yaml.safe_load((ROOT / f'params/nav2_params_{profile}.yaml').read_text())
+    controller = params['controller_server']['ros__parameters']['FollowPath']
+    monitor = params['collision_monitor']['ros__parameters']
+
+    assert controller['use_collision_detection'] is False
+    assert controller['use_cost_regulated_linear_velocity_scaling'] is True
+    assert monitor['StopFront']['enabled'] is True
+    assert monitor['StopFront']['action_type'] == 'stop'
+    assert monitor['scan']['enabled'] is True
+
+
 def test_depth_profile_feeds_final_collision_monitor():
     params = yaml.safe_load((ROOT / 'params/nav2_params_depth_obstacles.yaml').read_text())
     monitor = params['collision_monitor']['ros__parameters']

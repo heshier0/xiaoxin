@@ -1,4 +1,4 @@
-<!-- 多点导航使用与单点相同的规划失败清图和有限重试策略。 -->
+<!-- 多点导航使用与单点相同的路径平滑、规划失败清图和有限重试策略。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="12" name="NavigateThroughReplanWait">
@@ -6,14 +6,17 @@
         <RateController hz="1.0">
           <ReactiveSequence>
             <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.20"/>
-            <RecoveryNode number_of_retries="1" name="PlanWithGlobalReset">
-              <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>
-              <Sequence name="PlannerGlobalRecovery">
-                <Wait wait_duration="2.0"/>
-                <ClearEntireCostmap name="ClearGlobalOnPlanFailure" service_name="global_costmap/clear_entirely_global_costmap"/>
-                <Wait wait_duration="0.5"/>
-              </Sequence>
-            </RecoveryNode>
+            <Sequence name="ComputeAndSmoothPathThroughPoses">
+              <RecoveryNode number_of_retries="1" name="PlanWithGlobalReset">
+                <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>
+                <Sequence name="PlannerGlobalRecovery">
+                  <Wait wait_duration="2.0"/>
+                  <ClearEntireCostmap name="ClearGlobalOnPlanFailure" service_name="global_costmap/clear_entirely_global_costmap"/>
+                  <Wait wait_duration="0.5"/>
+                </Sequence>
+              </RecoveryNode>
+              <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother" max_smoothing_duration="0.4"/>
+            </Sequence>
           </ReactiveSequence>
         </RateController>
         <RecoveryNode number_of_retries="2" name="FollowPathWithLocalReset">

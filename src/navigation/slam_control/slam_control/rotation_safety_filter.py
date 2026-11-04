@@ -283,6 +283,20 @@ class RotationSafetyFilter(Node):
                 % (raw_cmd.linear.x, raw_cmd.angular.z))
             return
 
+        rotation_requested = (
+            abs(raw_cmd.linear.x) <= self.linear_epsilon and
+            abs(raw_cmd.angular.z) >= self.angular_epsilon)
+        if rotation_requested:
+            if scan is None or scan_age > self.scan_timeout:
+                self._publish_blocked(Twist(), 'scan unavailable or stale')
+                return
+            if not self._depth_allows_override():
+                self._publish_blocked(Twist(), 'depth obstacle active')
+                return
+            if not self._rotation_sweep_is_safe(scan, raw_cmd.angular.z):
+                self._publish_blocked(Twist(), 'rotation sweep occupied')
+                return
+
         if not self._should_consider_release(raw_cmd, collision_cmd):
             self._publish_safe(collision_cmd)
             return

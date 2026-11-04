@@ -59,13 +59,22 @@ def test_regular_navigation_bts_use_position_goal_checker():
 
 
 def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
-    for bt_name in ("single.xml", "multiple.xml"):
+    expected_rates = {
+        "single.xml": "1.5",
+        "multiple.xml": "1.5",
+        "nav_v2_replan_wait.xml": "1.0",
+        "nav_v2_through_replan_wait.xml": "1.0",
+    }
+    for bt_name, expected_rate in expected_rates.items():
         tree = ET.parse(BT_DIR / bt_name)
         rate_controllers = tree.findall(".//RateController")
         smooth_nodes = tree.findall(".//SmoothPath")
 
         assert rate_controllers, f"{bt_name} has no RateController"
-        assert all(node.attrib.get("hz") == "1.5" for node in rate_controllers)
+        assert all(
+            node.attrib.get("hz") == expected_rate
+            for node in rate_controllers
+        )
         assert smooth_nodes, f"{bt_name} has no SmoothPath node"
         assert all(
             node.attrib.get("unsmoothed_path") == "{path}" and
@@ -198,7 +207,8 @@ def test_rpp_uses_xy_goal_checker_and_low_terminal_velocity():
     assert follow_path["cost_scaling_gain"] == 1.0
     assert follow_path["use_rotate_to_heading"] is True
     assert follow_path["rotate_to_goal_heading"] is False
-    assert follow_path["rotate_to_heading_min_angle"] == 0.35
+    assert follow_path["rotate_to_heading_min_angle"] == 0.60
+    assert follow_path["rotate_to_heading_exit_angle"] == 0.22
     assert follow_path["rotate_to_heading_angular_vel"] == 0.33
     assert follow_path["max_angular_accel"] == 2.50
 

@@ -167,9 +167,10 @@ controller_server:
       min_approach_linear_velocity: 0.083  # 接近终点最小线速度（m/s）
       approach_velocity_scaling_dist: 0.35 # 开始按距离减速的半径（米）
 
-      # 保持 RPP 碰撞预测贴近近场门洞开口；此前 0.50m 投影碰撞视野在较宽门洞易误停
+      # 路径可行性由代价地图负责，实时停车统一交给下游 collision_monitor 与最终安全滤波器。
+      # 避免 RPP 的预测 footprint 与下游安全链对同一侧向回波作出相反决策并反复中止任务。
       max_allowed_time_to_collision_up_to_carrot: 1.0   # 到前瞻点允许的最大碰撞时间（秒）
-      use_collision_detection: true        # 是否启用基于代价地图的碰撞预测限速
+      use_collision_detection: false       # 关闭重复的预测硬停；代价限速和最终实时防撞仍然启用
 
       # 仅当两侧门框形成可通行中心线后，controller_server 才打开此开关；下游紧急前停仍有效
       doorway_transit_active: false          # 过门模式是否激活（运行时由 controller_server 切换）
@@ -192,7 +193,8 @@ controller_server:
       # 起步角度修正；终点 yaw 由任务层 _direct_align_yaw 接管
       use_rotate_to_heading: true            # 是否启用起步路径朝向修正
       rotate_to_goal_heading: false          # 终点不由 RPP 原地旋转，避免到点前停转
-      rotate_to_heading_min_angle: 0.35      # 触发 rotate-to-heading 的最小角偏差（弧度）
+      rotate_to_heading_min_angle: 0.60      # 仅在明显偏离路径时原地对准，避免普通转弯反复停车
+      rotate_to_heading_exit_angle: 0.22     # 对准后保持退出状态，避免在阈值附近来回切换
       rotate_to_heading_angular_vel: 0.33
       max_angular_accel: 2.50               # 与巡航速度同比提高，保持起步转向响应
       #goal_rotation_mode_exit_tolerance_multiplier: 1.8  # 退出终点旋转模式的容差倍数
