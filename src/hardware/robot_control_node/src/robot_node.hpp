@@ -108,6 +108,8 @@ private:
     std::shared_ptr<unit::RobotArm> arm_;
     std::shared_ptr<unit::RobotHand> hand_;
     std::unique_ptr<unit::RobotFoot> foot_;
+    int16_t foot_error_codes_[2] = {0, 0};
+    bool foot_error_codes_seen_ = false;
     std::unique_ptr<unit::RobotHead> head_;
     std::unique_ptr<unit::RobotChest> chest_;
     std::unique_ptr<unit::RobotBattery> battery_;
@@ -232,6 +234,7 @@ private:
     void on_arm_state_timer();
     void on_head_state_timer();
     void on_foot_state_timer();
+    void log_foot_wheel_faults_(const robot_control_node::msg::FootSideState& msg);
     void on_joint_state_timer();
     void on_joint_state_diagnostic_timer();
     void schedule_emergency_recovery();

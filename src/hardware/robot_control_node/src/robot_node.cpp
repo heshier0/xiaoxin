@@ -639,6 +639,7 @@ RobotNode::RobotNode() : Node("robot_controller") {
                 msg.joints[i].error_code = state.error_codes[i];  
             }
 
+            log_foot_wheel_faults_(msg);
             foot_state_pub_->publish(msg);
         });
 
@@ -1461,6 +1462,63 @@ void RobotNode::on_head_state_timer(){
 
     //head_->query_head_positions();
     RCLCPP_DEBUG(this->get_logger(), "Head state query triggered");
+}
+
+void RobotNode::log_foot_wheel_faults_(const robot_control_node::msg::FootSideState& msg) {
+    if (msg.joints.size() < 2) {
+        return;
+    }
+
+    bool changed = !foot_error_codes_seen_;
+    bool had_fault = false;
+    bool faulted = false;
+    for (std::size_t i = 0; i < 2; ++i) {
+        const int16_t code = msg.joints[i].error_code;
+        if (foot_error_codes_seen_ && foot_error_codes_[i] != 0) {
+            had_fault = true;
+        }
+        if (!foot_error_codes_seen_ || code != foot_error_codes_[i]) {
+            changed = true;
+        }
+        foot_error_codes_[i] = code;
+        if (code != 0) {
+            faulted = true;
+        }
+    }
+    foot_error_codes_seen_ = true;
+    if (!changed && !faulted) {
+        return;
+    }
+
+    std::ostringstream detail;
+    detail << std::dec;
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (i != 0) {
+            detail << "; ";
+        }
+        const auto code = static_cast<uint16_t>(msg.joints[i].error_code);
+        detail << msg.joints[i].name
+               << " error=" << static_cast<int>(msg.joints[i].error_code)
+               << "/0x" << std::hex << std::uppercase << std::setw(4) << std::setfill('0') << code
+               << std::dec << std::setfill(' ')
+               << " servo=" << msg.joints[i].servo_state
+               << " run=" << msg.joints[i].run_state
+               << " speed=" << msg.joints[i].speed;
+    }
+
+    if (!faulted) {
+        if (had_fault) {
+            RCLCPP_INFO(this->get_logger(), "FOOT_WHEEL_FAULT cleared: %s", detail.str().c_str());
+        }
+        return;
+    }
+    if (changed) {
+        RCLCPP_WARN(this->get_logger(), "FOOT_WHEEL_FAULT: %s", detail.str().c_str());
+        return;
+    }
+    RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 30000,
+        "FOOT_WHEEL_FAULT: %s", detail.str().c_str());
 }
 
 void RobotNode::on_foot_state_timer(){
