@@ -15,7 +15,9 @@
 
 
 from enum import Enum
+from contextlib import contextmanager
 import math
+import threading
 import time
 
 from action_msgs.msg import GoalStatus
@@ -57,6 +59,9 @@ class BasicNavigator(Node):
         self.result_future = None
         self.feedback = None
         self.status = TaskResult.IDLE
+        self._operation_local = threading.local()
+        self._pending_goal_lock = threading.Lock()
+        self._pending_goal_responses = []
 
         self.initial_pose_received = False
         self.nav_through_poses_client = ActionClient(self,
@@ -91,36 +96,69 @@ class BasicNavigator(Node):
         self.goal_pub = self.create_publisher(PoseStamped, '/task_goal', 10)
 
     def _wait_for_future(self, future, timeout_sec=None):
-        """Poll a future until it's done, without spinning."""
-        if timeout_sec is not None:
-            start_time = time.monotonic()
-            while not future.done():
-                if (time.monotonic() - start_time) > timeout_sec:
-                    return False
-                time.sleep(0.01)
-            return True
-        else:
-            while not future.done():
-                time.sleep(0.01)
-            return True
+        """服务和动作等待服从调用线程的剩余预算，不占用定位执行器。"""
+        end = None if timeout_sec is None else time.monotonic() + timeout_sec
+        if self._operation_remaining(end) <= 0:
+            return False
+        while not future.done():
+            remaining = self._operation_remaining(end)
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
+        return True
+
+    @contextmanager
+    def operation_budget(self, deadline, canceled=None):
+        """嵌套预算只收紧；线程隔离避免改变定位及其它只读调用的时限。"""
+        if not hasattr(self, '_operation_local'):
+            self._operation_local = threading.local()
+        local = self._operation_local
+        previous = getattr(local, 'budget', (None, None))
+        parent, parent_cancel = previous
+        effective = min(parent, deadline) if parent is not None and deadline is not None else (
+            parent if deadline is None else deadline)
+        local.budget = (effective, canceled or parent_cancel)
+        try:
+            yield
+        finally:
+            local.budget = previous
+
+    def _operation_remaining(self, deadline=None):
+        local = getattr(self, '_operation_local', None)
+        parent, canceled = getattr(local, 'budget', (None, None))
+        if canceled is not None and canceled():
+            return 0.0
+        limits = [v for v in (deadline, parent) if v is not None]
+        return max(0.0, min(limits) - time.monotonic()) if limits else float('inf')
 
     def _wait_for_action_server(self, client, action_name, timeout_sec=8.0):
         """Wait for an action server with a bounded timeout."""
         self.debug(f"Waiting for '{action_name}' action server")
         start_time = time.monotonic()
-        while not client.wait_for_server(timeout_sec=1.0):
+        while True:
+            remaining = self._operation_remaining(
+                None if timeout_sec is None else start_time + timeout_sec)
+            if remaining <= 0:
+                return False
+            if client.wait_for_server(timeout_sec=min(0.2, remaining)):
+                return True
             self.info(f"'{action_name}' action server not available, waiting...")
             if timeout_sec is not None and (time.monotonic() - start_time) >= timeout_sec:
                 self.error(f"Timed out waiting for '{action_name}' action server after {timeout_sec:.1f}s")
                 return False
-        return True
-
     def _cancel_late_goal(self, future):
         """只取消迟到响应对应的目标，不影响后来启动的任务。"""
         try:
             handle = future.result()
             if handle is not None and handle.accepted:
                 handle.cancel_goal_async()
+            with self._pending_goal_lock:
+                for pending in list(self._pending_goal_responses):
+                    if pending[0] is future:
+                        if handle is not None and handle.accepted:
+                            pending[1] = handle.get_result_async()
+                        else:
+                            self._pending_goal_responses.remove(pending)
         except Exception as error:
             self.error('Failed to cancel late goal: ' + str(error))
 
@@ -300,6 +338,8 @@ class BasicNavigator(Node):
         if not self._wait_for_future(send_goal_future, timeout_sec=8.0):
             self.error('Timed out waiting for NavigateToPose goal response.')
 
+            with self._pending_goal_lock:
+                self._pending_goal_responses.append([send_goal_future, None])
             send_goal_future.add_done_callback(self._cancel_late_goal)
             return False
         self.goal_handle = send_goal_future.result()
@@ -346,6 +386,8 @@ class BasicNavigator(Node):
         send_goal_future = self.spin_client.send_goal_async(goal_msg, self._feedbackCallback)
         if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
             # 超时后的迟到响应仍须取消，避免任务已经退出后开始旋转。
+            with self._pending_goal_lock:
+                self._pending_goal_responses.append([send_goal_future, None])
             send_goal_future.add_done_callback(self._cancel_late_goal)
             return False
         self.goal_handle = send_goal_future.result()
@@ -401,8 +443,8 @@ class BasicNavigator(Node):
     def followPath(self, path, controller_id='', goal_checker_id=''):
         """Send a `FollowPath` action request."""
         self.debug("Waiting for 'FollowPath' action server")
-        while not self.follow_path_client.wait_for_server(timeout_sec=1.0):
-            self.info("'FollowPath' action server not available, waiting...")
+        if not self._wait_for_action_server(self.follow_path_client, 'FollowPath', timeout_sec=2.0):
+            return False
 
         goal_msg = FollowPath.Goal()
         goal_msg.path = path
@@ -412,7 +454,11 @@ class BasicNavigator(Node):
         self.info('Executing path...')
         send_goal_future = self.follow_path_client.send_goal_async(goal_msg,
                                                                    self._feedbackCallback)
-        self._wait_for_future(send_goal_future)
+        if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
+            with self._pending_goal_lock:
+                self._pending_goal_responses.append([send_goal_future, None])
+            send_goal_future.add_done_callback(self._cancel_late_goal)
+            raise TimeoutError('FollowPath goal response timed out')
         self.goal_handle = send_goal_future.result()
 
         if not self.goal_handle.accepted:
@@ -427,12 +473,26 @@ class BasicNavigator(Node):
         self.info('Canceling current task.')
         if self.result_future:
             future = self.goal_handle.cancel_goal_async()
-            if not self._wait_for_future(future, timeout_sec=2.0):
+            # 收尾不受已经耗尽的运动预算影响，保留有限取消响应时间。
+            end = time.monotonic() + 2.0
+            while not future.done() and time.monotonic() < end:
+                time.sleep(0.01)
+            if not future.done():
                 self.warn('Timed out waiting for task cancellation response.')
         return
 
     def isTaskComplete(self):
         """Check if the task request of any type is complete yet."""
+        # 响应超时不代表动作不存在；迟到目标必须确认拒绝或终止后才能交接。
+        with self._pending_goal_lock:
+            for pending in list(self._pending_goal_responses):
+                result = pending[1]
+                try:
+                    if result is None or not result.done() or result.result() is None:
+                        return False
+                except Exception:
+                    return False
+                self._pending_goal_responses.remove(pending)
         if not self.result_future:
             # task was cancelled or completed
             return True
@@ -488,6 +548,8 @@ class BasicNavigator(Node):
         self.info('Getting path...')
         send_goal_future = self.compute_path_to_pose_client.send_goal_async(goal_msg)
         if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
+            with self._pending_goal_lock:
+                self._pending_goal_responses.append([send_goal_future, None])
             send_goal_future.add_done_callback(self._cancel_late_goal)
             raise TimeoutError('ComputePathToPose goal response timed out')
         self.goal_handle = send_goal_future.result()
@@ -611,7 +673,8 @@ class BasicNavigator(Node):
 
     def clearLocalCostmap(self):
         """Clear local costmap."""
-        if not self.clear_costmap_local_srv.wait_for_service(timeout_sec=2.0):
+        remaining = self._operation_remaining(time.monotonic() + 2.0)
+        if remaining <= 0 or not self.clear_costmap_local_srv.wait_for_service(timeout_sec=remaining):
             raise TimeoutError('Local costmap service unavailable')
         req = ClearEntireCostmap.Request()
         future = self.clear_costmap_local_srv.call_async(req)
@@ -622,7 +685,8 @@ class BasicNavigator(Node):
 
     def clearGlobalCostmap(self):
         """Clear global costmap."""
-        if not self.clear_costmap_global_srv.wait_for_service(timeout_sec=2.0):
+        remaining = self._operation_remaining(time.monotonic() + 2.0)
+        if remaining <= 0 or not self.clear_costmap_global_srv.wait_for_service(timeout_sec=remaining):
             raise TimeoutError('Global costmap service unavailable')
         req = ClearEntireCostmap.Request()
         future = self.clear_costmap_global_srv.call_async(req)

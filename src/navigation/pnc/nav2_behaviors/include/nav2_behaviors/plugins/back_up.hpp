@@ -19,8 +19,6 @@
 
 #include "drive_on_heading.hpp"
 #include "nav2_msgs/action/back_up.hpp"
-#include <std_msgs/msg/int16_multi_array.hpp>
-#include <mutex>
 
 using BackUpAction = nav2_msgs::action::BackUp;
 
@@ -31,15 +29,7 @@ class BackUp : public DriveOnHeading<nav2_msgs::action::BackUp>
 {
 public:
   Status onRun(const std::shared_ptr<const BackUpAction::Goal> command) override;
-  Status onCycleUpdate() override;
-  void onConfigure() override;
 
-protected:
-  void ultrasonicCallback(const std_msgs::msg::Int16MultiArray::SharedPtr msg);
-
-  rclcpp::Subscription<std_msgs::msg::Int16MultiArray>::SharedPtr ultrasonic_sub_;
-  std_msgs::msg::Int16MultiArray::SharedPtr latest_ultrasonic_;
-  std::mutex ultrasonic_mutex_;
 };
 }
 

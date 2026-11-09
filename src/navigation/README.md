@@ -207,8 +207,4 @@ ros2 topic echo /docking/aruco_reprojection_error
 - pnc/nav2_controller_server 增加根据激光点range值进行停障判断（换算到base坐标系）停止阈值0.35+vx
 - simple_progress_checker增加检测角度变化
 - pnc/nav2_pure_pursuit 优化
-- 超声波话题 /ultrasonic_ranges  std::msgs:msg::Int16MultiArray类型：nav2_controller_server接收1和5，back_up接收 2、3、4，检测阈值0.15m  
-
-### TODO
-  
-- 超声波 range_sersor_layer
+- 超声波话题 `/ultrasonic_ranges` 仅保留底盘上报及录包诊断；2026-11-09 部署版导航控制、恢复和最终安全滤波不再使用其距离或超时判断。

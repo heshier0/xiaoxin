@@ -86,3 +86,17 @@ def test_cartographer_is_mapping_only_from_v2_entry_path():
     assert "localization_backend = 'amcl'" in v2
     assert 'Cartographer=mapping-only' in v2
     assert '/cartographer/relocalization_status' not in v2
+
+
+def test_unreliable_ultrasonic_is_not_a_motion_control_input():
+    paths = (
+        'src/navigation/slam_control/slam_control/rotation_safety_filter.py',
+        'src/navigation/pnc/nav2_controller/src/controller_server.cpp',
+        'src/navigation/pnc/nav2_controller/include/nav2_controller/controller_server.hpp',
+        'src/navigation/pnc/nav2_behaviors/plugins/back_up.cpp',
+        'src/navigation/pnc/nav2_behaviors/include/nav2_behaviors/plugins/back_up.hpp',
+    )
+    for path in paths:
+        source = text(path).lower()
+        assert 'ultrasonic' not in source, path
+        assert 'int16multiarray' not in source, path

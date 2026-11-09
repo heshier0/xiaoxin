@@ -10,7 +10,7 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[1] / "robot_server/navigation_task_manager.py"
 
 
-def test_stall_timer_resets_on_translation_or_turn():
+def test_stall_timer_resets_on_translation_but_not_turn():
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     function = next(
         node for node in tree.body
@@ -23,8 +23,7 @@ def test_stall_timer_resets_on_translation_or_turn():
     assert update(start, 0.0, (4.41, -11.57, -0.72), 20.0) == (start, 0.0, 20.0)
     assert update(start, 0.0, (4.49, -11.58, -0.73), 20.0) == (
         (4.49, -11.58, -0.73), 20.0, 0.0)
-    assert update(start, 0.0, (4.4, -11.58, -0.40), 20.0) == (
-        (4.4, -11.58, -0.40), 20.0, 0.0)
+    assert update(start, 0.0, (4.4, -11.58, -0.40), 20.0) == (start, 0.0, 20.0)
 
 
 def test_server_adapter_only_forwards_lifecycle_to_recorder():

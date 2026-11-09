@@ -379,10 +379,7 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
       "/scan",
       rclcpp::SystemDefaultsQoS(),
       std::bind(&ControllerServer::scanCallback, this, std::placeholders::_1));
-  ultrasonic_sub_ = create_subscription<std_msgs::msg::Int16MultiArray>(
-      "/ultrasonic_ranges",
-      rclcpp::SystemDefaultsQoS(),
-      std::bind(&ControllerServer::ultrasonicCallback, this, std::placeholders::_1));
+
 
   // Create the action server that we implement with our followPath method
   action_server_ = std::make_unique<ActionServer>(
@@ -483,7 +480,6 @@ ControllerServer::on_cleanup(const rclcpp_lifecycle::State & /*state*/)
   data_health_timer_.reset();
   data_health_publisher_.reset();
   speed_limit_sub_.reset();
-  ultrasonic_sub_.reset();
 
   return nav2_util::CallbackReturn::SUCCESS;
 }
@@ -527,11 +523,6 @@ void ControllerServer::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr
   latest_scan_ = scan;
 }
 
-void ControllerServer::ultrasonicCallback(const std_msgs::msg::Int16MultiArray::SharedPtr msg)
-{
-  std::lock_guard<std::mutex> lock(ultrasonic_mutex_);
-  latest_ultrasonic_ = msg;
-}
 
 bool ControllerServer::findGoalCheckerId(
   const std::string & c_name,
@@ -940,38 +931,6 @@ void ControllerServer::computeAndPublishVelocity()
     };
   const double path_heading_error = compute_local_path_heading_error();
 
-  // 添加超声波分方向停障检测  已知经过门时，会触发225mm
-  const double ULTRASONIC_STOP_THRESHOLD = 150.0; // mm
-  {
-      std::lock_guard<std::mutex> lock(ultrasonic_mutex_);
-      if (latest_ultrasonic_ != nullptr && latest_ultrasonic_->data.size() >= 5) {
-          double vx = cmd_vel_2d.twist.linear.x;
-          if (vx > 0.01) { // 前进方向：检测1号和5号超声波 (index 0, 4)
-              int f1 = latest_ultrasonic_->data[0];
-              int f2 = latest_ultrasonic_->data[4];
-              if ((1.0 < f1 && f1 < ULTRASONIC_STOP_THRESHOLD) || 
-                  (1.0 < f2 && f2 < ULTRASONIC_STOP_THRESHOLD)) {
-                  RCLCPP_WARN(get_logger(), "Ultrasonic obstacle too close in FRONT! Dists: %d, %d mm. Pausing.", f1, f2);
-                  publishZeroVelocity();
-                  return;
-              }
-              // RCLCPP_INFO(get_logger(), "Ultrasonic: u1 %.2f mm, u5 %.2f mm", f1, f2);
-          } else if (vx < -0.01) { // 后退方向：检测2号, 3号, 4号超声波 (index 1, 2, 3)
-              int b1 = latest_ultrasonic_->data[1];
-              int b2 = latest_ultrasonic_->data[2];
-              int b3 = latest_ultrasonic_->data[3];
-              if ((1.0 < b1 && b1 < ULTRASONIC_STOP_THRESHOLD) || 
-                  (1.0 < b2 && b2 < ULTRASONIC_STOP_THRESHOLD) ||
-                  (1.0 < b3 && b3 < ULTRASONIC_STOP_THRESHOLD)) {
-                  RCLCPP_WARN(get_logger(), "Ultrasonic obstacle too close in BACK! Dists: %d, %d, %d mm. Pausing.", b1, b2, b3);
-                  publishZeroVelocity();
-                  return;
-              }
-              // RCLCPP_INFO(get_logger(), "Ultrasonic: u2 %.2f mm, u3 %.2f mm, u4 %.2f mm", b1, b2, b3);
-          }
-      }
-  }
-
   if (generic_realtime_avoidance_only_) {
     // In generic mode obstacle handling belongs to RPP + the costmaps. Avoid
     // scanning and classifying the same LaserScan again in this downstream
@@ -991,19 +950,6 @@ void ControllerServer::computeAndPublishVelocity()
     publishVelocity(cmd_vel_2d);
     return;
   }
-
-  auto rear_clear_for_backup = [&]() {
-    std::lock_guard<std::mutex> lock(ultrasonic_mutex_);
-    if (latest_ultrasonic_ == nullptr || latest_ultrasonic_->data.size() < 5) {
-      return true;
-    }
-    int b1 = latest_ultrasonic_->data[1];
-    int b2 = latest_ultrasonic_->data[2];
-    int b3 = latest_ultrasonic_->data[3];
-    return !((1.0 < b1 && b1 < ULTRASONIC_STOP_THRESHOLD) ||
-      (1.0 < b2 && b2 < ULTRASONIC_STOP_THRESHOLD) ||
-      (1.0 < b3 && b3 < ULTRASONIC_STOP_THRESHOLD));
-  };
 
   // 添加停障检测
   const double FRONT_STOP_DISTANCE = front_stop_base_distance_ + front_stop_speed_gain_ * feedback->speed;
@@ -1107,7 +1053,7 @@ void ControllerServer::computeAndPublishVelocity()
       doorway_escape_direction_ = direction;
       // When the door frame is ahead, backing only repeats the same frontal view.
       // Rotate in place first so the scan can rediscover the opening.
-      if (!front_blocked && rear_clear_for_backup()) {
+      if (!front_blocked) {
         doorway_escape_phase_ = 1;
         doorway_escape_until_ =
           current_time + rclcpp::Duration::from_seconds(DOORWAY_ESCAPE_BACKUP_SEC);
@@ -1160,23 +1106,12 @@ void ControllerServer::computeAndPublishVelocity()
       auto escape_cmd = cmd_vel_2d;
       if (current_time < doorway_escape_until_) {
         if (doorway_escape_phase_ == 1) {
-          if (rear_clear_for_backup()) {
-            escape_cmd.twist.linear.x = DOORWAY_ESCAPE_BACKUP_VX;
-            escape_cmd.twist.angular.z = 0.0;
-            RCLCPP_WARN_THROTTLE(
-              get_logger(), *this->get_clock(), 1000,
-              "Doorway escape phase 1: holding before rotation; reverse disabled");
-          } else {
-            doorway_escape_phase_ = 2;
-            doorway_escape_until_ =
-              current_time + rclcpp::Duration::from_seconds(DOORWAY_ESCAPE_TURN_SEC);
-            escape_cmd.twist.linear.x = 0.0;
-            escape_cmd.twist.angular.z =
-              doorway_escape_direction_ * DOORWAY_ESCAPE_TURN_WZ;
-            RCLCPP_WARN(
-              get_logger(),
-              "Doorway escape backup skipped because rear ultrasonic is blocked; rotating instead.");
-          }
+          // 原后退阶段速度为零，仅保留原有短暂停顿后转向。
+          escape_cmd.twist.linear.x = DOORWAY_ESCAPE_BACKUP_VX;
+          escape_cmd.twist.angular.z = 0.0;
+          RCLCPP_WARN_THROTTLE(
+            get_logger(), *this->get_clock(), 1000,
+            "Doorway escape phase 1: holding before rotation; reverse disabled");
         } else {
           escape_cmd.twist.linear.x = 0.0;
           escape_cmd.twist.angular.z =

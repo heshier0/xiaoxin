@@ -1,4 +1,5 @@
 import ast
+from contextlib import nullcontext
 import math
 import sys
 import threading
@@ -46,6 +47,9 @@ HTTP_SERVER_PATH = (
 
 
 def load_http_server_method(name, **namespace):
+    namespace.setdefault('math', math)
+    import time
+    namespace.setdefault('time', time)
     tree = ast.parse(HTTP_SERVER_PATH.read_text(encoding="utf-8"))
     server_class = next(
         node for node in tree.body
@@ -74,6 +78,9 @@ class TaskResult(Enum):
 
 
 class FakeNavigator:
+    def operation_budget(self, deadline, canceled=None):
+        return nullcontext()
+
     def __init__(self, pose):
         self.pose = pose
         self.goals = []
@@ -375,6 +382,7 @@ def test_home_pre_dock_is_behind_tag0_open_side():
 
 def test_prepare_home_docking_pose_uses_nav2_then_faces_front_camera_to_marker(monkeypatch):
     manager = make_manager((0.25, 0.08, math.pi))
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery', lambda *a, **k: manager.navigator.result)
     called = {"heading": 0}
 
     def align_heading(*_args, **_kwargs):
@@ -392,11 +400,12 @@ def test_prepare_home_docking_pose_uses_nav2_then_faces_front_camera_to_marker(m
     assert kwargs["behavior_tree"] == "go_home.xml"
     assert args[0] == pytest_approx(1.35)
     assert args[1] == pytest_approx(0.08)
-    assert called["heading"] == 2
+    assert called["heading"] == 1
 
 
 def test_go_home_virtual_approach_uses_travel_bearing_not_dock_yaw(monkeypatch):
     manager = make_manager((-1.60, -1.61, 0.0))
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery', lambda *a, **k: manager.navigator.result)
     tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
     called = {"heading": []}
 
@@ -417,11 +426,12 @@ def test_go_home_virtual_approach_uses_travel_bearing_not_dock_yaw(monkeypatch):
     expected_yaw = math.atan2(0.08 - (-1.61), 1.35 - (-1.60))
     assert args[2] == pytest_approx(expected_yaw)
     assert abs(args[2] - math.pi) > 1.0
-    assert called["heading"] == [pytest_approx(expected_yaw), pytest_approx(math.pi)]
+    assert called["heading"] == [pytest_approx(math.pi)]
 
 
 def test_go_home_pre_heading_timeout_continues_to_nav2_handoff(monkeypatch):
     manager = make_manager((0.10, -0.52, 2.16))
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery', lambda *a, **k: manager.navigator.result)
     tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
     called = {"heading": 0}
 
@@ -434,12 +444,13 @@ def test_go_home_pre_heading_timeout_continues_to_nav2_handoff(monkeypatch):
     result = manager._prepare_home_docking_pose(tag0)
 
     assert result == TaskResult.SUCCEEDED
-    assert called["heading"] == 2
+    assert called["heading"] == 1
     assert len(manager.navigator.goals) == 1
 
 
 def test_go_home_pre_heading_timeout_scales_with_initial_yaw_error(monkeypatch):
     manager = make_manager((0.10, -0.52, 2.16))
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery', lambda *a, **k: manager.navigator.result)
     manager.server.home_dock_direct_align_timeout = 1.0
     tag0 = {"x": 0.25, "y": 0.08, "theta": math.pi}
     calls = []
@@ -458,13 +469,11 @@ def test_go_home_pre_heading_timeout_scales_with_initial_yaw_error(monkeypatch):
     result = manager._prepare_home_docking_pose(tag0)
 
     assert result == TaskResult.SUCCEEDED
-    assert len(calls) == 2
-    assert calls[0]["label"] == "Go-home approach heading"
+    assert len(calls) == 1
+    assert calls[0]["label"] == "Go-home front camera yaw"
     assert calls[0]["timeout"] > 12.0
-    assert calls[1]["label"] == "Go-home front camera yaw"
-    assert calls[1]["target"] == pytest_approx(math.pi)
-    assert calls[1]["timeout"] > 12.0
-    assert calls[1]["max_speed"] == pytest_approx(0.24)
+    assert calls[0]["target"] == pytest_approx(math.pi)
+    assert calls[0]["max_speed"] == pytest_approx(0.24)
 
 
 def test_go_home_nav_timeout_scales_with_distance_to_staging():
@@ -484,6 +493,7 @@ def test_go_home_nav_timeout_scales_with_distance_to_staging():
 
 
 def test_go_home_continues_when_nav2_times_out_but_already_at_staging(monkeypatch):
+    monkeypatch.setattr(NavigationTaskManager, '_wait_navigation_with_recovery', lambda self, *a, **k: self.navigator.result)
     manager = make_manager((1.35, 0.08, 0.40))
     manager.navigator.result = TaskResult.FAILED
     monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: False)
@@ -495,6 +505,7 @@ def test_go_home_continues_when_nav2_times_out_but_already_at_staging(monkeypatc
 
 
 def test_go_home_fails_when_nav2_misses_staging_and_robot_is_far(monkeypatch):
+    monkeypatch.setattr(NavigationTaskManager, '_wait_navigation_with_recovery', lambda self, *a, **k: self.navigator.result)
     manager = make_manager((-20.0, -20.0, 0.0))
     manager.navigator.result = TaskResult.FAILED
     monkeypatch.setattr(manager, "_direct_align_yaw", lambda *_args, **_kwargs: True)
@@ -2554,7 +2565,7 @@ def prepare_recovery(manager, monkeypatch):
     events = []
     recovery_clock(monkeypatch)
     monkeypatch.setattr(manager, '_recovery_health', lambda **kw: (True, ''))
-    monkeypatch.setattr(manager, '_cancel_queue_nav_and_wait', lambda *a, **k: True)
+    monkeypatch.setattr(manager, '_cancel_queue_nav_and_wait', lambda *a, **k: manager.navigator.cancelTask() or True)
     monkeypatch.setattr(manager, '_wait_for_new_queue_scan', lambda *a, **k: True)
     manager.navigator.clearAllCostmaps = lambda: events.append('clear')
     manager.navigator.spin = lambda **kw: events.append(('spin', kw['spin_dist'])) or True
@@ -2571,7 +2582,7 @@ def test_recovery_levels_finish_in_degraded_wait_with_no_path(monkeypatch):
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.FAILED
     assert events == ['clear'] * 4
     assert manager.navigator.goals == []
-    assert manager.recovery_snapshot()['state'] == 'target_unreachable'
+    assert manager.recovery_snapshot()['state'] == 'waiting_revisit'
     assert manager._navigation_failure[0] == 'GOAL_UNREACHABLE'
 
 
@@ -2809,6 +2820,7 @@ def test_late_action_response_cancels_only_its_own_goal():
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), scope)
     canceled, errors = [], []
     server = types.SimpleNamespace(
+        _pending_goal_lock=threading.Lock(), _pending_goal_responses=[],
         goal_handle=types.SimpleNamespace(cancel_goal_async=lambda: canceled.append('new')),
         error=lambda message: errors.append(message))
     old = types.SimpleNamespace(accepted=True, cancel_goal_async=lambda: canceled.append('old'))
@@ -3160,7 +3172,7 @@ def test_clockwise_probe_stops_without_claiming_full_turn(monkeypatch, fault):
         manager.navigator.isTaskComplete = lambda: False
     else:
         checks = iter([(True, ''), (False, 'scan_stale')])
-        monkeypatch.setattr(manager, '_recovery_spin_health', lambda: next(checks))
+        monkeypatch.setattr(manager, '_recovery_spin_health', lambda *args: next(checks))
     assert manager._clockwise_recovery_scan(280) == TaskResult.FAILED
     assert len([event for event in events if event[0] == 'spin']) <= 1
     assert stopped == [True]
@@ -3411,6 +3423,99 @@ def test_map_health_must_be_checked_after_planning_result(monkeypatch):
     with pytest.raises(TimeoutError):
         manager._recovery_target_has_path(2, 0, 0, 105)
     assert manager._navigation_failure[0] in {'NAV2_DATA_UNAVAILABLE', 'NAVIGATION_HEALTH_UNAVAILABLE'}
+
+
+def test_revisit_without_new_path_does_not_depart_or_start_full_recovery(monkeypatch):
+    manager = make_manager((2, 0, 0))
+    events = []
+    monkeypatch.setattr(manager, '_wait_recovery_data_ready',
+                        lambda deadline: events.append('health') or TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, '_recovery_target_has_path',
+                        lambda *args: events.append('path') or False)
+    manager.server._ensure_undocked = lambda: events.append('departure') or True
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
+                        lambda *args: pytest.fail('无路补访不能重复完整恢复'))
+    manager.run_navigation_task('SINGLE', {'x': 4, 'y': 0, 'revisit': True})
+    assert events == ['health', 'path']
+    assert manager.navigator.goals == []
+    assert manager.server.finished[-1] == (TaskResult.FAILED, 'SINGLE')
+    assert manager.get_task_result()['reason_code'] == 'GOAL_UNREACHABLE'
+
+
+def test_revisit_with_new_path_continues_navigation(monkeypatch):
+    manager = make_manager((2, 0, 0))
+    manager.server.layered_recovery_enabled = True
+    events = []
+    monkeypatch.setattr(manager, '_wait_recovery_data_ready',
+                        lambda deadline: events.append('health') or TaskResult.SUCCEEDED)
+    monkeypatch.setattr(manager, '_recovery_target_has_path',
+                        lambda *args: events.append('path') or True)
+    manager.server._ensure_undocked = lambda: events.append('departure') or True
+    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
+                        lambda *args: events.append('navigate') or TaskResult.FAILED)
+    manager.run_navigation_task('SINGLE', {'x': 4, 'y': 0, 'revisit': True})
+    assert events == ['health', 'path', 'departure', 'navigate']
+    assert len(manager.navigator.goals) == 1
+    assert (manager.get_task_result() or {}).get('reason_code') != 'GOAL_UNREACHABLE'
+
+
+@pytest.mark.parametrize('failure', ['health', 'planner_timeout', 'cancel'])
+def test_revisit_system_failure_and_cancel_are_never_no_path(monkeypatch, failure):
+    manager = make_manager((2, 0, 0))
+    events = []
+
+    def health(deadline):
+        if failure == 'health':
+            manager._set_navigation_failure('NAV2_DATA_UNAVAILABLE', 'consumer unavailable')
+            return TaskResult.FAILED
+        return TaskResult.SUCCEEDED
+
+    def path(*args):
+        events.append('path')
+        if failure == 'planner_timeout':
+            raise TimeoutError('planner did not respond')
+        manager._cancel_requested.set()
+        return False
+
+    monkeypatch.setattr(manager, '_wait_recovery_data_ready', health)
+    monkeypatch.setattr(manager, '_recovery_target_has_path', path)
+    manager.server._ensure_undocked = lambda: pytest.fail('预检失败不能开始离桩')
+    manager.run_navigation_task('SINGLE', {'x': 4, 'y': 0, 'revisit': True})
+    assert manager.navigator.goals == []
+    result = manager.get_task_result()
+    if failure == 'cancel':
+        assert result['status'] == 'CANCELED'
+    else:
+        assert result['reason_code'] == 'NAV2_DATA_UNAVAILABLE'
+    assert result.get('reason_code') != 'GOAL_UNREACHABLE'
+    assert events == ([] if failure == 'health' else ['path'])
+
+
+@pytest.mark.parametrize('value', ['true', 1, None, {}])
+def test_http_revisit_flag_requires_boolean(value):
+    from flask import Flask, request, jsonify
+
+    manager = make_manager((0, 0, 0))
+    manager.start_single = lambda *args: pytest.fail('无效标记不能下发导航')
+    server = types.SimpleNamespace(
+        task_manager=manager, _navigation_request_allowed=lambda: True,
+        _depth_required_navigation_error=lambda: None,
+        _localization_required_navigation_error=lambda context: None)
+    handler = load_http_server_method('_handle_navigate_to_pose', request=request, jsonify=jsonify)
+    app = Flask(__name__)
+    with app.test_request_context('/navigate', method='POST', json={
+            'pose': {'x': 4, 'y': 0, 'revisit': value}}):
+        response, status = handler(server)
+        assert status == 400 and response.json['accepted'] is False
+
+
+def test_revisit_flag_is_part_of_attempt_identity():
+    manager = make_manager((0, 0, 0))
+    payload = {'task_id': 'task', 'attempt_id': 'revisit', 'pose': {'x': 4, 'y': 0, 'revisit': True}}
+    assert manager._claim_task({**payload, 'request_pose': payload['pose'], 'task_kind': 'NAVIGATION'})
+    assert manager.request_replay(payload, 'NAVIGATION')[1] == 200
+    changed = {**payload, 'pose': {'x': 4, 'y': 0}}
+    assert manager.request_replay(changed, 'NAVIGATION')[0]['error_code'] == 'ATTEMPT_CONFLICT'
 
 
 @pytest.mark.parametrize('value', ['invalid', 1, [1]])

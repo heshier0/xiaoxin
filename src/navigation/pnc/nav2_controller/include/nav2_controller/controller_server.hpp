@@ -37,7 +37,6 @@
 #include "pluginlib/class_list_macros.hpp"
 
 #include "sensor_msgs/msg/laser_scan.hpp"
-#include "std_msgs/msg/int16_multi_array.hpp"
 #include "std_msgs/msg/string.hpp"
 
 namespace nav2_controller
@@ -172,12 +171,6 @@ protected:
   void scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr scan);
 
   /**
-   * @brief Callback for ultrasonic data
-   * @param msg Ultrasonic data
-   */
-  void ultrasonicCallback(const std_msgs::msg::Int16MultiArray::SharedPtr msg);
-
-  /**
    * @brief Calls velocity publisher to publish zero velocity
    */
   void publishZeroVelocity();
@@ -266,9 +259,6 @@ protected:
   rclcpp::TimerBase::SharedPtr data_health_timer_;
   bool waiting_for_navigation_data_{false};
   rclcpp::Subscription<nav2_msgs::msg::SpeedLimit>::SharedPtr speed_limit_sub_;
-  rclcpp::Subscription<std_msgs::msg::Int16MultiArray>::SharedPtr ultrasonic_sub_;
-  std_msgs::msg::Int16MultiArray::SharedPtr latest_ultrasonic_;
-  std::mutex ultrasonic_mutex_;
 
   // Progress Checker Plugin
   pluginlib::ClassLoader<nav2_core::ProgressChecker> progress_checker_loader_;

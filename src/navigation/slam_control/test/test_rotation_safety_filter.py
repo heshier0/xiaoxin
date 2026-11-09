@@ -1,4 +1,5 @@
 import sys
+import math
 import threading
 import time
 import types
@@ -116,13 +117,9 @@ def _rotation_node():
 
 
 def _hardware_ready(node):
+    node.blocked_linear_epsilon = 0.01
     node._alarm_values = {key: 1 for key in
                           ('urgent_stop', 'front_collision', 'back_collision')}
-    node._ultrasonic = (1000,) * 5
-    node._ultrasonic_time = time.monotonic()
-    node.ultrasonic_timeout = 0.5
-    node.front_ultrasonic_stop_m = 0.30
-    node.rear_ultrasonic_stop_m = 0.15
     node._last_requested_cmd = Twist()
     node._docking_bypass = False
     node._docking_state = 'IDLE'
@@ -133,32 +130,27 @@ def _hardware_ready(node):
 
 
 def _safety_node():
-    node = object.__new__(RotationSafetyFilter)
-    node._lock = threading.Lock()
-    node._pub = _RecordingPublisher()
-    node._log_throttled = lambda *_args: None
-    _hardware_ready(node)
+    node = _rotation_node()
     node._last_scan = None
     node._last_scan_time = 0.0
-    node.scan_timeout = 0.35
     return node
 
 
-def test_ultrasonic_stops_final_smoothed_command_on_sensor_callback():
-    node = _safety_node()
-    cmd = Twist()
-    cmd.linear.x = 0.3
-    node._publish_safe(cmd)
-    assert node._pub.messages[-1].linear.x == 0.3
-
-    node._ultrasonic_cb(types.SimpleNamespace(data=[134, 1000, 1000, 1000, -3]))
-    assert node._pub.messages[-1].linear.x == 0.0
-    node._publish_safe(cmd)
-    assert node._pub.messages[-1].linear.x == 0.0
+def test_ultrasonic_values_and_timeout_cannot_change_final_motion():
+    for ranges in (None, [], [-3] * 5, [1] * 5, [50] * 5, [32767] * 5):
+        node = _rotation_node()
+        # 注入历史字段，证明距离值、缺失和过期均不再参与任何分支。
+        node._ultrasonic = ranges
+        node._ultrasonic_time = time.monotonic() - 100.0
+        cmd = Twist()
+        cmd.linear.x = 0.3
+        node._publish_safe(cmd)
+        node._safety_watchdog()
+        assert node._pub.messages[-1].linear.x == 0.3
 
 
 def test_bumper_latches_across_partial_and_invalid_alarm_packets():
-    node = _safety_node()
+    node = _rotation_node()
     node._alarm_cb(types.SimpleNamespace(data='{"front_collision":{"value":0}}'))
     for packet in ('{"charge_state":{"value":1}}',
                    '{"front_collision":{"value":-1}}', '[]', 'invalid'):
@@ -172,36 +164,44 @@ def test_bumper_latches_across_partial_and_invalid_alarm_packets():
     assert node._pub.messages[-1].angular.z == 0.2
 
 
-def test_watchdog_stops_when_ultrasonic_stream_goes_stale():
-    node = _safety_node()
+def test_watchdog_stops_translation_when_primary_scan_stops():
+    node = _rotation_node()
     cmd = Twist()
     cmd.linear.x = 0.3
     node._publish_safe(cmd)
-    node._ultrasonic_time -= 1.0
+    assert node._pub.messages[-1].linear.x == 0.3
+    node._last_scan_time -= 1.0
     node._safety_watchdog()
     assert node._pub.messages[-1].linear.x == 0.0
 
 
-def test_docking_bypass_cannot_override_bumper_or_rear_ultrasonic():
+def test_watchdog_stops_rotation_when_scan_stops():
+    node = _rotation_node()
+    command = Twist()
+    command.angular.z = 0.18
+    node._publish_safe(command)
+    assert node._pub.messages[-1].angular.z == 0.18
+    node._last_scan_time = time.monotonic() - 1.0
+    node._safety_watchdog()
+    assert node._pub.messages[-1].angular.z == 0.0
+
+
+def test_bypass_flag_without_docking_state_cannot_override_bumper_or_missing_scan():
     node = _safety_node()
-    node.linear_epsilon = 0.012
-    node.angular_epsilon = 0.03
     raw = Twist()
     raw.linear.x = -0.035
     node._alarm_values['back_collision'] = 0
     node._process_collision_cmd(raw, Twist(), None, 0, True)
     assert node._pub.messages[-1].linear.x == 0.0
     node._alarm_values['back_collision'] = 1
-    node._ultrasonic = (1000, 82, 1000, 1000, 1000)
-    node._process_collision_cmd(raw, Twist(), None, 0, True)
+    node._publish_safe(raw)
     assert node._pub.messages[-1].linear.x == 0.0
 
 
-def test_invalid_ranges_and_creep_cannot_bypass_final_stop():
+def test_creep_cannot_bypass_missing_primary_scan():
     node = _safety_node()
     cmd = Twist()
     cmd.linear.x = 0.005
-    node._ultrasonic = (-3, 1000, 1000, 1000, -3)
     node._publish_safe(cmd)
     assert node._pub.messages[-1].linear.x == 0.0
 
@@ -232,9 +232,8 @@ def test_docking_bypass_never_accepts_forward_creep():
     assert not node._is_docking_bypass_command(raw)
 
 
-def test_unknown_ultrasonic_requires_fresh_complete_primary_scan():
+def test_primary_scan_remains_required_without_ultrasonic():
     node = _rotation_node()
-    node._ultrasonic = (-3, 591, 54, 83, -3)
     raw = Twist()
     raw.linear.x = 0.1
     node._publish_safe(raw)
@@ -244,13 +243,60 @@ def test_unknown_ultrasonic_requires_fresh_complete_primary_scan():
     assert node._pub.messages[-1].linear.x == 0.0
 
 
-def test_valid_near_ultrasonic_stops_even_with_clear_primary_scan():
+def test_reverse_requires_observed_rear_sweep_without_ultrasonic():
     node = _rotation_node()
-    node._ultrasonic = (134, 591, 54, 83, -3)
     raw = Twist()
-    raw.linear.x = 0.1
+    raw.linear.x = -0.05
+    node._publish_safe(raw)
+    assert node._pub.messages[-1].linear.x == -0.05
+    node._last_scan.ranges = [float('inf') if i < 180 or i > 540 else 2.0 for i in range(720)]
     node._publish_safe(raw)
     assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_front_200_degree_scan_allows_forward_but_never_proves_reverse_clear():
+    node = _rotation_node()
+    node._last_scan.angle_min = -math.radians(100.0)
+    node._last_scan.angle_increment = math.radians(200.0) / 719
+    command = Twist()
+    command.linear.x = 0.1
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.1
+    command.linear.x = -0.05
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_forward_curve_checks_visible_side_obstacle_outside_stopfront_rectangle():
+    node = _rotation_node()
+    command = Twist()
+    command.linear.x = 0.3
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.3
+    # 障碍位于当前停车带侧面，但会进入左转时的车身扫掠区域。
+    x, y = 0.45 - node.laser_offset_x, -(0.45 - node.laser_offset_y)
+    ray = round((math.atan2(y, x) - node._last_scan.angle_min) / node._last_scan.angle_increment)
+    node._last_scan.ranges[ray] = math.hypot(x, y)
+    node._scan_cb(node._last_scan)
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.3
+    command.angular.z = 0.4
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_docking_reverse_ignores_lidar_and_depth_obstacles():
+    node = _contact_node()
+    node.use_depth_obstacles = True
+    node._depth_status = {'healthy': True, 'output_points': 20}
+    node._depth_status_time = time.monotonic()
+    node._last_scan.angle_min = -math.radians(100)
+    node._last_scan.angle_increment = math.radians(200) / 719
+    node._last_scan.ranges = [0.1] * 720
+    command = Twist()
+    command.linear.x = -0.025
+    node._process_collision_cmd(command, Twist(), node._last_scan, 0.0, True)
+    assert node._pub.messages[-1].linear.x == -0.025
 
 
 def _contact_node():
@@ -259,7 +305,6 @@ def _contact_node():
     node._docking_state = 'BACK_IN_CONTACT'
     node._docking_state_time = time.monotonic()
     node._last_raw_time = time.monotonic()
-    node._ultrasonic = (-3, 284, 109, 122, -3)
     return node
 
 
@@ -279,6 +324,7 @@ def test_navigation_and_terminal_states_do_not_receive_docking_bypass():
     for phase in ('IDLE', 'FAILED', 'CHARGING', 'LEAVE_CHARGER'):
         node = _contact_node()
         node._docking_state = phase
+        node._last_scan = None
         raw = Twist();raw.linear.x = -0.025
         node._publish_safe(raw)
         assert node._pub.messages[-1].linear.x == 0.0
@@ -304,16 +350,14 @@ def test_contact_exemption_cannot_override_any_hardware_stop():
         assert node._pub.messages[-1].linear.x == 0.0
 
 
-def test_docking_bypasses_ranges_but_requires_live_state_and_command():
-    for fault in ('ultrasonic_stale', 'range_unknown', 'state_stale', 'command_stale'):
+def test_docking_requires_live_state_and_command_without_ultrasonic():
+    for attribute in ('_docking_state_time', '_last_raw_time'):
         node = _contact_node()
-        if fault == 'ultrasonic_stale':node._ultrasonic_time -= 1.0
-        elif fault == 'range_unknown':node._ultrasonic = (-3,) * 5
-        elif fault == 'state_stale':node._docking_state_time -= 1.0
-        else:node._last_raw_time -= 1.0
-        raw = Twist();raw.linear.x = -0.025
+        setattr(node, attribute, getattr(node, attribute) - 1.0)
+        raw = Twist()
+        raw.linear.x = -0.025
         node._publish_safe(raw)
-        assert node._pub.messages[-1].linear.x == (-0.025 if fault in ('ultrasonic_stale','range_unknown') else 0.0)
+        assert node._pub.messages[-1].linear.x == 0.0
 
 
 
@@ -377,7 +421,6 @@ def test_legacy_docking_bypasses_depth_obstacle_but_navigation_does_not():
 
 def test_legacy_docking_forward_approach_bypasses_front_obstacle():
     node = _contact_node();node._docking_state = 'VISUAL_APPROACH'
-    node._ultrasonic = (50, 50, 50, 50, 50)
     raw = Twist();raw.linear.x = 0.1
     node._process_collision_cmd(raw, Twist(), None, 0, True)
     assert node._pub.messages[-1].linear.x == 0.1
@@ -392,8 +435,8 @@ def test_legacy_bypass_covers_only_live_bounded_docking_phases():
                           ('BACK_IN_CONTACT', -0.05, 0), ('CONTACT_CREEP', -0.025, 0),
                           ('RETRY_FORWARD', 0.1, 0), ('TURN_TO_MARKER', 0, -0.28)]:
         node = _contact_node();node._docking_state = phase
-        node._last_scan = None;node._ultrasonic = (50,) * 5
-        raw = Twist();raw.linear.x = vx;raw.angular.z = wz
+        node._last_scan = None
+        raw = Twist();raw.linear.x = float(vx);raw.angular.z = float(wz)
         node._raw_cmd_cb(raw)
         assert node._pub.messages[-1].linear.x == vx
         assert node._pub.messages[-1].angular.z == wz

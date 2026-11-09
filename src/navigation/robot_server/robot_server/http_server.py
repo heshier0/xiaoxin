@@ -69,7 +69,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261027-startup-undock-latch"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261109-rpp-front-recovery"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -415,7 +415,6 @@ HOME_DOCK_APPROACH_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_DIS
 HOME_DOCK_FORWARD_DISTANCE = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_DISTANCE", "0.80"))
 HOME_DOCK_FORWARD_SPEED = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_SPEED", "0.06"))
 HOME_DOCK_FORWARD_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FORWARD_TIMEOUT", "20.0"))
-HOME_DOCK_APPROACH_RETRIES = int(os.environ.get("ROBOT_HOME_DOCK_APPROACH_RETRIES", "2"))
 HOME_DOCK_APPROACH_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_APPROACH_TIMEOUT", "90.0"))
 HOME_DOCK_FINAL_TIMEOUT = float(os.environ.get("ROBOT_HOME_DOCK_FINAL_TIMEOUT", "240.0"))
 # 倒车前朝向验收。0.15 rad（约 8.6°）是 0.30 m 倒车、0.05 m 横向保护下的上限。
@@ -509,10 +508,12 @@ class DockingClient:
 
     @staticmethod
     def _call(client, timeout):
-        if not client.wait_for_service(timeout_sec=min(2.0, timeout)):
+        deadline = time.monotonic() + max(0.0, timeout)
+        if timeout <= 0 or not client.wait_for_service(timeout_sec=min(2.0, timeout)):
+            return False
+        if time.monotonic() >= deadline:
             return False
         future = client.call_async(Trigger.Request())
-        deadline = time.monotonic() + timeout
         while not future.done() and time.monotonic() < deadline:
             time.sleep(0.02)
         result = future.result() if future.done() else None
@@ -866,7 +867,6 @@ class NavigationServer:
         self.home_dock_forward_distance = max(0.10, HOME_DOCK_FORWARD_DISTANCE)
         self.home_dock_forward_speed = max(0.02, HOME_DOCK_FORWARD_SPEED)
         self.home_dock_forward_timeout = max(5.0, HOME_DOCK_FORWARD_TIMEOUT)
-        self.home_dock_approach_retries = max(0, HOME_DOCK_APPROACH_RETRIES)
         self.home_dock_approach_timeout = HOME_DOCK_APPROACH_TIMEOUT
         self.home_dock_final_timeout = HOME_DOCK_FINAL_TIMEOUT
         self.home_dock_back_in_yaw_tolerance = HOME_DOCK_BACK_IN_YAW_TOLERANCE
@@ -2119,6 +2119,8 @@ class NavigationServer:
         logger.info("Subscribed to /map topic for static map reachability checking")
 
     def _setup_motion_state_subscriptions(self):
+        self.navigator.create_subscription(
+            String, '/navigation/motion_safety', self._motion_safety_callback, 10)
         self.navigator.create_subscription(Twist, '/cmd_vel', self._cmd_vel_callback, 10)
         self.navigator.create_subscription(String, '/alarm_state', self._alarm_state_callback, 10)
         self.navigator.create_subscription(
@@ -2146,6 +2148,20 @@ class NavigationServer:
                 10
             )
         logger.info("Subscribed to motion/action topics for robot state synthesis")
+
+    def _motion_safety_callback(self, msg):
+        try:
+            payload = json.loads(msg.data)
+            if (not isinstance(payload, dict) or not isinstance(payload.get('blocked'), bool) or
+                    not isinstance(payload.get('reason'), str) or
+                    not isinstance(payload.get('stamp'), (int, float)) or
+                    not math.isfinite(payload['stamp']) or
+                    not -0.05 <= time.time() - payload['stamp'] <= 1.0):
+                return
+            with self._scan_lock:
+                self._motion_safety_status = dict(payload, received=time.monotonic())
+        except (ValueError, TypeError):
+            return
 
     def _setup_scan_subscription(self):
         from rclpy.qos import qos_profile_sensor_data
@@ -5215,8 +5231,8 @@ class NavigationServer:
         data = request.get_json() or {}
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
-        if not isinstance(pose, dict):
-            return jsonify({'accepted': False, 'error': 'Invalid pose'}), 400
+        if not isinstance(pose, dict) or ('revisit' in pose and not isinstance(pose['revisit'], bool)):
+            return jsonify({'accepted': False, 'error': 'Invalid pose or revisit flag'}), 400
         
         task_context = {
             'task_id': data.get('task_id'),
@@ -5272,6 +5288,16 @@ class NavigationServer:
 
     def _handle_go_home(self):
         data = request.get_json() or {}
+        duration = data.get('max_duration_sec', 600.0)
+        if (isinstance(duration, bool) or not isinstance(duration, (int, float)) or
+                not math.isfinite(duration) or not 1.0 <= duration <= 600.0):
+            return jsonify({'error': 'max_duration_sec must be between 1 and 600'}), 400
+        expires = data.get('deadline_unix')
+        if expires is not None and (isinstance(expires, bool) or
+                not isinstance(expires, (int, float)) or not math.isfinite(expires)):
+            return jsonify({'error': 'deadline_unix must be finite'}), 400
+        request_deadline = time.monotonic() + min(
+            duration, max(0.0, expires - time.time()) if expires is not None else duration)
         replay = self.task_manager.request_replay(data, 'RETURN_HOME')
         if replay:
             return jsonify(replay[0]), replay[1]
@@ -5289,11 +5315,16 @@ class NavigationServer:
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
 
+        duration = min(duration, request_deadline - time.monotonic())
+        if duration <= 0:
+            return jsonify({'error_code': 'RETURN_HOME_TIMEOUT', 'error': 'Return-home budget expired'}), 409
+
         task_context = {
             'task_id': data.get('task_id'),
             'task_point_index': data.get('task_point_index'),
             'attempt_id': data.get('attempt_id'),
             'task_kind': 'RETURN_HOME',
+            'max_duration_sec': float(duration),
             'request_pose': dict(pose),
             'partial_failure': data.get('partial_failure'),
         }

@@ -44,48 +44,6 @@ Status BackUp::onRun(const std::shared_ptr<const BackUpAction::Goal> command)
   return Status::SUCCEEDED;
 }
 
-void BackUp::onConfigure()
-{
-  DriveOnHeading<nav2_msgs::action::BackUp>::onConfigure();
-
-  auto node = node_.lock();
-  ultrasonic_sub_ = node->create_subscription<std_msgs::msg::Int16MultiArray>(
-    "/ultrasonic_ranges",
-    rclcpp::SystemDefaultsQoS(),
-    std::bind(&BackUp::ultrasonicCallback, this, std::placeholders::_1));
-}
-
-Status BackUp::onCycleUpdate()
-{
-  {
-    std::lock_guard<std::mutex> lock(ultrasonic_mutex_);
-    if (latest_ultrasonic_ != nullptr && latest_ultrasonic_->data.size() >= 4) {
-      // Check rear sensors (indices 1, 2, 3 -> IDs 2, 3, 4)
-      int r1 = latest_ultrasonic_->data[1];
-      int r2 = latest_ultrasonic_->data[2];
-      int r3 = latest_ultrasonic_->data[3];
-      const int REAR_STOP_DISTANCE = 250; // mm
-      if ((1 < r1 && r1 < REAR_STOP_DISTANCE) || 
-          (1 < r2 && r2 < REAR_STOP_DISTANCE) ||
-          (1 < r3 && r3 < REAR_STOP_DISTANCE)) {
-        RCLCPP_WARN(
-          logger_,
-          "Rear obstacle too close! (Ultrasonic: %d, %d, %d mm). Stopping.", r1, r2, r3);
-        this->stopRobot();
-        return Status::FAILED;
-      }
-    }
-  }
-
-  return DriveOnHeading<nav2_msgs::action::BackUp>::onCycleUpdate();
-}
-
-void BackUp::ultrasonicCallback(const std_msgs::msg::Int16MultiArray::SharedPtr msg)
-{
-  std::lock_guard<std::mutex> lock(ultrasonic_mutex_);
-  latest_ultrasonic_ = msg;
-}
-
 }  // namespace nav2_behaviors
 
 #include "pluginlib/class_list_macros.hpp"

@@ -8,7 +8,8 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Bool, Int16MultiArray, String
+from std_msgs.msg import Bool, String
+from slam_control.motion_safety import rotation_scan_is_safe, scan_pose_sweep_is_safe
 
 
 class RotationSafetyFilter(Node):
@@ -27,9 +28,6 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('output_cmd_topic', 'cmd_vel')
         self.declare_parameter('scan_topic', '/scan')
         self.declare_parameter('docking_bypass_topic', '/docking_collision_bypass')
-        self.declare_parameter('ultrasonic_timeout', 0.5)
-        self.declare_parameter('front_ultrasonic_stop_m', 0.30)
-        self.declare_parameter('rear_ultrasonic_stop_m', 0.15)
         self.declare_parameter('use_depth_obstacles', False)
         self.declare_parameter('linear_epsilon', 0.012)
         self.declare_parameter('angular_epsilon', 0.03)
@@ -90,11 +88,6 @@ class RotationSafetyFilter(Node):
         self._docking_state_time = 0.0
         self._alarm_values = {key: -1 for key in
                               ('urgent_stop', 'front_collision', 'back_collision')}
-        self._ultrasonic = None
-        self._ultrasonic_time = 0.0
-        self.ultrasonic_timeout = float(self.get_parameter('ultrasonic_timeout').value)
-        self.front_ultrasonic_stop_m = float(self.get_parameter('front_ultrasonic_stop_m').value)
-        self.rear_ultrasonic_stop_m = float(self.get_parameter('rear_ultrasonic_stop_m').value)
         self._last_requested_cmd = Twist()
         self.use_depth_obstacles = bool(self.get_parameter('use_depth_obstacles').value)
         self._depth_status = None
@@ -107,13 +100,14 @@ class RotationSafetyFilter(Node):
         docking_bypass_topic = self.get_parameter('docking_bypass_topic').value
 
         self._pub = self.create_publisher(Twist, output_topic, 10)
+        self._status_pub = self.create_publisher(String, '/navigation/motion_safety', 10)
+        self._last_status = None
         self.create_subscription(Twist, raw_topic, self._raw_cmd_cb, 10)
         self.create_subscription(Twist, collision_topic, self._collision_cmd_cb, 10)
         self.create_subscription(LaserScan, scan_topic, self._scan_cb, qos_profile_sensor_data)
         self.create_subscription(Bool, docking_bypass_topic, self._docking_bypass_cb, 10)
         self.create_subscription(String, '/auto_dock/state', self._docking_state_cb, 10)
         self.create_subscription(String, '/alarm_state', self._alarm_cb, 10)
-        self.create_subscription(Int16MultiArray, '/ultrasonic_ranges', self._ultrasonic_cb, 10)
         self.create_subscription(String, '/depth_obstacle_filter/status', self._depth_status_cb, 10)
         self.create_timer(0.05, self._safety_watchdog)
 
@@ -149,6 +143,7 @@ class RotationSafetyFilter(Node):
         with self._lock:
             self._last_scan = msg
             self._last_scan_time = time.monotonic()
+            self._forward_safety_cache = None
 
     def _alarm_cb(self, msg):
         try:
@@ -161,12 +156,6 @@ class RotationSafetyFilter(Node):
                 # 分包中的未知字段不能解除已经触发的防撞或急停。
                 if value in (0, 1):
                     self._alarm_values[key] = value
-        self._safety_watchdog()
-
-    def _ultrasonic_cb(self, msg):
-        with self._lock:
-            self._ultrasonic = tuple(msg.data)
-            self._ultrasonic_time = time.monotonic()
         self._safety_watchdog()
 
     def _depth_status_cb(self, msg):
@@ -206,31 +195,28 @@ class RotationSafetyFilter(Node):
                 return 'docking velocity out of bounds'
             # 仅对桩阶段旁路近障碍；急停和防撞条已在所有出口之前检查。
             return ''
-        if (self._ultrasonic is None or len(self._ultrasonic) < 5 or
-                now - self._ultrasonic_time > self.ultrasonic_timeout):
-            return 'ultrasonic unavailable or stale'
-        if abs(cmd.linear.x) < 1e-6:
-            return ''
-        indices = (0, 4) if cmd.linear.x > 0 else (1, 2, 3)
-        ranges = [self._ultrasonic[i] / 1000.0 for i in indices
-                  if 1 < self._ultrasonic[i] < 32767]
-        threshold = (self.front_ultrasonic_stop_m if cmd.linear.x > 0
-                     else self.rear_ultrasonic_stop_m)
-        if not ranges:
-            # 现场会持续上报负量程；它不是障碍距离，也不能独立证明通路安全。
-            if (now - self._last_scan_time > self.scan_timeout or
-                    not self._scan_is_usable(self._last_scan)):
-                return 'ultrasonic ranges unknown and scan unavailable'
-        elif min(ranges) < threshold:
-            return 'ultrasonic obstacle'
+        if (self._last_scan is None or
+                not 0.0 <= now - self._last_scan_time <= self.scan_timeout or
+                not self._scan_is_usable(self._last_scan)):
+            return 'primary scan unavailable or stale'
+        if cmd.linear.x < 0.0:
+            # 普通倒退必须有后方扫掠观测；对桩仍使用上面限定的独立流程。
+            if not scan_pose_sweep_is_safe(
+                    self._last_scan, [(0.0, 0.0, 0.0),
+                    (cmd.linear.x * self.prediction_time, 0.0, cmd.angular.z * self.prediction_time)],
+                    **self._motion_geometry()):
+                return 'reverse sweep occupied or unobserved'
+        elif cmd.linear.x > 0.0 and not self._forward_sweep_is_safe(cmd):
+            return 'forward sweep occupied or unobserved'
         return ''
 
-    def _publish_safe(self, cmd):
+    def _publish_safe(self, cmd, status_reason=''):
         # 所有出口（包括对桩旁路、旋转放行）共用同一个最终停车判断。
         with self._lock:
             self._last_requested_cmd = cmd
             reason = self._hardware_stop_reason(cmd, time.monotonic())
         self._pub.publish(Twist() if reason else cmd)
+        self._report_motion_safety(reason or status_reason, cmd)
         if reason:
             self._log_throttled('_last_block_log', 'Final motion stop: %s' % reason)
 
@@ -240,6 +226,23 @@ class RotationSafetyFilter(Node):
         if reason:
             # 传感器更新或超时立即停车，不等待上游再发速度，也不经过平滑器。
             self._pub.publish(Twist())
+            self._report_motion_safety(reason, self._last_requested_cmd)
+
+    def _report_motion_safety(self, reason, cmd):
+        """仅报告状态变化及低频心跳，不在安全回调中规划或调整定位。"""
+        publisher = getattr(self, '_status_pub', None)
+        if publisher is None:
+            return
+        now = time.monotonic()
+        blocked = bool(reason)
+        state = (blocked, reason)
+        if state == self._last_status and now - getattr(self, '_status_time', 0.0) < 0.2:
+            return
+        self._last_status, self._status_time = state, now
+        msg = String()
+        msg.data = json.dumps({'stamp': time.time(), 'blocked': blocked, 'reason': reason,
+                               'requested_vx': cmd.linear.x, 'requested_wz': cmd.angular.z})
+        publisher.publish(msg)
 
     def _docking_bypass_cb(self, msg):
         with self._lock:
@@ -298,7 +301,9 @@ class RotationSafetyFilter(Node):
                 return
 
         if not self._should_consider_release(raw_cmd, collision_cmd):
-            self._publish_safe(collision_cmd)
+            stopped = (abs(raw_cmd.linear.x) > self.linear_epsilon and
+                       abs(collision_cmd.linear.x) <= self.blocked_linear_epsilon)
+            self._publish_safe(collision_cmd, 'collision_stop' if stopped else '')
             return
 
         if not self._depth_allows_override():
@@ -351,42 +356,45 @@ class RotationSafetyFilter(Node):
 
     def _scan_is_usable(self, scan):
         return (scan is not None and len(scan.ranges) >= 100 and
-                abs(scan.angle_increment) * (len(scan.ranges) - 1) >= 6.0 and
+                math.isfinite(scan.angle_min) and math.isfinite(scan.angle_increment) and
+                scan.angle_increment != 0.0 and
                 sum(math.isfinite(r) and max(scan.range_min, self.min_valid_range) < r <= scan.range_max
                     for r in scan.ranges) >= 100)
 
+    def _motion_geometry(self):
+        return dict(front=self.front, rear=self.rear, half_width=self.half_width,
+                    laser_x=self.laser_offset_x, laser_y=self.laser_offset_y,
+                    laser_yaw=math.atan2(self.laser_sin_yaw, self.laser_cos_yaw),
+                    flip_y=self.laser_flip_y)
+
+    def _forward_sweep_is_safe(self, cmd):
+        """按平滑后的实际速度检查前进圆弧，复用同一扫描与命令的结果。"""
+        scan = self._last_scan
+        key = (id(scan), cmd.linear.x, cmd.angular.z)
+        cached = getattr(self, '_forward_safety_cache', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        poses = []
+        for step in range(5):
+            elapsed = self.prediction_time * step / 4
+            angle = cmd.angular.z * elapsed
+            if abs(cmd.angular.z) < 1e-6:
+                x, y = cmd.linear.x * elapsed, 0.0
+            else:
+                radius = cmd.linear.x / cmd.angular.z
+                x, y = radius * math.sin(angle), radius * (1.0 - math.cos(angle))
+            poses.append((x, y, angle))
+        safe = scan_pose_sweep_is_safe(scan, poses, forward_only=True, **self._motion_geometry())
+        self._forward_safety_cache = (key, safe)
+        return safe
+
     def _rotation_sweep_is_safe(self, scan, angular_z):
-        if not self._scan_is_usable(scan):
-            return False
         total_angle = max(self.min_prediction_angle, abs(angular_z) * self.prediction_time)
-        steps = max(1, int(math.ceil(total_angle / self.angle_step)))
         direction = 1.0 if angular_z >= 0.0 else -1.0
-
-        angles = [direction * total_angle * i / steps for i in range(steps + 1)]
-        angle = float(scan.angle_min)
-        for r in scan.ranges:
-            if math.isfinite(r) and r > self.min_valid_range and scan.range_min <= r <= scan.range_max:
-                lx = r * math.cos(angle)
-                ly = r * math.sin(angle)
-                if self.laser_flip_y:
-                    ly = -ly
-                px = self.laser_offset_x + self.laser_cos_yaw * lx - self.laser_sin_yaw * ly
-                py = self.laser_offset_y + self.laser_sin_yaw * lx + self.laser_cos_yaw * ly
-                for theta in angles:
-                    if self._point_in_rotated_footprint(px, py, theta):
-                        return False
-            angle += float(scan.angle_increment)
-        return True
-
-    def _point_in_rotated_footprint(self, px, py, theta):
-        cos_t = math.cos(-theta)
-        sin_t = math.sin(-theta)
-        local_x = px * cos_t - py * sin_t
-        local_y = px * sin_t + py * cos_t
-        return self.rear <= local_x <= self.front and abs(local_y) <= self.half_width
+        return rotation_scan_is_safe(scan, direction * total_angle, **self._motion_geometry())
 
     def _publish_blocked(self, collision_cmd, reason):
-        self._publish_safe(collision_cmd)
+        self._publish_safe(collision_cmd, reason)
         self._log_throttled('_last_block_log', 'Kept collision stop for yaw: %s' % reason)
 
     def _log_throttled(self, attr, text):

@@ -108,20 +108,14 @@ def test_regular_navigation_controller_recovery_replans_before_spin():
         assert tree.find(".//BackUp") is None
 
 
-def test_go_home_uses_early_bidirectional_spin():
+def test_go_home_leaves_recovery_to_shared_task_layer():
     tree = ET.parse(BT_DIR / "go_home.xml")
-    recovery = tree.find(".//Sequence[@name='GoHomeControllerRecovery']")
-
-    assert recovery is not None
-    assert recovery.find("./BackUp") is None
-    spins = recovery.findall("./Fallback[@name='GoHomeEarlySmallSpin']/Spin")
-    assert [spin.attrib["spin_dist"] for spin in spins] == ["0.20", "-0.20"]
-    assert recovery.find(
-        "./ClearEntireCostmap[@name='ClearLocalCostmap-GoHomeAfterEarlySpin']"
-    ) is not None
-    wait = recovery.find("./Wait")
-    assert wait is not None
-    assert wait.attrib["wait_duration"] == "0.2"
+    assert tree.find('.//RecoveryNode') is None
+    assert tree.find('.//Spin') is None
+    assert tree.find('.//Wait') is None
+    assert tree.find('.//ClearEntireCostmap') is None
+    assert tree.find('.//SmoothPath') is not None
+    assert tree.find('.//FollowPath').attrib['controller_id'] == 'FollowPath'
 
 
 def test_packaged_navigation_bts_never_auto_backup():

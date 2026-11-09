@@ -112,6 +112,7 @@ NAV_STATE_QUERY_INTERVAL = 5
 NAVIGATION_POINT_MAX_ATTEMPTS = 3
 RETURN_HOME_MAX_ATTEMPTS = 3
 RETURN_HOME_MAX_DURATION_SEC = 15 * 60
+RETURN_HOME_CHANGE_CONFIRMATION = None
 ROBOT_STAY_TIME = 20
 UPLOAD_MAP_INFO_URL = "https://yanglao2025.woosiyuan.com/robot/uploadRobotMapInfo"
 JAVA_TASK_URL = "https://yanglao2025.woosiyuan.com/robot/setClientTask"
@@ -597,19 +598,29 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
         home_attempts = previous_mission.get('home_attempts', 0)
         if not isinstance(home_attempts, int) or home_attempts < 0:
             home_attempts = 0
-        deadline = home_started_at + RETURN_HOME_MAX_DURATION_SEC
+        # 持久化墙钟只用于跨进程计算剩余额度；本轮运行全部使用单调时钟。
+        remaining = max(0.0, min(RETURN_HOME_MAX_DURATION_SEC,
+            RETURN_HOME_MAX_DURATION_SEC - max(0.0, time.time() - home_started_at)))
+        deadline = time.monotonic() + remaining
         mission = {'map': json_file_name, 'home': home_pose, 'task_id': task_id,
                    'remaining': skipped_points or [], 'phase': 'RETURN_HOME',
-                   'home_started_at': home_started_at, 'home_attempts': home_attempts}
+                   'home_started_at': home_started_at, 'home_attempts': home_attempts,
+                   'home_rounds': previous_mission.get('home_rounds', 0)}
         dispatch_mission(mission)
         partial = ({'reason_code': 'PARTIAL_INSPECTION',
                     'reason': 'Uncompleted points: ' + ', '.join(skipped_points)}
                    if skipped_points else None)
         task_result = None
         canceled_attempt = None
-        while home_attempts < RETURN_HOME_MAX_ATTEMPTS and time.time() < deadline:
+        current = query_robot_nav_state() or {}
+        if current.get('state') == 'CHARGING' and current.get('charge_signal_active') is True:
+            if task_id:
+                update_task_state(task_id, TASK_STATUS_FAILED if partial else 2, partial)
+            dispatch_mission(clear=True)
+            return True
+        while home_attempts < RETURN_HOME_MAX_ATTEMPTS and time.monotonic() < deadline:
             if not wait_navigation_ready(
-                    cancel_event, max_wait_time=min(60, max(1, deadline - time.time()))):
+                    cancel_event, max_wait_time=min(60, max(1, deadline - time.monotonic()))):
                 break
             current = query_robot_nav_state() or {}
             if current.get('state') == 'CHARGING' and current.get('charge_signal_active') is True:
@@ -624,7 +635,9 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
             canceled_attempt = None
             payload = {'pose': home_pose, 'task_id': str(task_id) if task_id else None,
                        'attempt_id': attempt_id, 'task_kind': 'RETURN_HOME',
-                       'partial_failure': partial}
+                       'partial_failure': partial,
+                       'max_duration_sec': min(600.0, max(1.0, deadline - time.monotonic() - 5.0)),
+                       'deadline_unix': time.time() + max(0.0, deadline - time.monotonic() - 5.0)}
             response = submit_navigation_request(ROBOT_GO_HOME_URL, payload, cancel_event)
             if response.get('status') != 'success':
                 if response.get('error_code') == 'NAVIGATION_SERVICE_UNAVAILABLE':
@@ -634,7 +647,8 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                                'reason': response.get('error', 'Return-home request rejected.')}
             else:
                 task_result = wait_robot_arrive(
-                    attempt_id, max_wait_time=min(1200, max(1, deadline - time.time())))
+                    attempt_id, max_wait_time=min(
+                        payload['max_duration_sec'] + 3.0, max(1, deadline - time.monotonic())))
                 if task_result is None:
                     canceled_attempt = attempt_id
                     try:
@@ -659,25 +673,22 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                 break
         task_result = task_result or {'reason_code': 'NAVIGATION_HEALTH_UNAVAILABLE',
                                      'reason': 'Return home requires stopped motion and healthy navigation.'}
-        retryable = (
-            navigation_failure_recoverable(
-                {**task_result, 'status': task_result.get('status', 'FAILED')})
-            and home_attempts < RETURN_HOME_MAX_ATTEMPTS
-            and time.time() < deadline)
-        if not retryable and navigation_failure_recoverable(
-                {**task_result, 'status': task_result.get('status', 'FAILED')}):
-            task_result = {
-                'status': 'FAILED',
-                'reason_code': 'RETURN_HOME_RETRY_EXHAUSTED',
-                'reason': 'Return-home retry limit or total deadline was reached.',
-            }
+        retryable = (not cancel_event.is_set() and navigation_failure_recoverable(
+            {**task_result, 'status': task_result.get('status', 'FAILED')}))
+        exhausted = home_attempts >= RETURN_HOME_MAX_ATTEMPTS or time.monotonic() >= deadline
+        if retryable and exhausted:
+            # 不原地无限重发；保留任务，必须有稳定的环境变化才重新获得一轮预算。
+            mission['home_wait_signature'] = return_home_environment(query_robot_nav_state() or {})
+            mission['home_last_failure'] = task_result.get('reason_code')
         dispatch_mission({'map': json_file_name, 'home': home_pose, 'task_id': task_id,
                           'remaining': skipped_points or [],
                           'phase': 'WAITING_HOME' if retryable else 'PROTECTED',
                           'retry_after': time.time() + 30.0,
                           'canceled_attempt': canceled_attempt,
                           'home_started_at': home_started_at,
-                          'home_attempts': home_attempts})
+                          'home_attempts': home_attempts,
+                          **{key: value for key, value in mission.items()
+                             if key.startswith('home_')}})
         logger.warning('返航等待状态=%s，原因=%s；下一次运动仍须通过实时门控',
                        'WAITING_HOME' if retryable else 'PROTECTED', task_result.get('reason_code'))
         if task_id:
@@ -1145,6 +1156,12 @@ def navigation_failure_skippable(result):
         'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE', 'POINT_RETRY_EXHAUSTED'}
 
 
+def navigation_failure_revisitable(result):
+    """只有有效数据证明的持续障碍或无路才安排一次补访。"""
+    return result.get('status') == 'FAILED' and result.get('reason_code') in {
+        'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE'}
+
+
 def navigation_failure_waits_for_data(result):
     """系统暂时不可用时保留当前点，不把异常当成目标不可达。"""
     return result.get('status') == 'FAILED' and result.get('reason_code') in {
@@ -1212,8 +1229,26 @@ def dispatch_mission(value=None, clear=False):
         return json.loads(row[0]) if row else None
 
 
+def return_home_environment(state):
+    """仅使用新鲜观测和实际数据链状态，不用时间戳变化触发新一轮运动。"""
+    health = (state.get('navigation') or {}).get('health') or {}
+    signature = health.get('obstacle_signature')
+    age = health.get('scan_age_sec')
+    message_age = health.get('scan_message_age_sec')
+    if (not isinstance(signature, list) or len(signature) != 12 or
+            not all(isinstance(v, int) and -1 <= v <= 16 for v in signature) or
+            not isinstance(age, (int, float)) or not 0 <= age <= 1.0 or
+            not isinstance(message_age, (int, float)) or not -0.05 <= message_age <= 1.0):
+        return None
+    safety = health.get('motion_safety') or {}
+    return {'obstacles': list(signature),
+            'data_ready': (health.get('nav2_data') or {}).get('ready') is True,
+            'safety_reason': safety.get('reason', '')}
+
+
 def resume_interrupted_dispatch():
     """启动时已占住调度锁；核对遗留动作后提前回桩，避免重复执行业务动作。"""
+    global RETURN_HOME_CHANGE_CONFIRMATION
     try:
         mission = dispatch_mission()
         if not mission:
@@ -1254,6 +1289,31 @@ def resume_interrupted_dispatch():
             dispatch_mission(mission)
             logger.error('恢复任务保留保护状态，原因=%s', result.get('reason_code'))
             return
+        if ('home_wait_signature' in mission and not (
+                state.get('state') == 'CHARGING' and state.get('charge_signal_active') is True)):
+            state = query_robot_nav_state() or {}
+            continuation = (state.get('navigation') or {}).get('continuation') or {}
+            changed = return_home_environment(state)
+            if (continuation.get('ready') is not True or changed is None or
+                    changed == mission['home_wait_signature']):
+                RETURN_HOME_CHANGE_CONFIRMATION = None
+                mission['retry_after'] = time.time() + 30.0
+                dispatch_mission(mission)
+                return
+            confirmation = RETURN_HOME_CHANGE_CONFIRMATION
+            if (confirmation is None or confirmation[0] != mission.get('task_id') or
+                    confirmation[1] != changed):
+                RETURN_HOME_CHANGE_CONFIRMATION = (mission.get('task_id'), changed, time.monotonic())
+                mission['retry_after'] = time.time() + 3.0
+                dispatch_mission(mission)
+                return
+            if time.monotonic() - confirmation[2] < 3.0:
+                return
+            RETURN_HOME_CHANGE_CONFIRMATION = None
+            mission.pop('home_wait_signature', None)
+            mission.update(home_attempts=0, home_started_at=time.time(),
+                           home_rounds=mission.get('home_rounds', 0) + 1)
+            dispatch_mission(mission)
         logger.warning('恢复未完成任务的返航，核对旧动作且不重放点位动作')
         go_home_for_charging(mission['map'], task_id=mission.get('task_id'),
                              skipped_points=mission.get('remaining') or [],
@@ -1560,12 +1620,22 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
         #--------------随机拍照 end---------------
 
         skipped_points = []
+        pending_revisits = []
         work = list(enumerate(task_points, start=1))
-        while work:
+        revisiting = False
+        while work or (pending_revisits and not revisiting):
             if current_task_event.is_set():
                 if taskId:
                     update_task_state(taskId, 3)
                 return
+            if not work:
+                if return_home_requested.is_set():
+                    break
+                work = list(reversed(pending_revisits))
+                pending_revisits = []
+                revisiting = True
+                logger.info('原路线处理完毕，按原任务索引逆序补访: %s',
+                            [i for i, _ in work])
             idx, point = work.pop(0)
             # 🔴 检查是否被取消
             if current_task_event.is_set():
@@ -1575,8 +1645,9 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 return
 
             if return_home_requested.is_set():
-                skipped_points.append(point.get('pointName') or f'point_{idx}')
-                skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                if not revisiting:
+                    skipped_points.append(point.get('pointName') or f'point_{idx}')
+                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             logger.info(
@@ -1587,6 +1658,8 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 "theta": point.get("theta"),
                 "require_goal_yaw": point_requires_goal_yaw(point),
             }
+            if revisiting:
+                pose['revisit'] = True
             point_name = point.get("pointName") or f"point_{idx}"
             attempt_id = uuid.uuid4().hex
             nav_data = {
@@ -1601,7 +1674,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             dispatch_mission({'map': mission_map, 'home': mission_home, 'task_id': taskId,
                               'remaining': skipped_points + [p.get('pointName') or f'point_{i}'
                                   for i, p in [(idx, point)] + work],
-                              'phase': 'INSPECTION'})
+                              'phase': 'REVISIT' if revisiting else 'INSPECTION'})
             logger.info(f"📡 下发导航指令: {json.dumps(pose, indent=2)}")
 
             task_result = execute_navigation_point(nav_data, current_task_event)
@@ -1618,12 +1691,23 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                      task_result.get('reason_code') == 'RETURN_HOME_REQUESTED') and
                         wait_navigation_ready(current_task_event)):
                     acknowledge_navigation_result(attempt_id)
-                    skipped_points.append(point_name)
+                    if not revisiting:
+                        skipped_points.append(point_name)
                     if (should_skip_failed_point(point, task_result) and
                             not return_home_requested.is_set()):
-                        logger.warning('点位 %s 持续受阻，跳过该点并继续后续路线', point_name)
+                        if not revisiting and navigation_failure_revisitable(task_result):
+                            pending_revisits.append((idx, point))
+                        if revisiting:
+                            action = '保留未完成并继续补访'
+                        elif navigation_failure_revisitable(task_result):
+                            action = '先继续原路线，结束后逆序补访'
+                        else:
+                            action = '尝试次数已达上限，跳过该点并继续后续路线'
+                        logger.warning('点位 %s 持续受阻，%s', point_name, action)
                         continue
-                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                    if not revisiting:
+                        skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                    pending_revisits = []
                     logger.warning('停止剩余巡检并提前返航: %s', point_name)
                     break
                 mission = dispatch_mission()
@@ -1642,13 +1726,16 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 acknowledge_navigation_result(attempt_id)
                 return
 
+            if revisiting:
+                skipped_points.remove(point_name)
             if taskId and not update_task_state(taskId, 1, point=task_result):
                 logger.warning('点位 %s 云端进度上报失败，继续本地任务', point_name)
             acknowledge_navigation_result(attempt_id)
             if return_home_requested.is_set():
                 if point.get('exeAction'):
                     skipped_points.append(point_name)
-                skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                if not revisiting:
+                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             exe_actions = point.get("exeAction", [])

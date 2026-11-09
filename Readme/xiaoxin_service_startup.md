@@ -13,6 +13,8 @@
 
 包内脚本默认 `ROS_DOMAIN_ID=31`、HTTP 2333、rosbridge 9091/9092；环境变量可覆盖。地图、状态和日志默认分别在 `/var/lib/robot-xiaoxin/maps`、`/var/lib/robot-xiaoxin/state`、`/home/user/robot_log`。工作区的站点默认值在 `src/navigation/slam_control/config/robot_site.env.sh`，本地覆盖文件是 `robot_site.local.env.sh`。两套部署的路径不可混用。
 
+2026-11-09 的工作区部署已改为实体 `colcon build --merge-install` 安装，运行中的 `install/` 不允许符号链接或 `.egg-link`，Python模块、配置和动态库不依赖 `src/`、`build/`。旧安装和回滚材料仅保存在 `releases/rpp_front_20261109/before/`，不用于正常启动。详见[部署验收记录](../analysis/deploy_rpp_front_20261109/部署记录.md)。
+
 ## 包内启动顺序
 
 1. 等待 `/run/systemd/timesync/synchronized`，最多 30 秒；超时后继续启动。

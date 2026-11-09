@@ -1,48 +1,14 @@
-<!--
-  Go-home navigation should not use BackUp recovery.  The actual charger
-  back-in motion is handled only after the robot has reached and aligned to
-  tag_0, via the docking node.
--->
+<!-- 回桩与巡检共用任务层恢复和截止时间；本树仅规划、平滑和 RPP 跟踪。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode number_of_retries="2" name="GoHomeNavigateRecovery">
-      <PipelineSequence name="GoHomeNavigateWithReplanning">
-        <RateController hz="1.0">
-          <RecoveryNode number_of_retries="2" name="GoHomeComputePathToPose">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-            <Sequence name="GoHomePlannerRecovery">
-              <ClearEntireCostmap name="ClearGlobalCostmap-GoHomePlanner" service_name="global_costmap/clear_entirely_global_costmap"/>
-              <Wait wait_duration="0.2"/>
-            </Sequence>
-          </RecoveryNode>
-        </RateController>
-
-        <RecoveryNode number_of_retries="2" name="GoHomeFollowPath">
-          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
-          <Sequence name="GoHomeControllerRecovery">
-            <ClearEntireCostmap name="ClearLocalCostmap-GoHomeController" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-GoHomeController" service_name="global_costmap/clear_entirely_global_costmap"/>
-            <Fallback name="GoHomeEarlySmallSpin">
-              <Spin spin_dist="0.20"/>
-              <Spin spin_dist="-0.20"/>
-            </Fallback>
-            <ClearEntireCostmap name="ClearLocalCostmap-GoHomeAfterEarlySpin" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <Wait wait_duration="0.2"/>
-          </Sequence>
-        </RecoveryNode>
-      </PipelineSequence>
-
-      <ReactiveFallback name="GoHomeRecoveryFallback">
-        <GoalUpdated/>
-        <RoundRobin name="GoHomeRecoveryActions">
-          <Sequence name="GoHomeClearBothCostmaps">
-            <ClearEntireCostmap name="ClearLocalCostmap-GoHomeRecovery" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <ClearEntireCostmap name="ClearGlobalCostmap-GoHomeRecovery" service_name="global_costmap/clear_entirely_global_costmap"/>
-            <Wait wait_duration="0.5"/>
-          </Sequence>
-          <Wait wait_duration="0.8"/>
-        </RoundRobin>
-      </ReactiveFallback>
-    </RecoveryNode>
+    <PipelineSequence name="GoHomeNavigateWithReplanning">
+      <RateController hz="1.0">
+        <Sequence name="ComputeAndSmoothHomePath">
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+          <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother" max_smoothing_duration="0.4"/>
+        </Sequence>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
+    </PipelineSequence>
   </BehaviorTree>
 </root>
