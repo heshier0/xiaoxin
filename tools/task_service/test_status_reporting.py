@@ -197,7 +197,7 @@ def dispatch_harness(tmp_path, cloud_result='success', results=None, ack_ok=True
                  and node.name in {"dispatch_robot_tasks", "point_requires_goal_yaw",
                                    "should_skip_failed_point", "submit_navigation_request",
                                    "normalize_photo_interval", "navigation_failure_recoverable",
-                                   "execute_navigation_point", "_execute_navigation_point_once", "navigation_failure_waits_for_data", "navigation_failure_skippable", "navigation_failure_revisitable", "acknowledge_navigation_result", "dispatch_store", "dispatch_mission"}]
+                                   "execute_navigation_point", "_execute_navigation_point_once", "navigation_failure_waits_for_data", "navigation_failure_skippable", "acknowledge_navigation_result", "dispatch_store", "dispatch_mission"}]
     events = []
     photo_threads = []
     lock = threading.Lock()
@@ -543,7 +543,7 @@ def test_known_failures_are_optional_by_default_but_safety_stops_are_not():
     tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and
                  node.name in {'should_skip_failed_point', 'navigation_failure_recoverable',
-                               'navigation_failure_skippable', 'navigation_failure_revisitable'}]
+                               'navigation_failure_skippable'}]
     scope = {}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), 'exec'), scope)
     skip = scope['should_skip_failed_point']
@@ -552,10 +552,8 @@ def test_known_failures_are_optional_by_default_but_safety_stops_are_not():
         assert skip({}, result)
         assert skip({'allowSkip': True}, result)
         assert not skip({'allowSkip': False}, result)
-        assert scope['navigation_failure_revisitable'](result)
     exhausted = {'status': 'FAILED', 'reason_code': 'POINT_RETRY_EXHAUSTED'}
     assert skip({}, exhausted)
-    assert not scope['navigation_failure_revisitable'](exhausted)
     for code in ('EMERGENCY_STOP', 'UNRECOGNIZED_FAULT', 'NAV2_DATA_UNAVAILABLE', 'RECOVERY_EXHAUSTED', 'FINALIZE_NAVIGATION_FAILED', None):
         assert not skip({'allowSkip': True}, {'status': 'FAILED', 'reason_code': code})
     assert not skip({}, {'status': 'CANCELED', 'reason_code': 'TASK_CANCELED'})
@@ -1022,37 +1020,36 @@ def test_cancel_stops_dispatch_and_clears_checkpoint_before_network_request():
 
 
 
-def test_three_blocked_points_are_revisited_in_reverse_before_home(tmp_path):
+def test_three_blocked_points_are_skipped_without_returning_to_them(tmp_path):
     scope, events, _, _, points = dispatch_harness(tmp_path, results=[
         {'status': 'FAILED', 'reason_code': 'PERSISTENT_OBSTACLE'}] * 3)
     points.extend([{'pointName': 'tag_13', 'x': 3, 'y': 0, 'exeAction': []},
                    {'pointName': 'tag_14', 'x': 4, 'y': 0, 'exeAction': []}])
     scope['dispatch_robot_tasks'](points, 'task')
     assert [p['task_point_name'] for name, p in events if name == 'navigate'] == [
-        'tag_11', 'tag_12', 'tag_13', 'tag_14', 'tag_13', 'tag_12', 'tag_11']
-    assert [p['skipped_points'] for name, p in events if name == 'home'] == [[]]
+        'tag_11', 'tag_12', 'tag_13', 'tag_14']
+    assert [p['skipped_points'] for name, p in events if name == 'home'] == [
+        ['tag_11', 'tag_12', 'tag_13']]
 
 
-@pytest.mark.parametrize('revisit_succeeds', [True, False])
-def test_revisit_order_is_reverse_original_indices_and_runs_actions_once(tmp_path, revisit_succeeds):
-    failed = {'status': 'FAILED', 'reason_code': 'PERSISTENT_OBSTACLE'}
+@pytest.mark.parametrize('code', ['PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE'])
+def test_skipped_points_keep_original_route_order_and_only_reached_points_run_actions(tmp_path, code):
+    failed = {'status': 'FAILED', 'reason_code': code}
     success = {'status': 'SUCCEEDED'}
     scope, events, _, lock, _ = dispatch_harness(tmp_path, results=[
-        success, failed, failed, success,
-        success if revisit_succeeds else failed, success if revisit_succeeds else failed])
+        success, failed, failed, success])
     points = [{'pointName': f'tag{i}', 'x': i, 'y': 0, 'theta': 0,
                'exeAction': [{'action': 1, 'actionId': i}]} for i in range(1, 5)]
     scope['dispatch_robot_tasks'](points, 'task')
     requests = [p for name, p in events if name == 'navigate']
-    assert [p['task_point_index'] for p in requests] == [1, 2, 3, 4, 3, 2]
-    assert len({p['attempt_id'] for p in requests}) == 6
-    assert [p for name, p in events if name == 'photo'] == ([1, 4, 3, 2] if revisit_succeeds else [1, 4])
-    assert [p['skipped_points'] for name, p in events if name == 'home'] == (
-        [[]] if revisit_succeeds else [['tag2', 'tag3']])
+    assert [p['task_point_index'] for p in requests] == [1, 2, 3, 4]
+    assert len({p['attempt_id'] for p in requests}) == 4
+    assert [p for name, p in events if name == 'photo'] == [1, 4]
+    assert [p['skipped_points'] for name, p in events if name == 'home'] == [['tag2', 'tag3']]
     assert not lock.locked()
 
 
-def test_low_battery_after_original_route_does_not_start_revisits(tmp_path):
+def test_low_battery_after_route_returns_home_with_skipped_points(tmp_path):
     scope, events, _, _, points = dispatch_harness(tmp_path, results=[
         {'status': 'FAILED', 'reason_code': 'GOAL_UNREACHABLE'}, {'status': 'SUCCEEDED'}])
     original_photo = scope['take_and_upload_photo']
@@ -1067,7 +1064,7 @@ def test_low_battery_after_original_route_does_not_start_revisits(tmp_path):
     assert [p['skipped_points'] for name, p in events if name == 'home'] == [['tag_11']]
 
 
-def test_cancel_after_original_route_does_not_start_revisits_or_home(tmp_path):
+def test_cancel_after_route_does_not_return_home(tmp_path):
     scope, events, _, _, points = dispatch_harness(tmp_path, results=[
         {'status': 'FAILED', 'reason_code': 'GOAL_UNREACHABLE'}, {'status': 'SUCCEEDED'}])
     scope['take_and_upload_photo'] = lambda *args: scope['current_task_event'].set()
@@ -1150,26 +1147,22 @@ def test_startup_network_delay_preserves_background_return_then_recovers():
     assert scope['dispatch_mission']() is None
 
 
-@pytest.mark.parametrize('revisit_results,remaining,photos', [
-    ([False, False], ['tag3', 'tag4'], [1, 2]),
-    ([False, True], ['tag4'], [1, 2, 3]),
-    ([True, False], ['tag3'], [1, 2, 4]),
-])
-def test_unreachable_tail_revisits_use_precheck_and_then_return_home(
-        tmp_path, revisit_results, remaining, photos):
+@pytest.mark.parametrize('all_blocked', [False, True])
+def test_unreachable_tail_is_skipped_and_route_returns_home(tmp_path, all_blocked):
     success = {'status': 'SUCCEEDED'}
     no_path = {'status': 'FAILED', 'reason_code': 'GOAL_UNREACHABLE'}
     scope, events, _, lock, _ = dispatch_harness(tmp_path, results=[
-        success, success, no_path, no_path,
-        *[success if available else no_path for available in revisit_results]])
+        no_path if all_blocked else success, no_path if all_blocked else success,
+        no_path, no_path])
     points = [{'pointName': f'tag{i}', 'x': i, 'y': 0, 'theta': 0,
                'exeAction': [{'action': 1, 'actionId': i}]} for i in range(1, 5)]
     scope['dispatch_robot_tasks'](points, 'task')
     requests = [payload for name, payload in events if name == 'navigate']
-    assert [p['task_point_name'] for p in requests] == ['tag1', 'tag2', 'tag3', 'tag4', 'tag4', 'tag3']
-    assert [p['pose'].get('revisit', False) for p in requests] == [False] * 4 + [True, True]
-    assert [payload for name, payload in events if name == 'photo'] == photos
-    assert [p['skipped_points'] for name, p in events if name == 'home'] == [remaining]
+    assert [p['task_point_name'] for p in requests] == ['tag1', 'tag2', 'tag3', 'tag4']
+    assert all('revisit' not in p['pose'] for p in requests)
+    assert [payload for name, payload in events if name == 'photo'] == ([] if all_blocked else [1, 2])
+    assert [p['skipped_points'] for name, p in events if name == 'home'] == [
+        ['tag1', 'tag2', 'tag3', 'tag4'] if all_blocked else ['tag3', 'tag4']]
     assert not lock.locked()
 
 

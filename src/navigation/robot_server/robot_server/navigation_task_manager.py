@@ -314,29 +314,6 @@ class NavigationTaskManager:
                 nav_result = self.TaskResult.CANCELED
                 return
             server._start_bag_record(task_label=f"nav_{mode.lower()}")
-            if mode == 'SINGLE' and data.get('revisit') is True:
-                # 补访先验证新路径，不在同一位置对已确认无路的点重复整轮脱困。
-                deadline = time.monotonic() + 30.0
-                ready = self._wait_recovery_data_ready(deadline)
-                if ready != self.TaskResult.SUCCEEDED:
-                    nav_result = ready
-                    return
-                try:
-                    path_available = self._recovery_target_has_path(
-                        float(data['x']), float(data['y']), float(data.get('theta', 0.0)), deadline)
-                except TimeoutError as error:
-                    if self._navigation_failure is None:
-                        self._set_navigation_failure('NAV2_DATA_UNAVAILABLE', str(error))
-                    nav_result = (self.TaskResult.CANCELED if self._recovery_canceled()
-                                  else self.TaskResult.FAILED)
-                    return
-                if self._recovery_canceled():
-                    nav_result = self.TaskResult.CANCELED
-                    return
-                if not path_available:
-                    self._set_navigation_failure(
-                        'GOAL_UNREACHABLE', 'Revisit still has no path on healthy, refreshed navigation data.')
-                    return
             was_charging = (server._get_state() == self.RobotState.CHARGING)
             final_queue_goal = None
             final_queue_waypoint = None
@@ -1083,7 +1060,7 @@ class NavigationTaskManager:
                         if not path_available or (kind == 'obstacle' and self._recovery_obstacle_present()):
                             code = 'PERSISTENT_OBSTACLE' if path_available else 'GOAL_UNREACHABLE'
                             self._set_navigation_failure(code, 'Target remains blocked with healthy navigation data.')
-                            self._recovery_event(5, 'waiting_revisit', code)
+                            self._recovery_event(5, 'target_unreachable', code)
                             return self.TaskResult.FAILED
                         blocked_attempts, blocked_since = 0, None
                         self._recovery_event(0, 'obstacle_cleared', 'retry_current_target')

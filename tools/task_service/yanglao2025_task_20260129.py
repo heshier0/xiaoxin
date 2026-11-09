@@ -1145,12 +1145,6 @@ def navigation_failure_skippable(result):
         'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE', 'POINT_RETRY_EXHAUSTED'}
 
 
-def navigation_failure_revisitable(result):
-    """只有有效数据证明的持续障碍或无路才安排一次补访。"""
-    return result.get('status') == 'FAILED' and result.get('reason_code') in {
-        'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE'}
-
-
 def navigation_failure_waits_for_data(result):
     """系统暂时不可用时保留当前点，不把异常当成目标不可达。"""
     return result.get('status') == 'FAILED' and result.get('reason_code') in {
@@ -1566,22 +1560,12 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
         #--------------随机拍照 end---------------
 
         skipped_points = []
-        pending_revisits = []
         work = list(enumerate(task_points, start=1))
-        revisiting = False
-        while work or (pending_revisits and not revisiting):
+        while work:
             if current_task_event.is_set():
                 if taskId:
                     update_task_state(taskId, 3)
                 return
-            if not work:
-                if return_home_requested.is_set():
-                    break
-                work = list(reversed(pending_revisits))
-                pending_revisits = []
-                revisiting = True
-                logger.info('原路线处理完毕，按原任务索引逆序补访: %s',
-                            [i for i, _ in work])
             idx, point = work.pop(0)
             # 🔴 检查是否被取消
             if current_task_event.is_set():
@@ -1591,9 +1575,8 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 return
 
             if return_home_requested.is_set():
-                if not revisiting:
-                    skipped_points.append(point.get('pointName') or f'point_{idx}')
-                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                skipped_points.append(point.get('pointName') or f'point_{idx}')
+                skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             logger.info(
@@ -1604,8 +1587,6 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 "theta": point.get("theta"),
                 "require_goal_yaw": point_requires_goal_yaw(point),
             }
-            if revisiting:
-                pose['revisit'] = True
             point_name = point.get("pointName") or f"point_{idx}"
             attempt_id = uuid.uuid4().hex
             nav_data = {
@@ -1620,7 +1601,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             dispatch_mission({'map': mission_map, 'home': mission_home, 'task_id': taskId,
                               'remaining': skipped_points + [p.get('pointName') or f'point_{i}'
                                   for i, p in [(idx, point)] + work],
-                              'phase': 'REVISIT' if revisiting else 'INSPECTION'})
+                              'phase': 'INSPECTION'})
             logger.info(f"📡 下发导航指令: {json.dumps(pose, indent=2)}")
 
             task_result = execute_navigation_point(nav_data, current_task_event)
@@ -1637,23 +1618,12 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                      task_result.get('reason_code') == 'RETURN_HOME_REQUESTED') and
                         wait_navigation_ready(current_task_event)):
                     acknowledge_navigation_result(attempt_id)
-                    if not revisiting:
-                        skipped_points.append(point_name)
+                    skipped_points.append(point_name)
                     if (should_skip_failed_point(point, task_result) and
                             not return_home_requested.is_set()):
-                        if not revisiting and navigation_failure_revisitable(task_result):
-                            pending_revisits.append((idx, point))
-                        if revisiting:
-                            action = '保留未完成并继续补访'
-                        elif navigation_failure_revisitable(task_result):
-                            action = '先继续原路线，结束后逆序补访'
-                        else:
-                            action = '尝试次数已达上限，跳过该点并继续后续路线'
-                        logger.warning('点位 %s 持续受阻，%s', point_name, action)
+                        logger.warning('点位 %s 持续受阻，跳过该点并继续后续路线', point_name)
                         continue
-                    if not revisiting:
-                        skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
-                    pending_revisits = []
+                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                     logger.warning('停止剩余巡检并提前返航: %s', point_name)
                     break
                 mission = dispatch_mission()
@@ -1672,16 +1642,13 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 acknowledge_navigation_result(attempt_id)
                 return
 
-            if revisiting:
-                skipped_points.remove(point_name)
             if taskId and not update_task_state(taskId, 1, point=task_result):
                 logger.warning('点位 %s 云端进度上报失败，继续本地任务', point_name)
             acknowledge_navigation_result(attempt_id)
             if return_home_requested.is_set():
                 if point.get('exeAction'):
                     skipped_points.append(point_name)
-                if not revisiting:
-                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             exe_actions = point.get("exeAction", [])

@@ -5215,8 +5215,8 @@ class NavigationServer:
         data = request.get_json() or {}
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
-        if not isinstance(pose, dict) or ('revisit' in pose and not isinstance(pose['revisit'], bool)):
-            return jsonify({'accepted': False, 'error': 'Invalid pose or revisit flag'}), 400
+        if not isinstance(pose, dict):
+            return jsonify({'accepted': False, 'error': 'Invalid pose'}), 400
         
         task_context = {
             'task_id': data.get('task_id'),

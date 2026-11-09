@@ -2571,7 +2571,7 @@ def test_recovery_levels_finish_in_degraded_wait_with_no_path(monkeypatch):
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.FAILED
     assert events == ['clear'] * 4
     assert manager.navigator.goals == []
-    assert manager.recovery_snapshot()['state'] == 'waiting_revisit'
+    assert manager.recovery_snapshot()['state'] == 'target_unreachable'
     assert manager._navigation_failure[0] == 'GOAL_UNREACHABLE'
 
 
@@ -3413,78 +3413,12 @@ def test_map_health_must_be_checked_after_planning_result(monkeypatch):
     assert manager._navigation_failure[0] in {'NAV2_DATA_UNAVAILABLE', 'NAVIGATION_HEALTH_UNAVAILABLE'}
 
 
-def test_revisit_without_new_path_does_not_depart_or_start_full_recovery(monkeypatch):
-    manager = make_manager((2, 0, 0))
-    events = []
-    monkeypatch.setattr(manager, '_wait_recovery_data_ready',
-                        lambda deadline: events.append('health') or TaskResult.SUCCEEDED)
-    monkeypatch.setattr(manager, '_recovery_target_has_path',
-                        lambda *args: events.append('path') or False)
-    manager.server._ensure_undocked = lambda: events.append('departure') or True
-    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
-                        lambda *args: pytest.fail('无路补访不能重复完整恢复'))
-    manager.run_navigation_task('SINGLE', {'x': 4, 'y': 0, 'revisit': True})
-    assert events == ['health', 'path']
-    assert manager.navigator.goals == []
-    assert manager.server.finished[-1] == (TaskResult.FAILED, 'SINGLE')
-    assert manager.get_task_result()['reason_code'] == 'GOAL_UNREACHABLE'
-
-
-def test_revisit_with_new_path_continues_navigation(monkeypatch):
-    manager = make_manager((2, 0, 0))
-    manager.server.layered_recovery_enabled = True
-    events = []
-    monkeypatch.setattr(manager, '_wait_recovery_data_ready',
-                        lambda deadline: events.append('health') or TaskResult.SUCCEEDED)
-    monkeypatch.setattr(manager, '_recovery_target_has_path',
-                        lambda *args: events.append('path') or True)
-    manager.server._ensure_undocked = lambda: events.append('departure') or True
-    monkeypatch.setattr(manager, '_wait_navigation_with_recovery',
-                        lambda *args: events.append('navigate') or TaskResult.FAILED)
-    manager.run_navigation_task('SINGLE', {'x': 4, 'y': 0, 'revisit': True})
-    assert events == ['health', 'path', 'departure', 'navigate']
-    assert len(manager.navigator.goals) == 1
-    assert (manager.get_task_result() or {}).get('reason_code') != 'GOAL_UNREACHABLE'
-
-
-@pytest.mark.parametrize('failure', ['health', 'planner_timeout', 'cancel'])
-def test_revisit_system_failure_and_cancel_are_never_no_path(monkeypatch, failure):
-    manager = make_manager((2, 0, 0))
-    events = []
-
-    def health(deadline):
-        if failure == 'health':
-            manager._set_navigation_failure('NAV2_DATA_UNAVAILABLE', 'consumer unavailable')
-            return TaskResult.FAILED
-        return TaskResult.SUCCEEDED
-
-    def path(*args):
-        events.append('path')
-        if failure == 'planner_timeout':
-            raise TimeoutError('planner did not respond')
-        manager._cancel_requested.set()
-        return False
-
-    monkeypatch.setattr(manager, '_wait_recovery_data_ready', health)
-    monkeypatch.setattr(manager, '_recovery_target_has_path', path)
-    manager.server._ensure_undocked = lambda: pytest.fail('预检失败不能开始离桩')
-    manager.run_navigation_task('SINGLE', {'x': 4, 'y': 0, 'revisit': True})
-    assert manager.navigator.goals == []
-    result = manager.get_task_result()
-    if failure == 'cancel':
-        assert result['status'] == 'CANCELED'
-    else:
-        assert result['reason_code'] == 'NAV2_DATA_UNAVAILABLE'
-    assert result.get('reason_code') != 'GOAL_UNREACHABLE'
-    assert events == ([] if failure == 'health' else ['path'])
-
-
-@pytest.mark.parametrize('value', ['true', 1, None, {}])
-def test_http_revisit_flag_requires_boolean(value):
+@pytest.mark.parametrize('value', ['invalid', 1, [1]])
+def test_http_navigation_pose_requires_dictionary(value):
     from flask import Flask, request, jsonify
 
     manager = make_manager((0, 0, 0))
-    manager.start_single = lambda *args: pytest.fail('无效标记不能下发导航')
+    manager.start_single = lambda *args: pytest.fail('无效点位不能下发导航')
     server = types.SimpleNamespace(
         task_manager=manager, _navigation_request_allowed=lambda: True,
         _depth_required_navigation_error=lambda: None,
@@ -3492,15 +3426,15 @@ def test_http_revisit_flag_requires_boolean(value):
     handler = load_http_server_method('_handle_navigate_to_pose', request=request, jsonify=jsonify)
     app = Flask(__name__)
     with app.test_request_context('/navigate', method='POST', json={
-            'pose': {'x': 4, 'y': 0, 'revisit': value}}):
+            'pose': value}):
         response, status = handler(server)
         assert status == 400 and response.json['accepted'] is False
 
 
-def test_revisit_flag_is_part_of_attempt_identity():
+def test_navigation_pose_is_part_of_attempt_identity():
     manager = make_manager((0, 0, 0))
-    payload = {'task_id': 'task', 'attempt_id': 'revisit', 'pose': {'x': 4, 'y': 0, 'revisit': True}}
+    payload = {'task_id': 'task', 'attempt_id': 'attempt', 'pose': {'x': 4, 'y': 0}}
     assert manager._claim_task({**payload, 'request_pose': payload['pose'], 'task_kind': 'NAVIGATION'})
     assert manager.request_replay(payload, 'NAVIGATION')[1] == 200
-    changed = {**payload, 'pose': {'x': 4, 'y': 0}}
+    changed = {**payload, 'pose': {'x': 5, 'y': 0}}
     assert manager.request_replay(changed, 'NAVIGATION')[0]['error_code'] == 'ATTEMPT_CONFLICT'
