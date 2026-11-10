@@ -39,6 +39,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSHistoryPolicy
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy
 from tf2_ros import TransformListener, Buffer
+from robot_server.navigation_errors import PoseUnavailableError
 
 
 class TaskResult(Enum):
@@ -62,6 +63,8 @@ class BasicNavigator(Node):
         self._operation_local = threading.local()
         self._pending_goal_lock = threading.Lock()
         self._pending_goal_responses = []
+        self._motion_goal_lock = threading.Lock()
+        self._motion_tasks = {}
 
         self.initial_pose_received = False
         self.nav_through_poses_client = ActionClient(self,
@@ -146,6 +149,55 @@ class BasicNavigator(Node):
             if timeout_sec is not None and (time.monotonic() - start_time) >= timeout_sec:
                 self.error(f"Timed out waiting for '{action_name}' action server after {timeout_sec:.1f}s")
                 return False
+    def _goal_response(self, client, goal, action_name, timeout_sec=8.0, feedback=False):
+        """所有动作响应都有时限；迟到目标仍纳入取消与终态确认。"""
+        future = (client.send_goal_async(goal, self._feedbackCallback) if feedback
+                  else client.send_goal_async(goal))
+        if not self._wait_for_future(future, timeout_sec=timeout_sec):
+            with self._pending_goal_lock:
+                self._pending_goal_responses.append([future, None])
+            future.add_done_callback(self._cancel_late_goal)
+            raise TimeoutError(action_name + ' goal response timed out')
+        handle = future.result()
+        return handle if handle is not None and handle.accepted else None
+
+    def _start_motion(self, client, goal, action_name, timeout_sec=8.0):
+        """每个动作保留自己的句柄；旧动作未终止时禁止覆盖控制权。"""
+        with self._motion_goal_lock:
+            if not self.isTaskComplete():
+                raise RuntimeError('Previous motion has not reached a terminal state')
+            if not self._wait_for_action_server(client, action_name, timeout_sec):
+                return False
+            handle = self._goal_response(client, goal, action_name, timeout_sec, feedback=True)
+            if handle is None:
+                return False
+            result = handle.get_result_async()
+            self._motion_tasks[action_name] = (handle, result)
+            # 对外查询仍表示当前运动；规划和平滑动作不再覆盖这些字段。
+            self.goal_handle, self.result_future = handle, result
+            self.feedback = None
+            self.status = TaskResult.UNKNOWN
+            return True
+
+    def _action_result(self, client, goal, action_name, timeout_sec):
+        """只读规划动作使用局部句柄，不改变正在跟踪的运动结果。"""
+        if not self._wait_for_action_server(client, action_name, timeout_sec=2.0):
+            raise TimeoutError(action_name + ' server unavailable')
+        handle = self._goal_response(client, goal, action_name, timeout_sec=2.0)
+        if handle is None:
+            return None
+        result = handle.get_result_async()
+        if not self._wait_for_future(result, timeout_sec=timeout_sec):
+            # 即使规划响应超时，也先确认旧目标结束再允许下一次运动。
+            with self._pending_goal_lock:
+                self._pending_goal_responses.append([None, result])
+            handle.cancel_goal_async()
+            raise TimeoutError(action_name + ' result timed out')
+        response = result.result()
+        if response is None or response.status != GoalStatus.STATUS_SUCCEEDED:
+            return None
+        return response.result
+
     def _cancel_late_goal(self, future):
         """只取消迟到响应对应的目标，不影响后来启动的任务。"""
         try:
@@ -231,8 +283,8 @@ class BasicNavigator(Node):
     # TODO 从/odom获取数据
 
     def getCurrentPose(self):
-        # 获取base_link相对于map的变换
-        if self.tf_buffer.can_transform('map', 'base_link', rclpy.time.Time()):
+        # 查询失败必须显式上报，地图原点是合法车位，不能用作失败哨兵。
+        try:
             transform = self.tf_buffer.lookup_transform('map', 'base_link', rclpy.time.Time(), timeout=rclpy.duration.Duration(seconds=0.1))
             
             x = transform.transform.translation.x
@@ -246,36 +298,17 @@ class BasicNavigator(Node):
             
             # 计算yaw角 (from quaternion)
             yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
-        else :
-            self.get_logger().warn("Cannot transform from 'map' to 'base_link'")
-            x, y, yaw = 0.0, 0.0, 0.0  # 默认值或其他处理方式
+            if not all(math.isfinite(v) for v in (x, y, yaw)):
+                raise ValueError('nonfinite map pose')
+        except Exception as error:
+            raise PoseUnavailableError('map->base_link pose unavailable') from error
         return x,y,yaw
 
     def goThroughPoses(self, poses, behavior_tree=''):
-        """Send a `NavThroughPoses` action request."""
-        if not self._wait_for_action_server(
-            self.nav_through_poses_client, 'NavigateThroughPoses', timeout_sec=8.0
-        ):
-            return False
+        goal = NavigateThroughPoses.Goal()
+        goal.poses, goal.behavior_tree = poses, behavior_tree
+        return self._start_motion(self.nav_through_poses_client, goal, 'NavigateThroughPoses')
 
-        goal_msg = NavigateThroughPoses.Goal()
-        goal_msg.poses = poses
-        goal_msg.behavior_tree = behavior_tree
-
-        self.info(f'Navigating with {len(goal_msg.poses)} goals....')
-        send_goal_future = self.nav_through_poses_client.send_goal_async(goal_msg,
-                                                                         self._feedbackCallback)
-        self._wait_for_future(send_goal_future)
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error(f'Goal with {len(poses)} poses was rejected!')
-            return False
-
-        self.result_future = self.goal_handle.get_result_async()
-        return True
-    
-    # 新增方法, 直接提供x,y,yaw导航
     def goToPoseByPoint(self, x, y, yaw, behavior_tree=''):
         pose = PoseStamped()
         pose.header.frame_id = 'map'
@@ -321,165 +354,51 @@ class BasicNavigator(Node):
         return self.goThroughPoses(poses)
 
     def goToPose(self, pose, behavior_tree=''):
-        """Send a `NavToPose` action request."""
-        if not self._wait_for_action_server(
-            self.nav_to_pose_client, 'NavigateToPose', timeout_sec=8.0
-        ):
-            return False
-
-        goal_msg = NavigateToPose.Goal()
-        goal_msg.pose = pose
-        goal_msg.behavior_tree = behavior_tree
+        goal = NavigateToPose.Goal()
+        goal.pose, goal.behavior_tree = pose, behavior_tree
         self.goal_pub.publish(pose)
-        self.info('Navigating to goal: ' + str(pose.pose.position.x) + ' ' +
-                  str(pose.pose.position.y) + '...')
-        send_goal_future = self.nav_to_pose_client.send_goal_async(goal_msg,
-                                                                   self._feedbackCallback)
-        if not self._wait_for_future(send_goal_future, timeout_sec=8.0):
-            self.error('Timed out waiting for NavigateToPose goal response.')
-
-            with self._pending_goal_lock:
-                self._pending_goal_responses.append([send_goal_future, None])
-            send_goal_future.add_done_callback(self._cancel_late_goal)
-            return False
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Goal to ' + str(pose.pose.position.x) + ' ' +
-                       str(pose.pose.position.y) + ' was rejected!')
-            return False
-
-        self.result_future = self.goal_handle.get_result_async()
-        return True
+        return self._start_motion(self.nav_to_pose_client, goal, 'NavigateToPose')
 
     def followWaypoints(self, poses):
-        """Send a `FollowWaypoints` action request."""
-        self.debug("Waiting for 'FollowWaypoints' action server")
-        while not self.follow_waypoints_client.wait_for_server(timeout_sec=1.0):
-            self.info("'FollowWaypoints' action server not available, waiting...")
-
-        goal_msg = FollowWaypoints.Goal()
-        goal_msg.poses = poses
-
-        self.info(f'Following {len(goal_msg.poses)} goals....')
-        send_goal_future = self.follow_waypoints_client.send_goal_async(goal_msg,
-                                                                        self._feedbackCallback)
-        self._wait_for_future(send_goal_future)
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error(f'Following {len(poses)} waypoints request was rejected!')
-            return False
-
-        self.result_future = self.goal_handle.get_result_async()
-        return True
+        goal = FollowWaypoints.Goal()
+        goal.poses = poses
+        return self._start_motion(self.follow_waypoints_client, goal, 'FollowWaypoints')
 
     def spin(self, spin_dist=1.57, time_allowance=10):
-        self.debug("Waiting for 'Spin' action server")
-        if not self._wait_for_action_server(self.spin_client, 'Spin', timeout_sec=2.0):
-            return False
-        goal_msg = Spin.Goal()
-        goal_msg.target_yaw = spin_dist
-        goal_msg.time_allowance = Duration(sec=time_allowance)
-
-        self.info(f'Spinning to angle {goal_msg.target_yaw}....')
-        send_goal_future = self.spin_client.send_goal_async(goal_msg, self._feedbackCallback)
-        if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
-            # 超时后的迟到响应仍须取消，避免任务已经退出后开始旋转。
-            with self._pending_goal_lock:
-                self._pending_goal_responses.append([send_goal_future, None])
-            send_goal_future.add_done_callback(self._cancel_late_goal)
-            return False
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Spin request was rejected!')
-            return False
-
-        self.result_future = self.goal_handle.get_result_async()
-        return True
+        goal = Spin.Goal()
+        goal.target_yaw = spin_dist
+        goal.time_allowance = Duration(sec=time_allowance)
+        return self._start_motion(self.spin_client, goal, 'Spin', timeout_sec=2.0)
 
     def backup(self, backup_dist=0.15, backup_speed=0.025, time_allowance=10):
-        self.debug("Waiting for 'Backup' action server")
-        while not self.backup_client.wait_for_server(timeout_sec=1.0):
-            self.info("'Backup' action server not available, waiting...")
-        goal_msg = BackUp.Goal()
-        goal_msg.target = Point(x=float(backup_dist))
-        goal_msg.speed = backup_speed
-        goal_msg.time_allowance = Duration(sec=time_allowance)
-
-        self.info(f'Backing up {goal_msg.target.x} m at {goal_msg.speed} m/s....')
-        send_goal_future = self.backup_client.send_goal_async(goal_msg, self._feedbackCallback)
-        self._wait_for_future(send_goal_future)
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Backup request was rejected!')
-            return False
-
-        self.result_future = self.goal_handle.get_result_async()
-        return True
+        goal = BackUp.Goal()
+        goal.target = Point(x=float(backup_dist))
+        goal.speed = backup_speed
+        goal.time_allowance = Duration(sec=time_allowance)
+        return self._start_motion(self.backup_client, goal, 'BackUp')
 
     def assistedTeleop(self, time_allowance=30):
-        self.debug("Wainting for 'assisted_teleop' action server")
-        while not self.assisted_teleop_client.wait_for_server(timeout_sec=1.0):
-            self.info("'assisted_teleop' action server not available, waiting...")
-        goal_msg = AssistedTeleop.Goal()
-        goal_msg.time_allowance = Duration(sec=time_allowance)
-
-        self.info("Running 'assisted_teleop'....")
-        send_goal_future = \
-            self.assisted_teleop_client.send_goal_async(goal_msg, self._feedbackCallback)
-        self._wait_for_future(send_goal_future)
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Assisted Teleop request was rejected!')
-            return False
-
-        self.result_future = self.goal_handle.get_result_async()
-        return True
+        goal = AssistedTeleop.Goal()
+        goal.time_allowance = Duration(sec=time_allowance)
+        return self._start_motion(self.assisted_teleop_client, goal, 'AssistedTeleop')
 
     def followPath(self, path, controller_id='', goal_checker_id=''):
-        """Send a `FollowPath` action request."""
-        self.debug("Waiting for 'FollowPath' action server")
-        if not self._wait_for_action_server(self.follow_path_client, 'FollowPath', timeout_sec=2.0):
-            return False
-
-        goal_msg = FollowPath.Goal()
-        goal_msg.path = path
-        goal_msg.controller_id = controller_id
-        goal_msg.goal_checker_id = goal_checker_id
-
-        self.info('Executing path...')
-        send_goal_future = self.follow_path_client.send_goal_async(goal_msg,
-                                                                   self._feedbackCallback)
-        if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
-            with self._pending_goal_lock:
-                self._pending_goal_responses.append([send_goal_future, None])
-            send_goal_future.add_done_callback(self._cancel_late_goal)
-            raise TimeoutError('FollowPath goal response timed out')
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Follow path was rejected!')
-            return False
-
-        self.result_future = self.goal_handle.get_result_async()
-        return True
+        goal = FollowPath.Goal()
+        goal.path = path
+        goal.controller_id, goal.goal_checker_id = controller_id, goal_checker_id
+        return self._start_motion(self.follow_path_client, goal, 'FollowPath', timeout_sec=2.0)
 
     def cancelTask(self):
-        """Cancel pending task request of any type."""
-        self.info('Canceling current task.')
-        if self.result_future:
-            future = self.goal_handle.cancel_goal_async()
-            # 收尾不受已经耗尽的运动预算影响，保留有限取消响应时间。
-            end = time.monotonic() + 2.0
-            while not future.done() and time.monotonic() < end:
-                time.sleep(0.01)
-            if not future.done():
-                self.warn('Timed out waiting for task cancellation response.')
-        return
+        """取消各运动自己的目标；终态由 isTaskComplete 继续确认。"""
+        tasks = list(self._motion_tasks.values())
+        for handle, result in tasks:
+            if not result.done():
+                future = handle.cancel_goal_async()
+                end = time.monotonic() + 2.0
+                while not future.done() and time.monotonic() < end:
+                    time.sleep(0.01)
+                if not future.done():
+                    self.warn('Timed out waiting for task cancellation response.')
 
     def isTaskComplete(self):
         """Check if the task request of any type is complete yet."""
@@ -493,6 +412,9 @@ class BasicNavigator(Node):
                 except Exception:
                     return False
                 self._pending_goal_responses.remove(pending)
+        for _, result in getattr(self, '_motion_tasks', {}).values():
+            if not result.done() or result.result() is None:
+                return False
         if not self.result_future:
             # task was cancelled or completed
             return True
@@ -529,45 +451,11 @@ class BasicNavigator(Node):
         return self._waitForNodeToActivate(navigator, timeout)
 
     def _getPathImpl(self, start, goal, planner_id='', use_start=False):
-        """
-        Send a `ComputePathToPose` action request.
-
-        Internal implementation to get the full result, not just the path.
-        """
-        self.debug("Waiting for 'ComputePathToPose' action server")
-        if not self._wait_for_action_server(
-                self.compute_path_to_pose_client, 'ComputePathToPose', timeout_sec=2.0):
-            raise TimeoutError('ComputePathToPose server unavailable')
-
-        goal_msg = ComputePathToPose.Goal()
-        goal_msg.start = start
-        goal_msg.goal = goal
-        goal_msg.planner_id = planner_id
-        goal_msg.use_start = use_start
-
-        self.info('Getting path...')
-        send_goal_future = self.compute_path_to_pose_client.send_goal_async(goal_msg)
-        if not self._wait_for_future(send_goal_future, timeout_sec=2.0):
-            with self._pending_goal_lock:
-                self._pending_goal_responses.append([send_goal_future, None])
-            send_goal_future.add_done_callback(self._cancel_late_goal)
-            raise TimeoutError('ComputePathToPose goal response timed out')
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Get path was rejected!')
-            return None
-
-        self.result_future = self.goal_handle.get_result_async()
-        if not self._wait_for_future(self.result_future, timeout_sec=3.0):
-            self.cancelTask()
-            raise TimeoutError('ComputePathToPose result timed out')
-        self.status = self.result_future.result().status
-        if self.status != GoalStatus.STATUS_SUCCEEDED:
-            self.warn(f'Getting path failed with status code: {self.status}')
-            return None
-
-        return self.result_future.result().result
+        request = ComputePathToPose.Goal()
+        request.start, request.goal = start, goal
+        request.planner_id, request.use_start = planner_id, use_start
+        return self._action_result(
+            self.compute_path_to_pose_client, request, 'ComputePathToPose', 3.0)
 
     def getPath(self, start, goal, planner_id='', use_start=False):
         """Send a `ComputePathToPose` action request."""
@@ -578,68 +466,21 @@ class BasicNavigator(Node):
             return rtn.path
 
     def getPathThroughPoses(self, start, goals, planner_id='', use_start=False):
-        """Send a `ComputePathThroughPoses` action request."""
-        self.debug("Waiting for 'ComputePathThroughPoses' action server")
-        while not self.compute_path_through_poses_client.wait_for_server(timeout_sec=1.0):
-            self.info("'ComputePathThroughPoses' action server not available, waiting...")
-
-        goal_msg = ComputePathThroughPoses.Goal()
-        goal_msg.start = start
-        goal_msg.goals = goals
-        goal_msg.planner_id = planner_id
-        goal_msg.use_start = use_start
-
-        self.info('Getting path...')
-        send_goal_future = self.compute_path_through_poses_client.send_goal_async(goal_msg)
-        self._wait_for_future(send_goal_future)
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Get path was rejected!')
-            return None
-
-        self.result_future = self.goal_handle.get_result_async()
-        self._wait_for_future(self.result_future)
-        self.status = self.result_future.result().status
-        if self.status != GoalStatus.STATUS_SUCCEEDED:
-            self.warn(f'Getting path failed with status code: {self.status}')
-            return None
-
-        return self.result_future.result().result.path
+        request = ComputePathThroughPoses.Goal()
+        request.start, request.goals = start, goals
+        request.planner_id, request.use_start = planner_id, use_start
+        result = self._action_result(
+            self.compute_path_through_poses_client, request, 'ComputePathThroughPoses', 3.0)
+        return result.path if result is not None else None
 
     def _smoothPathImpl(self, path, smoother_id='', max_duration=2.0, check_for_collision=False):
-        """
-        Send a `SmoothPath` action request.
-
-        Internal implementation to get the full result, not just the path.
-        """
-        self.debug("Waiting for 'SmoothPath' action server")
-        while not self.smoother_client.wait_for_server(timeout_sec=1.0):
-            self.info("'SmoothPath' action server not available, waiting...")
-
-        goal_msg = SmoothPath.Goal()
-        goal_msg.path = path
-        goal_msg.max_smoothing_duration = rclpyDuration(seconds=max_duration).to_msg()
-        goal_msg.smoother_id = smoother_id
-        goal_msg.check_for_collisions = check_for_collision
-
-        self.info('Smoothing path...')
-        send_goal_future = self.smoother_client.send_goal_async(goal_msg)
-        self._wait_for_future(send_goal_future)
-        self.goal_handle = send_goal_future.result()
-
-        if not self.goal_handle.accepted:
-            self.error('Smooth path was rejected!')
-            return None
-
-        self.result_future = self.goal_handle.get_result_async()
-        self._wait_for_future(self.result_future)
-        self.status = self.result_future.result().status
-        if self.status != GoalStatus.STATUS_SUCCEEDED:
-            self.warn(f'Getting path failed with status code: {self.status}')
-            return None
-
-        return self.result_future.result().result
+        request = SmoothPath.Goal()
+        request.path = path
+        request.max_smoothing_duration = rclpyDuration(seconds=max_duration).to_msg()
+        request.smoother_id = smoother_id
+        request.check_for_collisions = check_for_collision
+        return self._action_result(
+            self.smoother_client, request, 'SmoothPath', max_duration + 2.0)
 
     def smoothPath(self, path, smoother_id='', max_duration=2.0, check_for_collision=False):
         """Send a `SmoothPath` action request."""
@@ -650,15 +491,25 @@ class BasicNavigator(Node):
         else:
             return rtn.path
 
+    def _call_service(self, client, request, name, timeout_sec=8.0):
+        """服务发现与响应共用一个有界窗口。"""
+        deadline = time.monotonic() + timeout_sec
+        remaining = self._operation_remaining(deadline)
+        if remaining <= 0 or not client.wait_for_service(timeout_sec=remaining):
+            raise TimeoutError(name + ' service unavailable')
+        future = client.call_async(request)
+        if not self._wait_for_future(future, timeout_sec=self._operation_remaining(deadline)):
+            raise TimeoutError(name + ' response timed out')
+        result = future.result()
+        if result is None:
+            raise TimeoutError(name + ' returned no response')
+        return result
+
     def changeMap(self, map_filepath):
         """Change the current static map in the map server."""
-        while not self.change_maps_srv.wait_for_service(timeout_sec=1.0):
-            self.info('change map service not available, waiting...')
         req = LoadMap.Request()
         req.map_url = map_filepath
-        future = self.change_maps_srv.call_async(req)
-        self._wait_for_future(future)
-        status = future.result().result
+        status = self._call_service(self.change_maps_srv, req, 'LoadMap').result
         if status != LoadMap.Response().RESULT_SUCCESS:
             self.error('Change map request failed!')
         else:
@@ -696,22 +547,10 @@ class BasicNavigator(Node):
         return
 
     def getGlobalCostmap(self):
-        """Get the global costmap."""
-        while not self.get_costmap_global_srv.wait_for_service(timeout_sec=1.0):
-            self.info('Get global costmaps service not available, waiting...')
-        req = GetCostmap.Request()
-        future = self.get_costmap_global_srv.call_async(req)
-        self._wait_for_future(future)
-        return future.result().map
+        return self._call_service(self.get_costmap_global_srv, GetCostmap.Request(), 'getGlobalCostmap').map
 
     def getLocalCostmap(self):
-        """Get the local costmap."""
-        while not self.get_costmap_local_srv.wait_for_service(timeout_sec=1.0):
-            self.info('Get local costmaps service not available, waiting...')
-        req = GetCostmap.Request()
-        future = self.get_costmap_local_srv.call_async(req)
-        self._wait_for_future(future)
-        return future.result().map
+        return self._call_service(self.get_costmap_local_srv, GetCostmap.Request(), 'getLocalCostmap').map
 
     def lifecycleStartup(self):
         """Startup nav2 lifecycle system."""
@@ -753,29 +592,23 @@ class BasicNavigator(Node):
                 future.result()
         return
 
-    def _waitForNodeToActivate(self, node_name, timeout=-1):
-        # Waits for the node within the tester namespace to become active
-        self.debug(f'Waiting for {node_name} to become active..(timeout: {timeout}s)')
-        node_service = f'{node_name}/get_state'
-        state_client = self.create_client(GetState, node_service)
-        service_start_time = time.time()
-        while not state_client.wait_for_service(timeout_sec=1.0):
-            if timeout > 0 and (time.time() - service_start_time) > timeout:
-                self.error(f'Timeout waiting for {node_service} to become available!')
-                return False
-            self.info(f'{node_service} service not available, waiting...')
-
-        req = GetState.Request()
-        state = 'unknown'
-        while state != 'active':
-            self.debug(f'Getting {node_name} state...')
-            future = state_client.call_async(req)
-            self._wait_for_future(future)
-            if future.result() is not None:
-                state = future.result().current_state.label
-                self.debug(f'Result of get_state: {state}')
-            time.sleep(2)
-        return True
+    def _waitForNodeToActivate(self, node_name, timeout=10.0):
+        deadline = time.monotonic() + (timeout if timeout > 0 else 10.0)
+        client = self.create_client(GetState, f'{node_name}/get_state')
+        try:
+            while self._operation_remaining(deadline) > 0:
+                try:
+                    result = self._call_service(
+                        client, GetState.Request(), node_name,
+                        timeout_sec=min(1.0, self._operation_remaining(deadline)))
+                    if result.current_state.label == 'active':
+                        return True
+                except TimeoutError:
+                    pass
+                time.sleep(min(0.1, self._operation_remaining(deadline)))
+            return False
+        finally:
+            self.destroy_client(client)
 
     def _waitForInitialPose(self):
         while not self.initial_pose_received:

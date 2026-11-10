@@ -1,36 +1,26 @@
-<!-- 多点导航使用与单点相同的路径平滑、规划失败清图和有限重试策略。 -->
+<!-- 规划连续失败三次交给任务层；旧路径经校验后才继续跟踪，不在树内清图。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <RecoveryNode number_of_retries="12" name="NavigateThroughReplanWait">
-      <PipelineSequence name="NavigateThroughWithContinuousReplanning">
-        <RateController hz="1.0">
-          <ReactiveSequence>
-            <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.20"/>
-            <Sequence name="ComputeAndSmoothPathThroughPoses">
-              <RecoveryNode number_of_retries="1" name="PlanWithGlobalReset">
-                <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>
-                <Sequence name="PlannerGlobalRecovery">
-                  <Wait wait_duration="2.0"/>
-                  <ClearEntireCostmap name="ClearGlobalOnPlanFailure" service_name="global_costmap/clear_entirely_global_costmap"/>
-                  <Wait wait_duration="0.5"/>
+    <PipelineSequence>
+      <RateController hz="1.0">
+        <Sequence>
+          <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.20"/>
+          <KeepLastPath candidate="{candidate}" path="{path}" goals="{goals}">
+            <Sequence>
+              <ComputePathThroughPoses goals="{goals}" path="{raw_path}" planner_id="GridBased"/>
+              <Fallback>
+                <SmoothPath unsmoothed_path="{raw_path}" smoothed_path="{candidate}" smoother_id="simple_smoother" max_smoothing_duration="0.4" check_for_collisions="true"/>
+                <Sequence>
+                  <IsPathValid path="{raw_path}"/>
+                  <SetBlackboard output_key="candidate" value="{raw_path}"/>
                 </Sequence>
-              </RecoveryNode>
-              <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother" max_smoothing_duration="0.4"/>
+              </Fallback>
             </Sequence>
-          </ReactiveSequence>
-        </RateController>
-        <RecoveryNode number_of_retries="2" name="FollowPathWithLocalReset">
-          <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
-          <Sequence name="ControllerLocalRecovery">
-            <ClearEntireCostmap name="ClearLocalOnly" service_name="local_costmap/clear_entirely_local_costmap"/>
-            <Wait wait_duration="0.5"/>
-          </Sequence>
-        </RecoveryNode>
-      </PipelineSequence>
-      <ReactiveFallback name="BlockedWaitAndReplan">
-        <GoalUpdated/>
-        <Wait wait_duration="2.0"/>
-      </ReactiveFallback>
-    </RecoveryNode>
+          </KeepLastPath>
+          <IsPathValid path="{path}"/>
+        </Sequence>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
+    </PipelineSequence>
   </BehaviorTree>
 </root>

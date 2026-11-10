@@ -58,6 +58,9 @@ def test_velocity_command_mux_publishes_idle_zero_once():
     }
     node.source_timeout = 0.5
     node._last_source = 'controller'
+    node._owner = 'controller'
+    import time
+    node._owner_time = time.monotonic()
     node._publisher = _RecordingPublisher()
     node.get_logger = lambda: _Logger()
 
@@ -67,3 +70,39 @@ def test_velocity_command_mux_publishes_idle_zero_once():
     assert len(node._publisher.messages) == 1
     assert node._publisher.messages[0].linear.x == 0.0
     assert node._publisher.messages[0].angular.z == 0.0
+
+
+def test_owner_change_discards_alignment_and_blocks_unauthorized_sources():
+    import time
+    node = object.__new__(VelocityCommandMux)
+    node.sources = {name: _source(priority, time.monotonic(), Twist())
+                    for name, priority in [('controller', 10), ('recovery', 20), ('alignment', 30)]}
+    node._owner = 'alignment'
+    node._owner_time = time.monotonic()
+    from types import SimpleNamespace
+    node._owner_cb(SimpleNamespace(data='controller'))
+    node._receive('alignment', Twist())
+    assert node.sources['alignment']['stamp'] == float('-inf')
+    node._receive('controller', Twist())
+    assert node.sources['controller']['stamp'] > 0
+    assert node._allowed_sources(time.monotonic()) == {'controller'}
+    assert node._allowed_sources(time.monotonic() + 1) == set()
+
+
+def test_direct_finalize_and_docking_have_separate_authorization():
+    import time
+    from types import SimpleNamespace
+    node = object.__new__(VelocityCommandMux)
+    node._owner_time = time.monotonic()
+    node._owner = 'alignment'
+    assert node._allowed_sources(time.monotonic()) == {'alignment'}
+    node._owner = 'recovery'
+    assert node._allowed_sources(time.monotonic()) == {'recovery'}
+    node._owner = 'docking'
+    node._docking_state_cb(SimpleNamespace(data='IDLE'))
+    assert not node._allowed_sources(time.monotonic())
+    for state in ('VISUAL_APPROACH', 'ODOM_APPROACH', 'BACK_IN_CONTACT'):
+        node._docking_state_cb(SimpleNamespace(data=state))
+        assert node._allowed_sources(time.monotonic()) == {'alignment'}
+    node._docking_state_time -= 1
+    assert not node._allowed_sources(time.monotonic())

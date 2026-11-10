@@ -73,8 +73,6 @@ def generate_launch_description():
                        'planner_server',
                        'behavior_server',
                        'bt_navigator',
-                       'waypoint_follower',
-                       'collision_monitor',
                        'velocity_smoother']
 
     # Map fully qualified names to relative ones so the node's namespace can be prepended.
@@ -96,6 +94,8 @@ def generate_launch_description():
         'autostart': autostart,
         'default_nav_to_pose_bt_xml': bt_nav_to_pose,
         'default_nav_through_poses_bt_xml': bt_nav_through,
+        'movement_time_allowance': str(max(
+            5.0, float(os.environ.get('ROBOT_NAV_DIAGNOSTIC_STALL_SEC', '40')))),
     }
 
     configured_params = ParameterFile(
@@ -229,12 +229,6 @@ def generate_launch_description():
                 parameters=[configured_params],
                 remappings=remappings),
             ComposableNode(
-                package='nav2_waypoint_follower',
-                plugin='nav2_waypoint_follower::WaypointFollower',
-                name='waypoint_follower',
-                parameters=[configured_params],
-                remappings=remappings),
-            ComposableNode(
                 package='nav2_velocity_smoother',
                 plugin='nav2_velocity_smoother::VelocitySmoother',
                 name='velocity_smoother',
@@ -300,6 +294,15 @@ def generate_launch_description():
         output='screen',
     )
 
+    safety_lifecycle_node = Node(
+        package='nav2_lifecycle_manager',
+        executable='lifecycle_manager',
+        name='lifecycle_manager_safety',
+        parameters=[{'use_sim_time': use_sim_time, 'autostart': autostart,
+                     'node_names': ['collision_monitor'], 'bond_timeout': 4.0}],
+        output='screen',
+    )
+
     rotation_safety_filter_node = Node(
         package='slam_control',
         executable='rotation_safety_filter',
@@ -344,6 +347,7 @@ def generate_launch_description():
     ld.add_action(velocity_command_mux_node)
     ld.add_action(simple_odom_node)
     ld.add_action(collision_monitor_node)
+    ld.add_action(safety_lifecycle_node)
     ld.add_action(rotation_safety_filter_node)
 
     ld.add_action(load_nav2_container)

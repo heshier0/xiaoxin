@@ -50,14 +50,29 @@ class _RecordingPublisher:
         self.messages.append(msg)
 
 
-def test_safe_rotation_is_released_after_collision_output_goes_silent():
+def test_rotation_stops_after_collision_output_goes_silent():
     node = _rotation_node()
     raw_cmd = Twist()
     raw_cmd.angular.z = 0.18
+    node._last_collision_time -= 1.0
     node._raw_cmd_cb(raw_cmd)
     assert len(node._pub.messages) == 1
     assert node._pub.messages[0].linear.x == 0.0
-    assert node._pub.messages[0].angular.z == 0.18
+    assert node._pub.messages[0].angular.z == 0.0
+
+
+def test_watchdog_stops_moving_robot_when_collision_monitor_exits():
+    node = _rotation_node()
+    command = Twist()
+    command.linear.x = 0.3
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.3
+    node._last_collision_time -= 1.0
+    node._safety_watchdog()
+    assert node._pub.messages[-1].linear.x == 0.0
+    # 失联后新的上游速度和旋转也不能重新启动车体。
+    node._raw_cmd_cb(command)
+    assert node._pub.messages[-1].linear.x == 0.0
 
 
 def test_unsafe_rotation_is_stopped_even_when_collision_monitor_allows_it():
@@ -81,7 +96,8 @@ def _rotation_node():
     node._lock = threading.Lock()
     node._last_raw_cmd = Twist()
     node._last_collision_cmd = Twist()
-    node._last_collision_time = time.monotonic() - 1.0
+    node._last_collision_time = time.monotonic()
+    node._collision_active_time = float('-inf')
     node._last_scan = LaserScan()
     node._last_scan.angle_min = -3.14159265
     node._last_scan.angle_increment = 6.2831853 / 719
@@ -440,7 +456,7 @@ def test_contact_checks_fresh_commands_when_collision_output_is_silent():
     for collision in (None, Twist()):
         node = _contact_node()
         node._last_collision_cmd = collision
-        node._last_collision_time = time.monotonic() - 1.0
+        node._last_collision_time = time.monotonic()
         raw = Twist()
         raw.linear.x = -0.05 - 1e-12
         node._raw_cmd_cb(raw)
@@ -484,3 +500,56 @@ def test_legacy_bypass_covers_only_live_bounded_docking_phases():
         node._process_collision_cmd(raw, Twist(), None, 0, False)
         assert node._pub.messages[-1].linear.x == 0.0
         assert node._pub.messages[-1].angular.z == 0.0
+
+
+def test_live_monitor_silent_zero_remains_obstacle_stop_not_data_failure():
+    node = _rotation_node()
+    node._last_collision_time -= 2.0
+    node._collision_active_time = time.monotonic()
+    raw = Twist()
+    raw.linear.x = 0.3
+    statuses = []
+    node._report_motion_safety = lambda reason, cmd: statuses.append(reason)
+    node._raw_cmd_cb(raw)
+    assert node._pub.messages[-1].linear.x == 0.0
+    assert statuses[-1] == 'collision_stop'
+    raw.linear.x = 0.0
+    raw.angular.z = 0.18
+    node._raw_cmd_cb(raw)
+    assert node._pub.messages[-1].angular.z == 0.18
+    node._collision_active_time -= 1.0
+    node._raw_cmd_cb(raw)
+    assert node._pub.messages[-1].angular.z == 0.0
+
+
+def test_liveness_query_never_extends_old_nonzero_velocity():
+    node = _rotation_node()
+    node._last_collision_time -= 2.0
+    node._last_collision_cmd.linear.x = 0.3
+    node._collision_active_time = time.monotonic()
+    assert not node._collision_is_available(time.monotonic())
+
+
+def test_old_lifecycle_response_cannot_refresh_monitor_liveness():
+    node = _rotation_node()
+    node._last_collision_time -= 2.0
+    node._collision_state_requested = time.monotonic() - 2.0
+    node._collision_state_future = types.SimpleNamespace(
+        done=lambda: True,
+        result=lambda: types.SimpleNamespace(current_state=types.SimpleNamespace(id=3)))
+    node._collision_state_client = types.SimpleNamespace(service_is_ready=lambda: False)
+    node._check_collision_liveness()
+    assert not node._collision_is_available(time.monotonic())
+
+
+def test_unanswered_lifecycle_query_expires_and_does_not_accumulate():
+    node = _rotation_node()
+    pending = types.SimpleNamespace(done=lambda: False)
+    node._collision_state_future = pending
+    node._collision_state_requested = time.monotonic() - 2.0
+    removed = []
+    node._collision_state_client = types.SimpleNamespace(
+        remove_pending_request=lambda future: removed.append(future), service_is_ready=lambda: False)
+    node._check_collision_liveness()
+    assert removed == [pending]
+    assert node._collision_state_future is None

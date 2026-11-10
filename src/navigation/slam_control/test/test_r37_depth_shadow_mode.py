@@ -16,7 +16,10 @@ def test_d435i_is_shadow_only_by_default_but_has_explicit_opt_in_profile():
 
     local_origin = origin.split('local_costmap:', 1)[1].split('global_costmap:', 1)[0]
     global_origin = origin.split('global_costmap:', 1)[1].split('map_server:', 1)[0]
-    assert 'plugins: ["obstacle_layer", "inflation_layer"]' in local_origin
+    import yaml
+    params = yaml.safe_load(origin)
+    local = params["local_costmap"]["local_costmap"]["ros__parameters"]
+    assert set(local["plugins"]) == {"obstacle_layer", "inflation_layer", "data_health_layer"}
     assert 'depth_obstacle_layer' not in global_origin.split('plugins:', 1)[1].split('\n', 1)[0]
 
     # The opt-in profile remains available for a later validated D435i rollout.

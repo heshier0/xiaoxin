@@ -77,8 +77,8 @@ def test_regular_navigation_bts_smooth_paths_and_replan_slowly():
         )
         assert smooth_nodes, f"{bt_name} has no SmoothPath node"
         assert all(
-            node.attrib.get("unsmoothed_path") == "{path}" and
-            node.attrib.get("smoothed_path") == "{path}" and
+            node.attrib.get("unsmoothed_path") in {"{path}", "{raw_path}"} and
+            node.attrib.get("smoothed_path") in {"{path}", "{candidate}"} and
             node.attrib.get("smoother_id") == "simple_smoother"
             for node in smooth_nodes
         )
@@ -466,7 +466,7 @@ def test_planner_and_precise_checker_share_upper_arrival_budget():
     for path in (PARAMS_FILE, DEPTH_PARAMS_FILE):
         params = yaml.safe_load(path.read_text(encoding='utf-8'))
         control = params['controller_server']['ros__parameters']
-        planner = params['planner_server']['ros__parameters']['GridBased']
+        planner = params['planner_server']['ros__parameters']['GridBasedPrecision']
         resolution = params['global_costmap']['global_costmap']['ros__parameters']['resolution']
         precise = control['precise_goal_checker']
         assert control['position_goal_checker']['xy_goal_tolerance'] == accept

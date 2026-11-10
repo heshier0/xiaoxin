@@ -70,7 +70,7 @@ def test_depth_voxel_layer_rejects_low_noise_and_clears_quickly():
     assert source['obstacle_max_range'] == 2.2
     assert source['raytrace_max_range'] == 2.5
     assert source['min_obstacle_height'] == 0.12
-    assert source['observation_persistence'] == 0.05
+    assert source['observation_persistence'] == 0.50
 
 
 def test_lightweight_false_obstacle_check_does_not_record_raw_pointcloud():

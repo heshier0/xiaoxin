@@ -66,11 +66,14 @@ def test_single_navigation_bt_does_not_duplicate_task_manager_recovery():
         assert tree.find('.//' + tag) is None
 
 
-def test_direct_through_poses_bt_keeps_its_own_recovery():
+def test_direct_through_poses_bt_uses_shared_task_recovery():
     path = ROOT / 'src/navigation/slam_control/behavior_trees/nav_v2_through_replan_wait.xml'
     tree = ET.parse(path)
     assert tree.find('.//ComputePathThroughPoses') is not None
-    assert tree.find('.//RecoveryNode[@name="PlanWithGlobalReset"]') is not None
+    assert tree.find(".//KeepLastPath") is not None
+    assert tree.find(".//RecoveryNode") is None
+    assert tree.find(".//ClearEntireCostmap") is None
+    assert tree.find(".//Wait") is None
     assert tree.find('.//Spin') is None
     assert tree.find('.//BackUp') is None
 

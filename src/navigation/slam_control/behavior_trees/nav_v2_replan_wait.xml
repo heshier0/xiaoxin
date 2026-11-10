@@ -1,11 +1,22 @@
-<!-- 每秒重规划并平滑 A* 路径；清图、等待和脱困统一交由任务管理层。 -->
+<!-- 规划连续失败三次交给任务层；旧路径经校验后才继续跟踪，不在树内清图。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
-    <PipelineSequence name="NavigateWithContinuousReplanning">
+    <PipelineSequence>
       <RateController hz="1.0">
-        <Sequence name="ComputeAndSmoothPath">
-          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-          <SmoothPath unsmoothed_path="{path}" smoothed_path="{path}" smoother_id="simple_smoother" max_smoothing_duration="0.4"/>
+        <Sequence>
+          <KeepLastPath candidate="{candidate}" path="{path}" goal="{goal}">
+            <Sequence>
+              <ComputePathToPose goal="{goal}" path="{raw_path}" planner_id="GridBased"/>
+              <Fallback>
+                <SmoothPath unsmoothed_path="{raw_path}" smoothed_path="{candidate}" smoother_id="simple_smoother" max_smoothing_duration="0.4" check_for_collisions="true"/>
+                <Sequence>
+                  <IsPathValid path="{raw_path}"/>
+                  <SetBlackboard output_key="candidate" value="{raw_path}"/>
+                </Sequence>
+              </Fallback>
+            </Sequence>
+          </KeepLastPath>
+          <IsPathValid path="{path}"/>
         </Sequence>
       </RateController>
       <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>

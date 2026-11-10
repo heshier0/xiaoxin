@@ -755,9 +755,9 @@ def test_nav2_goal_and_cancel_responses_have_finite_waits():
         "robot_server" / "robot_navigator.py")
     text = navigator_path.read_text(encoding="utf-8")
 
-    assert "_wait_for_future(send_goal_future, timeout_sec=8.0)" in text
-    assert "send_goal_future.add_done_callback(self._cancel_late_goal)" in text
-    assert "_wait_for_future(future, timeout_sec=2.0)" in text
+    assert "_wait_for_future(future, timeout_sec=timeout_sec)" in text
+    assert "future.add_done_callback(self._cancel_late_goal)" in text
+    assert "end = time.monotonic() + 2.0" in text
 
 
 def test_idle_accepts_go_home_with_unreported_result_and_preserves_it(tmp_path):

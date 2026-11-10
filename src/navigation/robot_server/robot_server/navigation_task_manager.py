@@ -9,6 +9,7 @@ import time
 
 from geometry_msgs.msg import PoseStamped, Twist
 from slam_control.motion_safety import rotation_scan_is_safe, scan_pose_sweep_is_safe
+from robot_server.navigation_errors import PoseUnavailableError
 
 
 logger = logging.getLogger("NavigationTaskManager")
@@ -19,7 +20,7 @@ DEPTH_STATUS_MAX_AGE = float(os.environ.get("ROBOT_DEPTH_STATUS_MAX_AGE", "10.0"
 SINGLE_FINAL_STABLE_HOLD_SEC = float(
     os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
 NAV_DIAGNOSTIC_STALL_SEC = max(
-    5.0, float(os.environ.get("ROBOT_NAV_DIAGNOSTIC_STALL_SEC", "20")))
+    5.0, float(os.environ.get("ROBOT_NAV_DIAGNOSTIC_STALL_SEC", "40")))
 DOCK_GEOMETRY_EPSILON_M = 0.001
 
 
@@ -277,12 +278,15 @@ class NavigationTaskManager:
             self.server._set_state(self.RobotState.NAVIGATING)
             return True
 
-    def _dispatch_nav2_action(self, action):
+    def _dispatch_nav2_action(self, action, velocity_owner='controller'):
         """Return None when cancel won the race, otherwise the action result."""
         with self._lifecycle_lock:
             if self._cancel_requested.is_set():
                 return None
+        self._velocity_owner = velocity_owner
         result = action()
+        if not result:
+            self._velocity_owner = 'idle'
         with self._lifecycle_lock:
             canceled_during_dispatch = self._cancel_requested.is_set()
         if canceled_during_dispatch:
@@ -576,6 +580,11 @@ class NavigationTaskManager:
                 logger.error("Navigation failed; returning to IDLE because robot is stopped.")
                 server._set_state(self.RobotState.IDLE)
                 return
+        except PoseUnavailableError as error:
+            self._set_navigation_failure('NAV2_DATA_UNAVAILABLE', str(error))
+            self._cancel_queue_nav_and_wait('pose_unavailable', timeout_sec=3.0)
+            self._stop_direct_cmd()
+            nav_result = self.TaskResult.FAILED
         except Exception as e:
             logger.exception("Nav task error: %s", e)
             nav_result = (
@@ -632,6 +641,10 @@ class NavigationTaskManager:
             result = self._complete_go_home_docking(pose)
             if result != self.TaskResult.SUCCEEDED and result != self.TaskResult.CANCELED:
                 server._set_state(self.RobotState.IDLE)
+        except PoseUnavailableError as error:
+            self._go_home_failure = ('NAV2_DATA_UNAVAILABLE', str(error))
+            self._cancel_queue_nav_and_wait('home_pose_unavailable', timeout_sec=3.0)
+            self._stop_direct_cmd()
         except Exception as e:
             logger.exception("GoHome task error: %s", e)
             self._go_home_failure = ("RETURN_HOME_EXCEPTION", str(e))
@@ -927,6 +940,10 @@ class NavigationTaskManager:
             return False, 'rotation_observation_unknown'
         return True, ''
 
+    def _spin_action(self, **kwargs):
+        return self._dispatch_nav2_action(
+            lambda: self.navigator.spin(**kwargs), velocity_owner='recovery')
+
     def _clockwise_recovery_scan(self, deadline):
         """分四段顺时针探测一整圈，使用里程计累计转角验证实际完成。"""
         healthy, reason = self._recovery_spin_health()
@@ -952,8 +969,8 @@ class NavigationTaskManager:
                     return self.TaskResult.FAILED
                 self._recovery_event(1, 'spinning_clockwise', f'segment={segment + 1}/4')
                 segment_start = traveled
-                accepted = self._dispatch_nav2_action(
-                    lambda: self.navigator.spin(spin_dist=-math.pi / 2.0, time_allowance=allowance))
+                accepted = self._spin_action(
+                    spin_dist=-math.pi / 2.0, time_allowance=allowance)
                 if accepted is None:
                     return self.TaskResult.CANCELED
                 if not accepted:
@@ -1006,13 +1023,19 @@ class NavigationTaskManager:
                 raise TimeoutError('Clockwise scan action did not stop')
 
     def _wait_navigation_attempt(self, deadline):
+        try:
+            return self._wait_navigation_attempt_impl(deadline)
+        except PoseUnavailableError:
+            self._stop_direct_cmd()
+            return self.TaskResult.FAILED, 'data_unavailable'
+
+    def _wait_navigation_attempt_impl(self, deadline):
         self._recovery_blocked_motion = None
         baseline = self.navigator.getCurrentPose()
         baseline_time = time.monotonic()
         visited = set()
         advanced_at = baseline_time
         area_anchor = baseline
-        initial_yaw = baseline[2]
         blocked_since = None
         while True:
             if self._recovery_canceled():
@@ -1052,9 +1075,8 @@ class NavigationTaskManager:
                 advanced_at = now
             baseline, baseline_time, stalled = navigation_stall_elapsed(
                 baseline, baseline_time, pose, now)
-            # 给单次大角度对准留出时间；摆头和往返不延长总无进展窗口。
-            turning = abs(self._normalize_angle(pose[2] - initial_yaw)) > 0.20
-            stall_limit = max(40.0, NAV_DIAGNOSTIC_STALL_SEC) if turning else NAV_DIAGNOSTIC_STALL_SEC
+            # 与控制器共用平移窗口；起步转向也只能占用这一次窗口。
+            stall_limit = NAV_DIAGNOSTIC_STALL_SEC
             if stalled >= stall_limit or now - advanced_at >= max(40.0, NAV_DIAGNOSTIC_STALL_SEC):
                 return self.TaskResult.FAILED, 'stalled'
             time.sleep(0.2)
@@ -1067,6 +1089,11 @@ class NavigationTaskManager:
             if self._recovery_canceled():
                 return self.TaskResult.CANCELED
             healthy, reason = self._recovery_health()
+            if healthy:
+                try:
+                    self.navigator.getCurrentPose()
+                except PoseUnavailableError:
+                    healthy, reason = False, 'map_pose_unavailable'
             if healthy:
                 healthy, reason = self.server._nav2_pipeline_health(after=after)
             now = time.monotonic()
@@ -1190,137 +1217,147 @@ class NavigationTaskManager:
         blocked_attempts = 0
         blocked_since = None
         blocked_kind = None
-        blocked_pose = self.navigator.getCurrentPose()
+        blocked_pose = None
         self._recovery_tried_exits.clear()
         kind = 'data'
         try:
             while result != self.TaskResult.SUCCEEDED and time.monotonic() < deadline:
-                if result == self.TaskResult.CANCELED or self._recovery_canceled():
-                    return self.TaskResult.CANCELED
-                if not self._cancel_queue_nav_and_wait('layered_recovery', timeout_sec=3.0):
-                    self._set_navigation_failure('NAV2_CANCEL_TIMEOUT', 'Previous action did not stop.')
-                    return self.TaskResult.FAILED
-                self._stop_direct_cmd()
-                kind = ('data' if cause in {'data_unavailable', 'health_failed', 'health_recovered'} else
-                        'path' if cause == 'no_global_path' else
-                        'system' if cause in {'nav2_rejected', 'local_exit_completed'} else self.server._nav2_failure_kind())
-                if cause == 'motion_blocked' or (cause == 'stalled' and kind == 'system'):
-                    kind = 'obstacle'
-                with self._scan_lock:
-                    safety = dict(getattr(self.server, '_motion_safety_status', {}))
-                if safety.get('blocked') and 0 <= time.monotonic() - safety.get('received', 0) <= 1.0:
-                    reason = safety.get('reason', '')
-                    if 'stale' in reason or 'unavailable' in reason:
-                        kind = 'data'
-                    elif 'emergency' in reason or 'bumper' in reason:
-                        self._set_navigation_failure('EMERGENCY_STOP', reason)
+                try:
+                    if result == self.TaskResult.CANCELED or self._recovery_canceled():
+                        return self.TaskResult.CANCELED
+                    if not self._cancel_queue_nav_and_wait('layered_recovery', timeout_sec=3.0):
+                        self._set_navigation_failure('NAV2_CANCEL_TIMEOUT', 'Previous action did not stop.')
                         return self.TaskResult.FAILED
-                    elif kind != 'data':
+                    self._stop_direct_cmd()
+                    kind = ('data' if cause in {'data_unavailable', 'health_failed', 'health_recovered'} else
+                            'path' if cause == 'no_global_path' else
+                            'system' if cause in {'nav2_rejected', 'local_exit_completed'} else self.server._nav2_failure_kind())
+                    if cause == 'motion_blocked' or (cause == 'stalled' and kind == 'system'):
                         kind = 'obstacle'
-                if kind not in {'obstacle', 'path'}:
-                    blocked_attempts, blocked_since = 0, None
-                    blocked_kind = None
-                    self._recovery_event(0, 'waiting_data' if kind == 'data' else 'waiting_system', cause)
-                ready = self._wait_recovery_data_ready(deadline)
-                if ready != self.TaskResult.SUCCEEDED:
-                    return ready
-                pose = self.navigator.getCurrentPose()
-                moved = math.hypot(pose[0] - blocked_pose[0], pose[1] - blocked_pose[1])
-                if moved >= 0.25:
-                    blocked_attempts, blocked_since = 0, None
-                    blocked_pose = pose
-                if kind in {'obstacle', 'path'}:
-                    if blocked_kind != kind:
-                        blocked_attempts, blocked_since = 0, None
-                    blocked_kind = kind
-                    blocked_attempts += 1
-                    if blocked_since is None:
-                        blocked_since = time.monotonic()
-                    if blocked_attempts >= 2 and self._recovery_local_exit(x, y, theta, deadline):
-                        blocked_attempts, blocked_since = 0, None
-                        blocked_pose = self.navigator.getCurrentPose()
-                        cause = 'local_exit_completed'
-                        continue
-                    if blocked_attempts >= 4 and time.monotonic() - blocked_since >= 20.0:
-                        path_available = self._recovery_target_has_path(x, y, theta, deadline)
-                        if not path_available or (kind == 'obstacle' and self._recovery_obstacle_present()):
-                            code = 'PERSISTENT_OBSTACLE' if path_available else 'GOAL_UNREACHABLE'
-                            self._set_navigation_failure(code, 'Target remains blocked with healthy navigation data.')
-                            self._recovery_event(5, 'waiting_revisit', code)
+                    with self._scan_lock:
+                        safety = dict(getattr(self.server, '_motion_safety_status', {}))
+                    if safety.get('blocked') and 0 <= time.monotonic() - safety.get('received', 0) <= 1.0:
+                        reason = safety.get('reason', '')
+                        if 'stale' in reason or 'unavailable' in reason:
+                            kind = 'data'
+                        elif 'emergency' in reason or 'bumper' in reason:
+                            self._set_navigation_failure('EMERGENCY_STOP', reason)
                             return self.TaskResult.FAILED
+                        elif kind != 'data':
+                            kind = 'obstacle'
+                    if kind not in {'obstacle', 'path'}:
+                        self._recovery_event(0, 'waiting_data' if kind == 'data' else 'waiting_system', cause)
+                    if kind == 'data':
+                        # 中断前后的定位修正不能被当作真实位移来清除受阻记录。
+                        blocked_pose = None
+                    ready = self._wait_recovery_data_ready(deadline)
+                    if ready != self.TaskResult.SUCCEEDED:
+                        return ready
+                    pose = self.navigator.getCurrentPose()
+                    if blocked_pose is None:
+                        blocked_pose = pose
+                    moved = math.hypot(pose[0] - blocked_pose[0], pose[1] - blocked_pose[1])
+                    if moved >= 0.25:
                         blocked_attempts, blocked_since = 0, None
-                        self._recovery_event(0, 'obstacle_cleared', 'retry_current_target')
-                    self._recovery_event(blocked_attempts, 'recovering', kind)
-                    spin_result = self.TaskResult.FAILED
-                    if blocked_attempts == 1:
-                        spin_result = self._clockwise_recovery_scan(deadline)
-                        if spin_result == self.TaskResult.CANCELED:
-                            return spin_result
-                    # 保持当前目标，给行人离开和地图射线清除留下时间，不在停车瞬间判无路。
-                    wait_until = min(deadline, time.monotonic() + min(15.0, 5.0 * blocked_attempts))
-                    data_failed = False
-                    obstacle_cleared = False
-                    clear_samples = 0
-                    scan_generation = -1
-                    while time.monotonic() < wait_until:
-                        if self._recovery_canceled():
-                            return self.TaskResult.CANCELED
-                        healthy, _ = self._recovery_health()
-                        if not healthy:
-                            data_failed = True
-                            break
-                        if kind == 'obstacle':
-                            with self._scan_lock:
-                                generation = self._scan_generation
-                            if generation != scan_generation:
-                                scan_generation = generation
-                                clear_samples = 0 if self._recovery_obstacle_present() else clear_samples + 1
-                            if clear_samples >= 3:
-                                obstacle_cleared = True
-                                self._recovery_event(0, 'obstacle_cleared', 'retry_current_target')
+                        blocked_pose = pose
+                    if kind in {'obstacle', 'path'}:
+                        if blocked_kind != kind:
+                            blocked_attempts, blocked_since = 0, None
+                        blocked_kind = kind
+                        blocked_attempts += 1
+                        if blocked_since is None:
+                            blocked_since = time.monotonic()
+                        if blocked_attempts >= 2 and self._recovery_local_exit(x, y, theta, deadline):
+                            blocked_attempts, blocked_since = 0, None
+                            blocked_pose = self.navigator.getCurrentPose()
+                            cause = 'local_exit_completed'
+                            continue
+                        if blocked_attempts >= 4 and time.monotonic() - blocked_since >= 20.0:
+                            path_available = self._recovery_target_has_path(x, y, theta, deadline)
+                            if not path_available or (kind == 'obstacle' and self._recovery_obstacle_present()):
+                                code = 'PERSISTENT_OBSTACLE' if path_available else 'GOAL_UNREACHABLE'
+                                self._set_navigation_failure(code, 'Target remains blocked with healthy navigation data.')
+                                self._recovery_event(5, 'waiting_revisit', code)
+                                return self.TaskResult.FAILED
+                            blocked_attempts, blocked_since = 0, None
+                            self._recovery_event(0, 'obstacle_cleared', 'retry_current_target')
+                        self._recovery_event(blocked_attempts, 'recovering', kind)
+                        spin_result = self.TaskResult.FAILED
+                        if blocked_attempts == 1:
+                            spin_result = self._clockwise_recovery_scan(deadline)
+                            if spin_result == self.TaskResult.CANCELED:
+                                return spin_result
+                        # 保持当前目标，给行人离开和地图射线清除留下时间，不在停车瞬间判无路。
+                        wait_until = min(deadline, time.monotonic() + min(15.0, 5.0 * blocked_attempts))
+                        data_failed = False
+                        obstacle_cleared = False
+                        clear_samples = 0
+                        scan_generation = -1
+                        while time.monotonic() < wait_until:
+                            if self._recovery_canceled():
+                                return self.TaskResult.CANCELED
+                            healthy, _ = self._recovery_health()
+                            if not healthy:
+                                data_failed = True
                                 break
-                        self._stop_direct_cmd()
-                        time.sleep(0.2)
-                    if data_failed:
-                        cause = 'data_unavailable'
+                            if kind == 'obstacle':
+                                with self._scan_lock:
+                                    generation = self._scan_generation
+                                if generation != scan_generation:
+                                    scan_generation = generation
+                                    clear_samples = 0 if self._recovery_obstacle_present() else clear_samples + 1
+                                if clear_samples >= 3:
+                                    obstacle_cleared = True
+                                    self._recovery_event(0, 'obstacle_cleared', 'retry_current_target')
+                                    break
+                            self._stop_direct_cmd()
+                            time.sleep(0.2)
+                        if data_failed:
+                            cause = 'data_unavailable'
+                            continue
+                        if not obstacle_cleared and spin_result != self.TaskResult.SUCCEEDED:
+                            for clear_attempt in range(3):
+                                try:
+                                    self.navigator.clearAllCostmaps()
+                                    break
+                                except TimeoutError:
+                                    if clear_attempt == 2:
+                                        self._set_navigation_failure('COSTMAP_REFRESH_TIMEOUT', 'Costmap clear timed out.')
+                                        raise
+                                    if self._recovery_canceled():
+                                        return self.TaskResult.CANCELED
+                                    time.sleep(0.5)
+                            cleared_at = time.monotonic()
+                            ready = self._wait_recovery_data_ready(deadline, after=cleared_at)
+                            if ready != self.TaskResult.SUCCEEDED:
+                                return ready
+                        if kind == 'obstacle' and self._recovery_obstacle_present():
+                            # 清图和前方空闲都不能证明受阻的转向已可执行。
+                            self._recovery_event(blocked_attempts, 'waiting_obstacle', 'blocked_motion_unchanged')
+                            continue
+                    if self._recovery_canceled():
+                        return self.TaskResult.CANCELED
+                    if time.monotonic() >= deadline:
+                        break
+                    if not self._recovery_target_has_path(x, y, theta, deadline):
+                        # 服务超时由异常路径处理，只有有效地图上的空路径才进入无路分支。
+                        cause = 'no_global_path'
                         continue
-                    if not obstacle_cleared and spin_result != self.TaskResult.SUCCEEDED:
-                        for clear_attempt in range(3):
-                            try:
-                                self.navigator.clearAllCostmaps()
-                                break
-                            except TimeoutError:
-                                if clear_attempt == 2:
-                                    self._set_navigation_failure('COSTMAP_REFRESH_TIMEOUT', 'Costmap clear timed out.')
-                                    raise
-                                if self._recovery_canceled():
-                                    return self.TaskResult.CANCELED
-                                time.sleep(0.5)
-                        cleared_at = time.monotonic()
-                        ready = self._wait_recovery_data_ready(deadline, after=cleared_at)
-                        if ready != self.TaskResult.SUCCEEDED:
-                            return ready
-                    if kind == 'obstacle' and self._recovery_obstacle_present():
-                        # 清图和前方空闲都不能证明受阻的转向已可执行。
-                        self._recovery_event(blocked_attempts, 'waiting_obstacle', 'blocked_motion_unchanged')
+                    accepted = self._dispatch_nav2_action(
+                        lambda: self.navigator.goToPoseByPoint(
+                            x, y, theta, **({'behavior_tree': behavior_tree} if behavior_tree else {})))
+                    if accepted is None:
+                        return self.TaskResult.CANCELED
+                    if not accepted:
+                        cause = 'nav2_rejected'
                         continue
-                if self._recovery_canceled():
-                    return self.TaskResult.CANCELED
-                if time.monotonic() >= deadline:
-                    break
-                if not self._recovery_target_has_path(x, y, theta, deadline):
-                    # 服务超时由异常路径处理，只有有效地图上的空路径才进入无路分支。
-                    cause = 'no_global_path'
-                    continue
-                accepted = self._dispatch_nav2_action(
-                    lambda: self.navigator.goToPoseByPoint(
-                        x, y, theta, **({'behavior_tree': behavior_tree} if behavior_tree else {})))
-                if accepted is None:
-                    return self.TaskResult.CANCELED
-                if not accepted:
-                    cause = 'nav2_rejected'
-                    continue
-                result, cause = self._wait_navigation_attempt(deadline)
+                    result, cause = self._wait_navigation_attempt(deadline)
+                except PoseUnavailableError:
+                    # 位姿中断不构成障碍变化，保留计数并回到数据等待。
+                    result, cause = self.TaskResult.FAILED, 'data_unavailable'
+                    blocked_pose = None
+                    self._stop_direct_cmd()
+                    time.sleep(0.2)
             if result == self.TaskResult.SUCCEEDED:
                 self._recovery_event(blocked_attempts, 'recovered', 'navigation_succeeded')
                 return result
@@ -1994,7 +2031,7 @@ class NavigationTaskManager:
                     "Single goal optional Nav2 spin: delta=%.3f rad timeout=%.1fs",
                     yaw_delta, spin_timeout)
                 with self.navigator.operation_budget(deadline, self._recovery_canceled):
-                    spin_accepted = self.navigator.spin(
+                    spin_accepted = self._spin_action(
                         spin_dist=float(yaw_delta),
                         time_allowance=int(math.ceil(spin_timeout)))
                 if not spin_accepted:
@@ -2076,6 +2113,12 @@ class NavigationTaskManager:
         return self.navigator.getResult()
 
     def _publish_direct_cmd(self, linear_x=0.0, angular_z=0.0):
+        moving = abs(linear_x) > 1e-9 or abs(angular_z) > 1e-9
+        if moving:
+            self._velocity_owner = 'alignment'
+            self._velocity_owner_time = time.monotonic()
+        elif getattr(self, '_velocity_owner', 'idle') == 'alignment':
+            self._velocity_owner = 'idle'
         cmd = Twist()
         cmd.linear.x = float(linear_x)
         cmd.angular.z = float(angular_z)
@@ -3216,7 +3259,7 @@ class NavigationTaskManager:
 
             yaw_delta = self._normalize_angle(target_theta - current_theta)
             spin_timeout = max(8.0, min(self.home_dock_refine_timeout, abs(yaw_delta) / 0.25 + 6.0))
-            if not self.navigator.spin(
+            if not self._spin_action(
                 spin_dist=float(yaw_delta),
                 time_allowance=int(math.ceil(spin_timeout))
             ):
@@ -3260,7 +3303,7 @@ class NavigationTaskManager:
             "delta=%.3f rad timeout=%.1fs",
             idx, total, dist_error, yaw_error, yaw_delta, spin_timeout)
 
-        if not self.navigator.spin(
+        if not self._spin_action(
             spin_dist=float(yaw_delta),
             time_allowance=int(math.ceil(spin_timeout))
         ):
@@ -3572,7 +3615,7 @@ class NavigationTaskManager:
 
                 cmd = Twist()
                 cmd.linear.x = -speed
-                self.cmd_vel_pub.publish(cmd)
+                self._publish_direct_cmd(cmd.linear.x, cmd.angular.z)
                 time.sleep(0.1)
 
             logger.error("%s timed out before moving %.2f m", label, distance)
@@ -4286,6 +4329,7 @@ class NavigationTaskManager:
         return closest
 
     def _cancel_queue_nav_and_wait(self, label, timeout_sec=3.0):
+        self._velocity_owner = 'idle'
         deadline = time.monotonic() + max(0.5, float(timeout_sec))
         try:
             self.navigator.cancelTask()

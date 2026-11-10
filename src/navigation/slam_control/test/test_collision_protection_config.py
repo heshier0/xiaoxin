@@ -9,6 +9,36 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_collision_lifecycle_failure_does_not_deactivate_navigation():
+    tree = ast.parse((ROOT / 'launch/navigation.launch.py').read_text())
+    nodes = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign) and
+                 any(isinstance(t, ast.Name) and t.id == 'lifecycle_nodes' for t in n.targets))
+    names = ast.literal_eval(nodes.value)
+    assert 'planner_server' in names and 'controller_server' in names
+    assert 'collision_monitor' not in names and 'waypoint_follower' not in names
+    safety = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and
+                  any(k.arg == 'name' and isinstance(k.value, ast.Constant) and
+                      k.value.value == 'lifecycle_manager_safety' for k in n.keywords))
+    params = next(k.value for k in safety.keywords if k.arg == 'parameters').elts[0]
+    isolated = next(v for k, v in zip(params.keys, params.values) if k.value == 'node_names')
+    assert ast.literal_eval(isolated) == ['collision_monitor']
+
+
+@pytest.mark.parametrize('profile', ['origin', 'depth_obstacles'])
+def test_navigation_profiles_share_translation_and_sensor_freshness_policy(profile):
+    params = yaml.safe_load((ROOT / f'params/nav2_params_{profile}.yaml').read_text())
+    progress = params['controller_server']['ros__parameters']['progress_checker']
+    assert progress['required_movement_radius'] == 0.08
+    assert progress['movement_time_allowance'] == 40.0
+    assert 'required_movement_angle' not in progress
+    local = params['local_costmap']['local_costmap']['ros__parameters']
+    global_map = params['global_costmap']['global_costmap']['ros__parameters']
+    assert local['transform_tolerance'] == global_map['transform_tolerance'] == 1.0
+    assert local['obstacle_layer']['scan']['observation_persistence'] == global_map['obstacle_layer']['scan']['observation_persistence']
+    if profile == 'depth_obstacles':
+        assert local['depth_voxel_layer']['depth_points']['observation_persistence'] == global_map['depth_obstacle_layer']['depth_points']['observation_persistence']
+
+
 @pytest.mark.parametrize('profile', ['origin', 'depth_obstacles'])
 def test_inverted_scan_retains_both_sides_at_height_boundary(profile):
     tree = ast.parse((ROOT / 'launch/laser.launch.py').read_text())

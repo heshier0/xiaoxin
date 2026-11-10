@@ -15,6 +15,8 @@ find_package(nav2_msgs REQUIRED)
 find_package(nav_2d_utils REQUIRED)
 find_package(nav_2d_msgs REQUIRED)
 find_package(pluginlib REQUIRED)
+find_package(behaviortree_cpp_v3 REQUIRED)
+find_package(nav_msgs REQUIRED)
 
 nav2_package()
 
@@ -52,6 +54,11 @@ set(dependencies
 add_library(simple_progress_checker SHARED plugins/simple_progress_checker.cpp)
 ament_target_dependencies(simple_progress_checker ${dependencies})
 
+add_library(xiaoxin_keep_last_path_bt_node SHARED plugins/keep_last_path.cpp)
+target_compile_definitions(xiaoxin_keep_last_path_bt_node PRIVATE BT_PLUGIN_EXPORT)
+ament_target_dependencies(xiaoxin_keep_last_path_bt_node behaviortree_cpp_v3 nav_msgs)
+install(TARGETS xiaoxin_keep_last_path_bt_node LIBRARY DESTINATION lib)
+
 add_library(pose_progress_checker SHARED plugins/pose_progress_checker.cpp)
 target_link_libraries(pose_progress_checker simple_progress_checker)
 ament_target_dependencies(pose_progress_checker ${dependencies})
@@ -80,6 +87,7 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(nav2_behavior_tree REQUIRED)
   add_subdirectory(plugins/test)
 endif()
 

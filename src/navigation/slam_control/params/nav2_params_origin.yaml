@@ -18,6 +18,7 @@ bt_navigator:
     # 也可在父 launch 中通过 RewrittenYaml 重映射注入
     # 行为树插件库列表（各 BT 节点/条件/控制器对应的共享库名）
     plugin_lib_names:
+      - xiaoxin_keep_last_path_bt_node
       - nav2_compute_path_to_pose_action_bt_node
       - nav2_compute_path_through_poses_action_bt_node
       - nav2_smooth_path_action_bt_node
@@ -128,9 +129,8 @@ controller_server:
     # 进度检查器：检测机器人是否在超时内沿路径有实质移动
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"  # 进度检查器实现类
-      required_movement_radius: 0.03       # 判定“有进展”所需最小位移（米）
-      required_movement_angle: 0.04        # 判定“有进展”所需最小转角（弧度）
-      movement_time_allowance: 18.0        # 允许无进展的最长时间（秒）；终点近距离微调时避免过早重启同一目标
+      required_movement_radius: 0.08       # 判定“有进展”所需最小位移（米）
+      movement_time_allowance: 40.0        # 与任务层共用平移进展窗口，给正常起步转向留出时间
 
     # 目标检查器：按场景选用不同精度
     general_goal_checker:
@@ -246,7 +246,7 @@ local_costmap:
           raytrace_min_range: 0.05          # 射线清除最小距离（米）
           obstacle_max_range: 2.8          # 障碍物标记最大距离（米）
           obstacle_min_range: 0.05           # 障碍物标记最小距离（米）
-          observation_persistence: 0.25     # 观测数据保留时间（秒）
+          observation_persistence: 0.35     # 观测数据保留时间（秒）
           expected_update_rate: 0.20
       depth_voxel_layer:
         plugin: "nav2_costmap_2d::VoxelLayer"
@@ -347,9 +347,20 @@ planner_server:
     expected_planner_frequency: 3.0        # 期望规划频率（Hz，仅监控用）
     use_sim_time: False                    # 是否使用仿真时钟
 
-    planner_plugins: ["GridBased"]         # 全局规划器插件列表
+    planner_plugins: ["GridBased", "GridBasedPrecision"]         # 全局规划器插件列表
     
     GridBased:
+      plugin: "nav2_smac_planner/SmacPlanner2D"  # SMAC 2D 栅格规划器
+      tolerance: 0.10                      # 终点偏移预算需与上层到达验收及精确补位容差衔接
+      use_astar: true                      # true 用 A*，false 用 Dijkstra
+      allow_unknown: false                 # 是否允许在未知区域规划
+      max_iterations: 1000000              # 搜索失败前最大迭代次数
+      max_on_lane_iterations: 1000000      # 已在车道上时的最大迭代次数
+      max_planning_time: 0.8               # 规划超时（秒）
+      motion_model_for_search: "MOORE"   # 搜索运动模型：MOORE / VON_NEUMANN / DUBIN / REEDS_SHEPP
+      cost_travel_multiplier: 10.0         # 增强对膨胀层代价的敏感度，让全局路径更靠中线
+
+    GridBasedPrecision:
       plugin: "nav2_smac_planner/SmacPlanner2D"  # SMAC 2D 栅格规划器
       tolerance: 0.05                      # 终点偏移预算需与上层到达验收及精确补位容差衔接
       use_astar: true                      # true 用 A*，false 用 Dijkstra
@@ -375,17 +386,11 @@ behavior_server:
     costmap_topic: local_costmap/costmap_raw       # 恢复行为使用的代价地图话题
     footprint_topic: local_costmap/published_footprint  # footprint 话题
     cycle_frequency: 5.0                   # 行为服务器循环频率（Hz）
-    behavior_plugins: ["spin", "backup", "drive_on_heading", "assisted_teleop", "wait"]  # 恢复行为插件
-    backup:
-      plugin: "nav2_behaviors/BackUp"      # 后退恢复
+    behavior_plugins: ["spin", "wait"]  # 恢复行为插件
     spin:
       plugin: "nav2_behaviors/Spin"        # 原地旋转恢复
-    drive_on_heading:
-      plugin: "nav2_behaviors/DriveOnHeading"  # 沿航向直行恢复
     wait:
       plugin: "nav2_behaviors/Wait"        # 等待恢复
-    assisted_teleop:
-      plugin: "nav2_behaviors/AssistedTeleop"  # 辅助遥控恢复
     global_frame: odom                     # 恢复行为使用的全局坐标系
     robot_base_frame: base_link            # 机器人底盘坐标系
     transform_tolerance: 2.0               # TF 容差（秒）

@@ -164,6 +164,9 @@ TEST(SimpleProgressChecker, unit_tests)
   // translation above required_movement_radius (default 0.5)
   checkMacro(pc, 0, 0, 0, 1, 0, 0, twice_time_allowance_ms, true);
   checkMacro(pc, 0, 0, 0, 0, 1, 0, twice_time_allowance_ms, true);
+  // 原地转向不能延长平移进展窗口，明显转向也不能无限刷新。
+  checkMacro(pc, 0, 0, 0, 0, 0, 0.04, twice_time_allowance_ms, false);
+  checkMacro(pc, 0, 0, 0, 0, 0, 1.5, twice_time_allowance_ms, false);
 }
 
 TEST(PoseProgressChecker, pose_progress_checker_reset)

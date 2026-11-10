@@ -10,6 +10,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool, String
 from slam_control.motion_safety import rotation_scan_is_safe, scan_pose_sweep_is_safe
+from lifecycle_msgs.srv import GetState
 
 
 class RotationSafetyFilter(Node):
@@ -79,6 +80,9 @@ class RotationSafetyFilter(Node):
         self._last_raw_time = 0.0
         self._last_collision_cmd = None
         self._last_collision_time = 0.0
+        self._collision_active_time = float('-inf')
+        self._collision_state_future = None
+        self._collision_state_requested = 0.0
         self._last_scan = None
         self._last_scan_time = 0.0
         self._last_release_log = 0.0
@@ -102,6 +106,7 @@ class RotationSafetyFilter(Node):
         self._pub = self.create_publisher(Twist, output_topic, 10)
         self._status_pub = self.create_publisher(String, '/navigation/motion_safety', 10)
         self._last_status = None
+        self._collision_state_client = self.create_client(GetState, '/collision_monitor/get_state')
         self.create_subscription(Twist, raw_topic, self._raw_cmd_cb, 10)
         self.create_subscription(Twist, collision_topic, self._collision_cmd_cb, 10)
         self.create_subscription(LaserScan, scan_topic, self._scan_cb, qos_profile_sensor_data)
@@ -110,6 +115,7 @@ class RotationSafetyFilter(Node):
         self.create_subscription(String, '/alarm_state', self._alarm_cb, 10)
         self.create_subscription(String, '/depth_obstacle_filter/status', self._depth_status_cb, 10)
         self.create_timer(0.05, self._safety_watchdog)
+        self.create_timer(0.2, self._check_collision_liveness)
 
         self.get_logger().info(
             'rotation_safety_filter active: raw=%s collision=%s output=%s scan=%s docking_bypass=%s'
@@ -133,11 +139,45 @@ class RotationSafetyFilter(Node):
             return
         if collision_cmd is not None and collision_age <= self.collision_cmd_timeout:
             return
-        if collision_cmd is None:
-            return
-        if not self._should_consider_release(msg, collision_cmd):
-            return
-        self._process_collision_cmd(msg, collision_cmd, scan, scan_age, docking_bypass)
+        if collision_cmd is not None and self._collision_is_available(now):
+            self._process_collision_cmd(msg, collision_cmd, scan, scan_age, docking_bypass)
+        else:
+            self._publish_blocked(msg, 'collision monitor unavailable or stale')
+
+    def _check_collision_liveness(self):
+        """停车后监控会静默零速；异步查询活性，不能只把静默当作进程死亡。"""
+        now = time.monotonic()
+        future = self._collision_state_future
+        if future is not None:
+            if future.done():
+                try:
+                    response = future.result()
+                    self._collision_active_time = (
+                        self._collision_state_requested
+                        if response is not None and response.current_state.id == 3
+                        else float('-inf'))
+                except Exception:
+                    self._collision_active_time = float('-inf')
+                self._collision_state_future = None
+            elif now - self._collision_state_requested > self.collision_cmd_timeout:
+                self._collision_state_client.remove_pending_request(future)
+                self._collision_state_future = None
+        if self._collision_state_future is None and self._collision_state_client.service_is_ready():
+            try:
+                self._collision_state_future = self._collision_state_client.call_async(GetState.Request())
+                self._collision_state_requested = now
+            except Exception:
+                self._collision_active_time = float('-inf')
+
+    def _collision_is_available(self, now):
+        command = self._last_collision_cmd
+        if command is None:
+            return False
+        if 0.0 <= now - self._last_collision_time <= self.collision_cmd_timeout:
+            return True
+        # 只有确认节点仍 active 的旧零速可保留；旧的运动速度绝不延长有效期。
+        return (abs(command.linear.x) <= 1e-9 and abs(command.angular.z) <= 1e-9 and
+                0.0 <= now - self._collision_active_time <= self.collision_cmd_timeout)
 
     def _scan_cb(self, msg):
         with self._lock:
@@ -199,6 +239,8 @@ class RotationSafetyFilter(Node):
                 not 0.0 <= now - self._last_scan_time <= self.scan_timeout or
                 not self._scan_is_usable(self._last_scan)):
             return 'primary scan unavailable or stale'
+        if not self._collision_is_available(now):
+            return 'collision monitor unavailable or stale'
         if cmd.linear.x < 0.0:
             # 普通倒退必须有后方扫掠观测；对桩仍使用上面限定的独立流程。
             if not scan_pose_sweep_is_safe(

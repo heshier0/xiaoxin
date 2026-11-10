@@ -69,7 +69,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261109-rotation-recovery-fix"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261110-navigation-seams"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -607,6 +607,9 @@ class NavigationServer:
         self._shutdown_requested = threading.Event()
         self.cmd_vel_pub = self.navigator.create_publisher(Twist, DIRECT_CMD_TOPIC, 10)
         self.raw_cmd_vel_pub = self.navigator.create_publisher(Twist, DOCK_DIRECT_CMD_TOPIC, 10)
+        self.velocity_owner_pub = self.navigator.create_publisher(
+            String, '/navigation/velocity_owner', 10)
+        self.navigator.create_timer(0.1, self._publish_velocity_owner)
         self.docking_collision_bypass_pub = self.navigator.create_publisher(
             Bool, '/docking_collision_bypass', 10)
         self.depth_status_sub = self.navigator.create_subscription(
@@ -2715,6 +2718,21 @@ class NavigationServer:
     def _set_navigation_phase(self, phase):
         with self._navigation_status_lock:
             self._navigation_phase = phase
+
+    def _publish_velocity_owner(self):
+        manager = getattr(self, 'task_manager', None)
+        owner = getattr(manager, '_velocity_owner', 'idle')
+        if owner == 'alignment':
+            if time.monotonic() - getattr(manager, '_velocity_owner_time', 0.0) > 0.5:
+                owner = 'idle'
+        elif owner in {'controller', 'recovery'}:
+            if manager is None or not manager.active.is_set() or manager._cancel_requested.is_set():
+                owner = 'idle'
+        if getattr(self, '_docking_collision_bypass_active', False):
+            owner = 'docking'
+        message = String()
+        message.data = owner
+        self.velocity_owner_pub.publish(message)
 
     def _record_navigation_finished(self, result, mode=None):
         result_name = result.name if isinstance(result, TaskResult) else str(result)
