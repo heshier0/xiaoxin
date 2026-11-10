@@ -132,6 +132,7 @@ class NavigationTaskManager:
         self._pending_task_results = []
         self._request_history = []
         self._navigation_failure = None
+        self._recovery_blocked_motion = None
         self._recovery_lock = threading.Lock()
         self._recovery_status = {'level': 0, 'state': 'idle'}
         self._recovery_tried_exits = set()
@@ -1005,6 +1006,7 @@ class NavigationTaskManager:
                 raise TimeoutError('Clockwise scan action did not stop')
 
     def _wait_navigation_attempt(self, deadline):
+        self._recovery_blocked_motion = None
         baseline = self.navigator.getCurrentPose()
         baseline_time = time.monotonic()
         visited = set()
@@ -1036,6 +1038,7 @@ class NavigationTaskManager:
                 if blocked_since is None:
                     blocked_since = now
                 elif now - blocked_since >= 2.0:
+                    self._recovery_blocked_motion = safety
                     return self.TaskResult.FAILED, 'motion_blocked'
             else:
                 blocked_since = None
@@ -1297,6 +1300,10 @@ class NavigationTaskManager:
                         ready = self._wait_recovery_data_ready(deadline, after=cleared_at)
                         if ready != self.TaskResult.SUCCEEDED:
                             return ready
+                    if kind == 'obstacle' and self._recovery_obstacle_present():
+                        # 清图和前方空闲都不能证明受阻的转向已可执行。
+                        self._recovery_event(blocked_attempts, 'waiting_obstacle', 'blocked_motion_unchanged')
+                        continue
                 if self._recovery_canceled():
                     return self.TaskResult.CANCELED
                 if time.monotonic() >= deadline:
@@ -2329,6 +2336,8 @@ class NavigationTaskManager:
             return False
 
         deadline = None
+        blocked_since = None
+        started_at = time.monotonic()
         if timeout_enabled:
             timeout = (
                 max(1.5, distance / max(0.01, abs(speed)) + 1.0)
@@ -2359,6 +2368,26 @@ class NavigationTaskManager:
                         "(target up to %.3f m)",
                         label, moved, completion_distance, distance)
                     return True
+                if not timeout_enabled and speed > 0.0:
+                    # 离桩仍按距离完成，但持续的实时安全停车必须返回失败。
+                    now = time.monotonic()
+                    with self._scan_lock:
+                        safety = dict(getattr(self.server, '_motion_safety_status', {}))
+                    received = safety.get('received', 0.0)
+                    if (safety.get('blocked') and received >= started_at and
+                            0.0 <= now - received <= 0.6 and
+                            (safety.get('requested_vx', 0.0) > 0.0 or
+                             safety.get('reason') == 'collision_stop')):
+                        if blocked_since is None:
+                            blocked_since = now
+                        elif now - blocked_since >= 2.0:
+                            reason = '%s stopped by motion safety: %s' % (
+                                label, safety.get('reason', ''))
+                            self._navigation_failure = ('LEAVE_CHARGER_FAILED', reason)
+                            logger.error('%s', reason)
+                            return False
+                    else:
+                        blocked_since = None
                 self._publish_direct_cmd(speed, 0.0)
                 time.sleep(0.1)
 
@@ -4189,6 +4218,19 @@ class NavigationTaskManager:
 
     def _recovery_obstacle_present(self):
         """放弃前再查当前观测，过期的碰撞日志不能证明行人还在。"""
+        motion = self._recovery_blocked_motion or {}
+        vx, wz = motion.get('requested_vx', 0.0), motion.get('requested_wz', 0.0)
+        if abs(vx) <= 0.012 and abs(wz) >= 0.03:
+            with self._scan_lock:
+                scan = self._last_scan
+            angle = math.copysign(max(0.18, abs(wz) * 0.8), wz)
+            if not rotation_scan_is_safe(scan, angle, require_observation=False):
+                return True
+            # 转向按实际扫掠判断，不用前方停车带代替侧向或后侧空间。
+            with self._depth_status_lock:
+                status = self._depth_status
+                age = time.monotonic() - self._depth_status_time
+            return bool(status and 0.0 <= age <= 1.5 and status.get('front_obstacle_detected') is True)
         width = float(self.queue_diag_half_width) + float(self.queue_stuck_backup_footprint_padding)
         distance = self._queue_front_obstacle_distance(max_x=0.75, half_width=width)
         if distance is not None:

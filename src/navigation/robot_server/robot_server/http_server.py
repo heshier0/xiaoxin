@@ -69,7 +69,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261109-rpp-front-recovery"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261109-rotation-recovery-fix"
 logger.propagate = True # 确保日志向上层传播
 
 

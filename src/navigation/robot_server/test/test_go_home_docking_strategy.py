@@ -554,6 +554,7 @@ def test_dock_departure_completes_at_twenty_cm_without_timeout(monkeypatch):
     task_module = sys.modules[NavigationTaskManager.__module__]
     monkeypatch.setattr(task_module, "time", types.SimpleNamespace(
         time=fail_if_time_is_read,
+        monotonic=lambda: 100.0,
         sleep=lambda _duration: None))
 
     assert manager._direct_forward(
@@ -562,6 +563,47 @@ def test_dock_departure_completes_at_twenty_cm_without_timeout(monkeypatch):
     assert [message.linear.x for message in manager.server.cmd_vel_pub.messages] == [
         0.10, 0.0, 0.0, 0.0]
     assert max_ages == [0.5, 0.5, 0.5]
+
+
+@pytest.mark.parametrize('feedback', [
+    'persistent', 'collision_stop', 'transient', 'stale', 'previous_motion'])
+def test_dock_departure_handles_live_safety_stop_without_total_timeout(monkeypatch, feedback):
+    manager = make_manager((0.0, 0.0, 0.0))
+    clock = [100.0]
+    stopped = []
+
+    def read_odom(max_age=None):
+        # 无持续拦停时，即使超过普通直行预算，仍按实际距离完成离桩。
+        return (0.20 if clock[0] >= 120.0 else 0.0, 0.0, 0.0)
+
+    def sleep(duration):
+        clock[0] += duration
+        manager.server._motion_safety_status = {
+            'blocked': feedback != 'transient' or clock[0] < 101.0,
+            'received': 90.0 if feedback == 'stale' else clock[0],
+            'requested_vx': (0.0 if feedback == 'collision_stop' else
+                             -0.025 if feedback == 'previous_motion' else 0.10),
+            'reason': ('collision_stop' if feedback == 'collision_stop' else
+                       'forward sweep occupied or unobserved'),
+        }
+
+    manager._get_latest_odom_pose = read_odom
+    manager._publish_direct_cmd = lambda *_args: None
+    manager._stop_direct_cmd = lambda: stopped.append(True)
+    monkeypatch.setattr(sys.modules[NavigationTaskManager.__module__], 'time',
+                        types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    departed = manager._direct_forward(
+        0.45, 0.10, 'Dock safety clearance',
+        completion_distance=0.20, timeout_enabled=False, use_odom=True)
+    assert departed is (feedback not in ('persistent', 'collision_stop'))
+    assert stopped == [True]
+    if feedback in ('persistent', 'collision_stop'):
+        assert clock[0] < 103.0
+        assert manager._navigation_failure[0] == 'LEAVE_CHARGER_FAILED'
+        assert manager.server._motion_safety_status['reason'] in manager._navigation_failure[1]
+    else:
+        assert clock[0] >= 120.0
+        assert manager._navigation_failure is None
 
 
 def test_dock_departure_cancel_is_persistent_and_stops_robot():
@@ -836,6 +878,7 @@ def test_dock_departure_pose_failure_always_stops_robot(monkeypatch):
     task_module = sys.modules[NavigationTaskManager.__module__]
     monkeypatch.setattr(task_module, "time", types.SimpleNamespace(
         time=lambda: 0.0,
+        monotonic=lambda: 100.0,
         sleep=lambda _duration: None))
 
     assert not manager._direct_forward(

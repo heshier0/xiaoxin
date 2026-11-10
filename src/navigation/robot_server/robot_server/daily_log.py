@@ -8,6 +8,7 @@ import shutil
 import sys
 from datetime import datetime, time, timedelta
 from pathlib import Path
+from time import monotonic
 
 
 DATED_LOG = re.compile(
@@ -93,6 +94,7 @@ def copy_logs(source, directory: Path, today=lambda: datetime.now().date()):
     directory.mkdir(parents=True, exist_ok=True)
     current_day = None
     output = None
+    last_nomotion_log = None
     try:
         for line in source:
             day = today()
@@ -102,6 +104,13 @@ def copy_logs(source, directory: Path, today=lambda: datetime.now().date()):
                 current_day = day
                 output = (directory / f"xiaoxin_{day:%Y%m%d}.log").open("ab", buffering=0)
                 cleanup(directory, day)
+                last_nomotion_log = None
+            if b'[INFO' in line and b'[amcl]: Requesting no-motion update' in line:
+                # 仅减少常规请求提示，不改变定位更新或丢弃警告、错误。
+                now = monotonic()
+                if last_nomotion_log is not None and now - last_nomotion_log < 60.0:
+                    continue
+                last_nomotion_log = now
             output.write(line)
     finally:
         if output is not None:

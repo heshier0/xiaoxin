@@ -133,6 +133,67 @@ def test_one_transient_collision_stop_does_not_cancel_normal_navigation(monkeypa
     assert manager._wait_navigation_attempt(None)[0] == TaskResult.SUCCEEDED
 
 
+def test_blocked_yaw_is_preserved_before_cancel_clears_safety_status(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    clock = recovery_clock(monkeypatch)
+    monkeypatch.setattr(manager, '_recovery_health', lambda: (True, ''))
+
+    def running():
+        manager.server._motion_safety_status = {
+            'blocked': True, 'reason': 'rotation sweep occupied',
+            'requested_vx': 0.0, 'requested_wz': -0.18, 'received': clock['value']}
+        return False
+
+    manager.navigator.isTaskComplete = running
+    assert manager._wait_navigation_attempt(None)[1] == 'motion_blocked'
+    manager.server._motion_safety_status = {'blocked': False}
+    assert manager._recovery_blocked_motion['requested_wz'] == -0.18
+
+
+def test_turn_recovery_checks_swept_side_instead_of_front_corridor(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    scan = make_full_scan()
+    manager.server._last_scan = scan
+    manager._recovery_blocked_motion = {'requested_vx': 0.0, 'requested_wz': -0.18}
+    monkeypatch.setattr(manager, '_queue_front_obstacle_distance', lambda **kwargs: None)
+    dx, dy = -0.20 - 0.29374, -(0.37 + 0.003)
+    ray = round((math.atan2(dy, dx) - scan.angle_min) / scan.angle_increment)
+    scan.ranges[ray] = math.hypot(dx, dy)
+    assert manager._recovery_obstacle_present()
+    scan.ranges[ray] = 3.0
+    assert not manager._recovery_obstacle_present()
+    scan.ranges = [float('inf')] * len(scan.ranges)
+    assert manager._recovery_obstacle_present()
+
+
+def test_unchanged_blocked_motion_never_redispatches_same_goal(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    prepare_recovery(manager, monkeypatch)
+    monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: (TaskResult.FAILED, 'motion_blocked'))
+    monkeypatch.setattr(manager, '_recovery_obstacle_present', lambda: True)
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *args: True)
+    monkeypatch.setattr(manager, '_recovery_local_exit', lambda *args: False)
+    assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.FAILED
+    assert manager.navigator.goals == []
+    assert manager._navigation_failure[0] == 'PERSISTENT_OBSTACLE'
+
+
+def test_changed_blocked_motion_retries_once_after_fresh_clear_samples(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    prepare_recovery(manager, monkeypatch)
+    import robot_server.navigation_task_manager as module
+    results = iter([(TaskResult.FAILED, 'motion_blocked'), (TaskResult.SUCCEEDED, 'nav2_result')])
+    monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: next(results))
+    monkeypatch.setattr(manager, '_recovery_obstacle_present', lambda: module.time.monotonic() < 112)
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *args: True)
+    monkeypatch.setattr(manager, '_recovery_local_exit', lambda *args: False)
+    monkeypatch.setattr(manager, '_stop_direct_cmd', lambda: setattr(
+        manager.server, '_scan_generation', manager.server._scan_generation + 1))
+    assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.SUCCEEDED
+    assert len(manager.navigator.goals) == 1
+
+
 def test_clear_front_scan_does_not_erase_repeated_motion_failures(monkeypatch):
     manager = make_manager((0.0, 0.0, 0.0))
     prepare_recovery(manager, monkeypatch)

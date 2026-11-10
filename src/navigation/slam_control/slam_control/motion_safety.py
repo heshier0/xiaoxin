@@ -8,9 +8,12 @@ import numpy as np
 def scan_pose_sweep_is_safe(scan, poses, *, front=0.42507, rear=-0.29723,
                             half_width=0.352805, laser_x=0.29374,
                             laser_y=-0.003, laser_yaw=0.0, flip_y=True,
-                            forward_only=False):
-    """完整扫掠用于旋转和倒退；前进绕行检查前方覆盖及全轮廓已知障碍。"""
+                            forward_only=False, require_observation=True):
+    """检查扫掠实测障碍；恢复路径、探测和倒退另要求外缘有效观测。"""
     if scan is None or not poses:
+        return False
+    if (not require_observation and not forward_only and
+            any(abs(x) > 1e-6 or abs(y) > 1e-6 for x, y, _ in poses)):
         return False
     values = (scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max)
     if (not all(math.isfinite(v) for v in values) or len(scan.ranges) < 100 or
@@ -46,6 +49,8 @@ def scan_pose_sweep_is_safe(scan, poses, *, front=0.42507, rear=-0.29723,
         ly = -ly
     vx, vy = lc * lx - ls * ly, ls * lx + lc * ly
     valid = np.isfinite(distances) & (distances >= scan.range_min) & (distances <= scan.range_max)
+    if not require_observation and np.count_nonzero(valid) < 100:
+        return False
     for x, y, c, s in rectangles:
         ox, oy = laser_x - x, laser_y - y
         near, far = np.zeros(len(distances)), np.full(len(distances), np.inf)
@@ -61,6 +66,9 @@ def scan_pose_sweep_is_safe(scan, poses, *, front=0.42507, rear=-0.29723,
         intersects = far >= near
         if np.any(intersects & valid & (distances >= near) & (distances <= far)):
             return False
+        # 日常前进沿用碰撞链的观测策略；稀疏空槽不作空闲距离或障碍。
+        if not require_observation:
+            continue
         endpoint = np.where(intersects, far, 0.0)
         px, py = laser_x + endpoint * vx, laser_y + endpoint * vy
         needs_observation = intersects & ((px < rear) | (px > front) | (np.abs(py) > half_width))
@@ -68,6 +76,9 @@ def scan_pose_sweep_is_safe(scan, poses, *, front=0.42507, rear=-0.29723,
             needs_observation &= px >= front
         if np.any(needs_observation & (~valid | (distances < far + 0.02))):
             return False
+
+    if not require_observation:
+        return True
 
     def observed(px, py):
         # 起始车体已占据的区域不要求透过车体观测；新进入的区域必须有有效距离。

@@ -267,6 +267,46 @@ def test_front_200_degree_scan_allows_forward_but_never_proves_reverse_clear():
     assert node._pub.messages[-1].linear.x == 0.0
 
 
+def test_sparse_front_returns_do_not_stop_normal_forward_motion():
+    node = _rotation_node()
+    node._last_scan.ranges = [
+        3.0 if 160 <= i <= 560 and i % 3 == 0 else float('inf')
+        for i in range(720)]
+    command = Twist()
+    command.linear.x = 0.1
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.1
+    node._safety_watchdog()
+    assert node._pub.messages[-1].linear.x == 0.1
+
+    # 稀疏回波不能掩盖前方实测障碍，也不能覆盖上游碰撞停车。
+    node._last_scan.ranges[360] = 0.16
+    node._scan_cb(node._last_scan)
+    node._publish_safe(command)
+    assert node._pub.messages[-1].linear.x == 0.0
+    node._last_scan.ranges[360] = 3.0
+    node._scan_cb(node._last_scan)
+    node._process_collision_cmd(command, Twist(), node._last_scan, 0.0, False)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_sparse_scan_allows_daily_yaw_but_not_observed_obstacle():
+    node = _rotation_node()
+    node._last_scan.ranges = [
+        3.0 if 160 <= i <= 560 and i % 3 == 0 else float('inf')
+        for i in range(720)]
+    command = Twist()
+    command.angular.z = -0.18
+    node._process_collision_cmd(command, Twist(), node._last_scan, 0.0, False)
+    assert node._pub.messages[-1].angular.z == -0.18
+    node._last_scan.ranges[360] = 0.1
+    reported = []
+    node._report_motion_safety = lambda reason, cmd: reported.append((reason, cmd.angular.z))
+    node._process_collision_cmd(command, command, node._last_scan, 0.0, False)
+    assert node._pub.messages[-1].angular.z == 0.0
+    assert reported[-1] == ('rotation sweep occupied', -0.18)
+
+
 def test_forward_curve_checks_visible_side_obstacle_outside_stopfront_rectangle():
     node = _rotation_node()
     command = Twist()

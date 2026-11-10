@@ -79,3 +79,13 @@ def test_forward_mode_still_rejects_front_obstacle_and_missing_front_rays():
     assert not scan_pose_sweep_is_safe(message, poses, forward_only=True)
     message.ranges[359] = float('inf')
     assert not scan_pose_sweep_is_safe(message, poses, forward_only=True)
+
+
+def test_obstacle_only_forward_check_does_not_authorize_blind_recovery():
+    message = front_scan()
+    message.ranges[359] = float('inf')
+    poses = [(0.0, 0.0, 0.0), (0.08, 0.0, 0.0)]
+    assert scan_pose_sweep_is_safe(
+        message, poses, forward_only=True, require_observation=False)
+    assert not scan_pose_sweep_is_safe(message, poses, forward_only=True)
+    assert not scan_pose_sweep_is_safe(message, poses, require_observation=False)

@@ -210,13 +210,13 @@ class RotationSafetyFilter(Node):
             return 'forward sweep occupied or unobserved'
         return ''
 
-    def _publish_safe(self, cmd, status_reason=''):
+    def _publish_safe(self, cmd, status_reason='', requested_cmd=None):
         # 所有出口（包括对桩旁路、旋转放行）共用同一个最终停车判断。
         with self._lock:
             self._last_requested_cmd = cmd
             reason = self._hardware_stop_reason(cmd, time.monotonic())
         self._pub.publish(Twist() if reason else cmd)
-        self._report_motion_safety(reason or status_reason, cmd)
+        self._report_motion_safety(reason or status_reason, requested_cmd or cmd)
         if reason:
             self._log_throttled('_last_block_log', 'Final motion stop: %s' % reason)
 
@@ -291,13 +291,13 @@ class RotationSafetyFilter(Node):
             abs(raw_cmd.angular.z) >= self.angular_epsilon)
         if rotation_requested:
             if scan is None or scan_age > self.scan_timeout:
-                self._publish_blocked(Twist(), 'scan unavailable or stale')
+                self._publish_blocked(raw_cmd, 'scan unavailable or stale')
                 return
             if not self._depth_allows_override():
-                self._publish_blocked(Twist(), 'depth obstacle active')
+                self._publish_blocked(raw_cmd, 'depth obstacle active')
                 return
             if not self._rotation_sweep_is_safe(scan, raw_cmd.angular.z):
-                self._publish_blocked(Twist(), 'rotation sweep occupied')
+                self._publish_blocked(raw_cmd, 'rotation sweep occupied')
                 return
 
         if not self._should_consider_release(raw_cmd, collision_cmd):
@@ -311,7 +311,7 @@ class RotationSafetyFilter(Node):
             return
 
         if scan is None or scan_age > self.scan_timeout:
-            self._publish_blocked(collision_cmd, 'scan unavailable or stale')
+            self._publish_blocked(raw_cmd, 'scan unavailable or stale')
             return
 
         if self._rotation_sweep_is_safe(scan, raw_cmd.angular.z):
@@ -324,7 +324,7 @@ class RotationSafetyFilter(Node):
                 'Released in-place yaw command %.3f rad/s after sweep check' % released.angular.z)
             return
 
-        self._publish_blocked(collision_cmd, 'rotation sweep occupied')
+        self._publish_blocked(raw_cmd, 'rotation sweep occupied')
 
     def _is_docking_bypass_command(self, raw_cmd):
         """旁路仅限状态与命令均新鲜的对桩低速动作。"""
@@ -384,17 +384,24 @@ class RotationSafetyFilter(Node):
                 radius = cmd.linear.x / cmd.angular.z
                 x, y = radius * math.sin(angle), radius * (1.0 - math.cos(angle))
             poses.append((x, y, angle))
-        safe = scan_pose_sweep_is_safe(scan, poses, forward_only=True, **self._motion_geometry())
+        safe = scan_pose_sweep_is_safe(
+            scan, poses, forward_only=True, require_observation=False,
+            **self._motion_geometry())
         self._forward_safety_cache = (key, safe)
         return safe
 
     def _rotation_sweep_is_safe(self, scan, angular_z):
+        if not self._scan_is_usable(scan):
+            return False
         total_angle = max(self.min_prediction_angle, abs(angular_z) * self.prediction_time)
         direction = 1.0 if angular_z >= 0.0 else -1.0
-        return rotation_scan_is_safe(scan, direction * total_angle, **self._motion_geometry())
+        # 日常转向恢复发布前的实测障碍策略；主动整圈探测仍单独要求完整观测。
+        return rotation_scan_is_safe(
+            scan, direction * total_angle, require_observation=False,
+            **self._motion_geometry())
 
-    def _publish_blocked(self, collision_cmd, reason):
-        self._publish_safe(collision_cmd, reason)
+    def _publish_blocked(self, requested_cmd, reason):
+        self._publish_safe(Twist(), reason, requested_cmd=requested_cmd)
         self._log_throttled('_last_block_log', 'Kept collision stop for yaw: %s' % reason)
 
     def _log_throttled(self, attr, text):
