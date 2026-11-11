@@ -39,6 +39,7 @@ from robot_server.bag_recorder import BagRecorder
 from robot_server.navigation_data_health import NavigationDataHealth
 
 from slam_control.site_paths import bag_dir, map_dir, state_dir, log_dir
+from slam_control.recent_retrace import RecentForwardTrail
 
 
 # --- 状态枚举定义 ---
@@ -69,7 +70,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261110-navigation-seams"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261110-retrace-recovery"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -574,6 +575,7 @@ class NavigationServer:
         self._odom_lock = threading.Lock()
         self._latest_odom = None
         self._latest_odom_time = 0.0
+        self._retrace_trail = RecentForwardTrail()
         self._scan_lock = threading.Lock()
         self._last_scan = None
         self._last_scan_time = 0.0
@@ -2448,6 +2450,7 @@ class NavigationServer:
         with self._odom_lock:
             self._latest_odom = msg
             self._latest_odom_time = time.monotonic()
+            self._retrace_trail.observe(msg, self._latest_odom_time, time.time())
 
     def _alarm_state_callback(self, msg):
         try:
@@ -2722,8 +2725,10 @@ class NavigationServer:
     def _publish_velocity_owner(self):
         manager = getattr(self, 'task_manager', None)
         owner = getattr(manager, '_velocity_owner', 'idle')
-        if owner == 'alignment':
+        if owner in {'alignment', 'escape'}:
             if time.monotonic() - getattr(manager, '_velocity_owner_time', 0.0) > 0.5:
+                owner = 'idle'
+            if owner == 'escape' and (not manager.active.is_set() or manager._cancel_requested.is_set()):
                 owner = 'idle'
         elif owner in {'controller', 'recovery'}:
             if manager is None or not manager.active.is_set() or manager._cancel_requested.is_set():

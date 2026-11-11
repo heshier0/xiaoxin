@@ -61,7 +61,7 @@ private:
     } else if (path_.poses.empty() || ++failures_ >= 3) {
       return BT::NodeStatus::FAILURE;
     }
-    // 返回的旧路径还必须通过树中的 IsPathValid，才允许继续跟踪。
+    // 短暂规划失败保留旧路径，实时停车仍由最终安全链执行。
     setOutput("path", path_);
     return BT::NodeStatus::SUCCESS;
   }

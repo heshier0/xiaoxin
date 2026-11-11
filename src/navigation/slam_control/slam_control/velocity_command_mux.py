@@ -114,7 +114,7 @@ class VelocityCommandMux(Node):
             return set()
         return {
             'controller': {'controller'}, 'recovery': {'recovery'},
-            'alignment': {'alignment'}, 'docking': {'alignment'},
+            'alignment': {'alignment'}, 'escape': {'alignment'}, 'docking': {'alignment'},
         }.get(self._owner, set())
 
     def _docking_state_cb(self, message):

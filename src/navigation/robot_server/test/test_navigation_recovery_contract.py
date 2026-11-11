@@ -61,8 +61,11 @@ def pose_message():
                                                 orientation=SimpleNamespace(z=0.0, w=1.0)))
 
 
-@pytest.mark.parametrize('front_only,obstacle_left', [(False, False), (True, False), (True, True)])
-def test_local_exit_uses_validated_path_with_rpp_and_leaves_original_goal_to_caller(monkeypatch, front_only, obstacle_left):
+@pytest.mark.parametrize('front_only,obstacle_left,mode', [
+    (False, False, 'normal'), (True, False, 'normal'), (True, True, 'normal'),
+    (True, False, 'first_execution_fails'), (True, False, 'partial_progress'),
+    (True, False, 'wide_candidate'), (True, False, 'map_jump')])
+def test_local_exit_uses_validated_path_with_rpp_and_leaves_original_goal_to_caller(monkeypatch, front_only, obstacle_left, mode):
     manager = make_manager((0.0, 0.0, 0.0))
     prepare_recovery(manager, monkeypatch)
     module = __import__(NavigationTaskManager.__module__, fromlist=['PoseStamped'])
@@ -79,9 +82,13 @@ def test_local_exit_uses_validated_path_with_rpp_and_leaves_original_goal_to_cal
     manager.server._last_scan_monotonic = 99.9
     manager.navigator.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: None))
     plans, followed = [], []
+    odom = {'pose': (0.0, 0.0, 0.0)}
+    manager._get_latest_odom_pose = lambda **kwargs: odom['pose']
 
     def plan(start, end, **kwargs):
         plans.append((start, end, kwargs))
+        if mode == 'wide_candidate' and end.pose.position.x <= 1.0:
+            return None
         points = []
         for i in range(11):
             point = pose_message()
@@ -94,13 +101,29 @@ def test_local_exit_uses_validated_path_with_rpp_and_leaves_original_goal_to_cal
 
     def follow(path, **kwargs):
         followed.append((path, kwargs))
+        if mode == 'first_execution_fails' and len(followed) == 1:
+            return True
         end = path.poses[-1].pose.position
         manager.navigator.pose = (end.x, end.y, 0.0)
+        if mode != 'map_jump':
+            odom['pose'] = manager.navigator.pose
         return True
 
     manager.navigator.followPath = follow
+    if mode in {'first_execution_fails', 'partial_progress'}:
+        manager._wait_navigation_attempt = lambda _: (
+            TaskResult.FAILED if mode == 'partial_progress' or len(followed) == 1
+            else TaskResult.SUCCEEDED, 'nav2_result')
+    if mode == 'map_jump':
+        assert not manager._recovery_local_exit(2.0, 0.0, 0.0, 180.0)
+        assert manager.navigator.cancel_count > 0
+        return
     assert manager._recovery_local_exit(2.0, 0.0, 0.0, 180.0)
-    assert len(plans) == (3 if obstacle_left else 2) and len(followed) == 1
+    expected_plans = 4 if mode == 'first_execution_fails' else 6 if mode == 'wide_candidate' else 3 if obstacle_left else 2
+    assert len(plans) == expected_plans
+    assert len(followed) == (2 if mode == 'first_execution_fails' else 1)
+    if mode == 'wide_candidate':
+        assert followed[0][0].poses[-1].pose.position.x == pytest.approx(1.4)
     assert followed[0][0] is not None
     assert followed[0][1]['controller_id'] == 'FollowPath'
     assert plans[-1][1].pose.position.x == 2.0
@@ -167,6 +190,37 @@ def test_turn_recovery_checks_swept_side_instead_of_front_corridor(monkeypatch):
     assert manager._recovery_obstacle_present()
 
 
+def test_forward_recovery_uses_the_same_sweep_and_front_start_as_final_filter(monkeypatch):
+    manager = make_manager((0, 0, 0))
+    recovery_clock(monkeypatch)
+    scan = make_full_scan()
+    manager.server._last_scan = scan
+    manager._recovery_blocked_motion = {'requested_vx': 0.3, 'requested_wz': 0.0}
+    boundaries = []
+    monkeypatch.setattr(manager, '_queue_front_obstacle_distance',
+                        lambda **kwargs: boundaries.append(kwargs) or None)
+    def put_point(message, x, y):
+        dx, dy = x - 0.29374, -(y + 0.003)
+        index = round((math.atan2(dy, dx) - message.angle_min) / message.angle_increment)
+        message.ranges[index] = math.hypot(dx, dy)
+    put_point(scan, 0.275, -0.18)
+    put_point(scan, 0.294, -0.325)
+    assert not manager._recovery_obstacle_present()
+    assert boundaries[-1]['min_x'] == 0.38 and boundaries[-1]['min_points'] == 4
+    put_point(scan, 0.55, 0.0)
+    assert manager._recovery_obstacle_present()
+
+
+def test_execution_failure_stops_queue_without_marking_next_patrol_point_unreachable():
+    manager = make_manager((0, 0, 0))
+    manager._navigation_failure = ('NAV2_SYSTEM_ERROR', 'No safe forward action')
+    manager.server.queue_continue_on_segment_failure = True
+    summary = {'completed': [], 'failed': [], 'skipped': [], 'total': 5}
+    assert not manager._queue_skip_or_fail_segment(
+        1, 5, {'tag': 'tag_4'}, TaskResult.FAILED, summary, 1, 'No safe forward action')
+    assert len(summary['failed']) == 1 and not summary['skipped']
+
+
 def test_unchanged_blocked_motion_never_redispatches_same_goal(monkeypatch):
     manager = make_manager((0, 0, 0))
     prepare_recovery(manager, monkeypatch)
@@ -176,7 +230,7 @@ def test_unchanged_blocked_motion_never_redispatches_same_goal(monkeypatch):
     monkeypatch.setattr(manager, '_recovery_local_exit', lambda *args: False)
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.FAILED
     assert manager.navigator.goals == []
-    assert manager._navigation_failure[0] == 'PERSISTENT_OBSTACLE'
+    assert manager._navigation_failure[0] == 'NAV2_SYSTEM_ERROR'
 
 
 def test_changed_blocked_motion_retries_once_after_fresh_clear_samples(monkeypatch):

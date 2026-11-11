@@ -8,8 +8,9 @@ import threading
 import time
 
 from geometry_msgs.msg import PoseStamped, Twist
-from slam_control.motion_safety import rotation_scan_is_safe, scan_pose_sweep_is_safe
+from slam_control.motion_safety import forward_scan_is_safe, rotation_scan_is_safe, scan_pose_sweep_is_safe
 from robot_server.navigation_errors import PoseUnavailableError
+from slam_control.recent_retrace import retrace_progress
 
 
 logger = logging.getLogger("NavigationTaskManager")
@@ -1121,6 +1122,9 @@ class NavigationTaskManager:
         if scan is None:
             return False
         origin = self.navigator.getCurrentPose()
+        odom_origin = self._get_latest_odom_pose(max_age=0.35)
+        if odom_origin is None or not all(math.isfinite(v) for v in odom_origin):
+            return False
         c, s = math.cos(origin[2]), math.sin(origin[2])
 
         def pose_message(px, py, yaw):
@@ -1131,8 +1135,15 @@ class NavigationTaskManager:
             pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
             return pose
 
-        for forward, lateral in ((0.7, 0.25), (0.7, -0.25), (1.0, 0.5), (1.0, -0.5)):
+        for forward, lateral in ((0.7, 0.25), (0.7, -0.25), (1.0, 0.5), (1.0, -0.5),
+                                 (1.4, 0.65), (1.4, -0.65), (1.7, 0.75), (1.7, -0.75)):
             if deadline - time.monotonic() < 15.0 or self._recovery_canceled():
+                return False
+            healthy, _ = self._recovery_health()
+            with self._scan_lock:
+                scan = self._last_scan
+                scan_age = time.monotonic() - self._last_scan_monotonic
+            if not healthy or scan is None or not 0.0 <= scan_age <= 0.35:
                 return False
             ex, ey = origin[0] + c * forward - s * lateral, origin[1] + s * forward + c * lateral
             key = (round(ex / 0.25), round(ey / 0.25))
@@ -1158,10 +1169,10 @@ class NavigationTaskManager:
             # 停车区比底盘前缘更长，候选路径须同时满足它，避免有路却持续被拦停。
             length = sum(math.hypot(b[0] - a[0], b[1] - a[1])
                          for a, b in zip(local_poses, local_poses[1:]))
-            if length > 2.0:
+            if length > 2.5:
                 continue
-            if (not scan_pose_sweep_is_safe(scan, local_poses, forward_only=True) or
-                    not scan_pose_sweep_is_safe(scan, local_poses, front=0.75, forward_only=True)):
+            if (not scan_pose_sweep_is_safe(scan, local_poses, forward_only=True, require_observation=False) or
+                    not scan_pose_sweep_is_safe(scan, local_poses, front=0.75, forward_only=True, require_observation=False)):
                 continue
             onward = self.navigator.getPath(
                 exit_pose, pose_message(x, y, theta), planner_id='GridBased', use_start=True)
@@ -1182,16 +1193,16 @@ class NavigationTaskManager:
             stamp = current_scan.header.stamp.sec + current_scan.header.stamp.nanosec * 1e-9
             if not -0.05 <= time.time() - stamp <= 0.35:
                 return False
-            if (not scan_pose_sweep_is_safe(current_scan, local_poses, forward_only=True) or
-                    not scan_pose_sweep_is_safe(current_scan, local_poses, front=0.75, forward_only=True)):
+            if (not scan_pose_sweep_is_safe(current_scan, local_poses, forward_only=True, require_observation=False) or
+                    not scan_pose_sweep_is_safe(current_scan, local_poses, front=0.75, forward_only=True, require_observation=False)):
                 continue
-            self._recovery_tried_exits.add(key)
             self._recovery_event(2, 'local_exit', f'waypoint=({ex:.2f},{ey:.2f})')
             accepted = self._dispatch_nav2_action(lambda: self.navigator.followPath(
                 path, controller_id='FollowPath', goal_checker_id='position_goal_checker'))
             result = self.TaskResult.FAILED
             try:
                 if accepted:
+                    self._recovery_tried_exits.add(key)
                     result, _ = self._wait_navigation_attempt(min(deadline, time.monotonic() + 25.0))
             finally:
                 stopped = self._cancel_queue_nav_and_wait('local_exit_handoff', timeout_sec=3.0)
@@ -1200,8 +1211,21 @@ class NavigationTaskManager:
                     self._set_navigation_failure('NAV2_CANCEL_TIMEOUT', 'Local exit action did not stop.')
                     raise TimeoutError('Local exit action did not stop')
             actual = self.navigator.getCurrentPose()
-            return (result == self.TaskResult.SUCCEEDED and
-                    math.hypot(actual[0] - origin[0], actual[1] - origin[1]) >= 0.12)
+            odom_actual = self._get_latest_odom_pose(max_age=0.35)
+            healthy, _ = self._recovery_health()
+            if not healthy or odom_actual is None or not all(math.isfinite(v) for v in odom_actual):
+                return False
+            moved = math.hypot(odom_actual[0] - odom_origin[0], odom_actual[1] - odom_origin[1])
+            if self._recovery_canceled() or result == self.TaskResult.CANCELED:
+                return False
+            if (result == self.TaskResult.SUCCEEDED and moved >= 0.12) or moved >= 0.25:
+                self._recovery_event(2, 'local_exit_progress', f'odom_displacement={moved:.3f}')
+                return True
+            if (math.hypot(actual[0] - origin[0], actual[1] - origin[1]) > 0.05 or
+                    abs(self._normalize_angle(actual[2] - origin[2])) > 0.10):
+                # 已改变起点但尚未脱离时，交回外层从新位姿重规划，不能复用旧路径。
+                return False
+            # 当前候选没有带来实际位移，取消确认后继续检查另一个方向。
         return False
 
     def _wait_navigation_with_recovery(self, x, y, theta, deadline=None, behavior_tree=None):
@@ -1213,8 +1237,105 @@ class NavigationTaskManager:
         with self.navigator.operation_budget(deadline, self._recovery_canceled):
             return self._run_navigation_recovery(x, y, theta, result, cause, deadline, behavior_tree)
 
+    def _wait_retrace_stop(self, deadline):
+        """交接前用新鲜里程计确认车体已经停稳。"""
+        previous, stable_since = None, time.monotonic()
+        while time.monotonic() < deadline:
+            self._publish_direct_cmd()
+            pose = self._get_latest_odom_pose(max_age=0.35)
+            if pose is None:
+                return False
+            now = time.monotonic()
+            if (previous is None or math.hypot(pose[0] - previous[0], pose[1] - previous[1]) > 0.003 or
+                    abs(self._normalize_angle(pose[2] - previous[2])) > 0.01):
+                previous, stable_since = pose, now
+            elif now - stable_since >= 0.3:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _recovery_retrace(self, x, y, deadline):
+        """普通导航沿近期直行轨迹回退，停稳后小角度转向再交回规划。"""
+        if (self._recovery_canceled() or deadline - time.monotonic() < 12.0 or
+                bool(getattr(self.server, '_docking_collision_bypass_active', False))):
+            return False
+        trail = getattr(self.server, '_retrace_trail', None)
+        if trail is None:
+            return False
+        with self.server._odom_lock:
+            corridor = trail.corridor(time.monotonic())
+        if corridor is None or not self._recovery_health()[0]:
+            return False
+        if not self._cancel_queue_nav_and_wait('retrace_handoff', timeout_sec=3.0):
+            raise TimeoutError('Previous action did not stop before retrace')
+        # 两个节点各自保存轨迹，预留独立取样和控制权心跳的差异。
+        distance = min(0.25, corridor[1] - 0.02)
+        if distance < 0.10:
+            return False
+        self._recovery_event(2, 'retrace_backup', f'distance={distance:.3f}')
+        backup_deadline = min(deadline, time.monotonic() + 10.0)
+        moved = 0.0
+        try:
+            while time.monotonic() < backup_deadline:
+                if (self._recovery_canceled() or not self._recovery_health()[0] or
+                        bool(getattr(self.server, '_docking_collision_bypass_active', False))):
+                    return False
+                pose = self._get_latest_odom_pose(max_age=0.35)
+                moved = retrace_progress(corridor, pose) if pose is not None else None
+                if moved is None:
+                    return False
+                if moved >= distance:
+                    break
+                self._publish_direct_cmd(-0.05, 0.0, velocity_owner='escape')
+                time.sleep(0.1)
+            else:
+                return False
+        finally:
+            self._stop_direct_cmd()
+            if not self._wait_retrace_stop(min(deadline, time.monotonic() + 2.0)):
+                raise TimeoutError('Retrace did not stop before turn')
+        origin = self._get_latest_odom_pose(max_age=0.35)
+        if origin is None or self._recovery_canceled():
+            return False
+        map_pose = self.navigator.getCurrentPose()
+        side = math.copysign(1.0, -(x - map_pose[0]) * math.sin(map_pose[2]) +
+                             (y - map_pose[1]) * math.cos(map_pose[2]))
+        for angle in (side * 0.45, -side * 0.45):
+            with self._scan_lock:
+                scan = self._last_scan
+            if not rotation_scan_is_safe(scan, angle, require_observation=False):
+                continue
+            self._recovery_event(2, 'retrace_turn', f'angle={angle:.3f}')
+            turn_deadline = min(deadline, time.monotonic() + 6.0)
+            try:
+                while time.monotonic() < turn_deadline:
+                    if self._recovery_canceled() or not self._recovery_health()[0]:
+                        return False
+                    pose = self._get_latest_odom_pose(max_age=0.35)
+                    if pose is None:
+                        return False
+                    remaining = self._normalize_angle(origin[2] + angle - pose[2])
+                    if abs(remaining) <= 0.05:
+                        break
+                    with self._scan_lock:
+                        scan = self._last_scan
+                    if not rotation_scan_is_safe(scan, remaining, require_observation=False):
+                        break
+                    self._publish_direct_cmd(0.0, math.copysign(0.15, remaining))
+                    time.sleep(0.1)
+            finally:
+                self._stop_direct_cmd()
+                if not self._wait_retrace_stop(min(deadline, time.monotonic() + 2.0)):
+                    raise TimeoutError('Retrace turn did not stop before replanning')
+            break
+        if self._recovery_canceled():
+            return False
+        self._recovery_event(2, 'retrace_replan', f'odom_backward={moved:.3f}')
+        return True
+
     def _run_navigation_recovery(self, x, y, theta, result, cause, deadline, behavior_tree):
         blocked_attempts = 0
+        retrace_attempted = False
         blocked_since = None
         blocked_kind = None
         blocked_pose = None
@@ -1267,6 +1388,13 @@ class NavigationTaskManager:
                         blocked_attempts += 1
                         if blocked_since is None:
                             blocked_since = time.monotonic()
+                        if kind == 'obstacle' and not retrace_attempted:
+                            retrace_attempted = True
+                            if self._recovery_retrace(x, y, deadline):
+                                blocked_pose = self.navigator.getCurrentPose()
+                                self._recovery_blocked_motion = None
+                                cause = 'local_exit_completed'
+                                continue
                         if blocked_attempts >= 2 and self._recovery_local_exit(x, y, theta, deadline):
                             blocked_attempts, blocked_since = 0, None
                             blocked_pose = self.navigator.getCurrentPose()
@@ -1275,8 +1403,10 @@ class NavigationTaskManager:
                         if blocked_attempts >= 4 and time.monotonic() - blocked_since >= 20.0:
                             path_available = self._recovery_target_has_path(x, y, theta, deadline)
                             if not path_available or (kind == 'obstacle' and self._recovery_obstacle_present()):
-                                code = 'PERSISTENT_OBSTACLE' if path_available else 'GOAL_UNREACHABLE'
-                                self._set_navigation_failure(code, 'Target remains blocked with healthy navigation data.')
+                                code = 'NAV2_SYSTEM_ERROR' if path_available else 'GOAL_UNREACHABLE'
+                                self._set_navigation_failure(code,
+                                    'A global path exists but no safe forward recovery was executable.'
+                                    if path_available else 'Target has no path on healthy navigation data.')
                                 self._recovery_event(5, 'waiting_revisit', code)
                                 return self.TaskResult.FAILED
                             blocked_attempts, blocked_since = 0, None
@@ -1315,7 +1445,8 @@ class NavigationTaskManager:
                         if data_failed:
                             cause = 'data_unavailable'
                             continue
-                        if not obstacle_cleared and spin_result != self.TaskResult.SUCCEEDED:
+                        if (not obstacle_cleared and spin_result != self.TaskResult.SUCCEEDED and
+                                not self._recovery_target_has_path(x, y, theta, deadline)):
                             for clear_attempt in range(3):
                                 try:
                                     self.navigator.clearAllCostmaps()
@@ -2112,12 +2243,12 @@ class NavigationTaskManager:
             time.sleep(0.5)
         return self.navigator.getResult()
 
-    def _publish_direct_cmd(self, linear_x=0.0, angular_z=0.0):
+    def _publish_direct_cmd(self, linear_x=0.0, angular_z=0.0, velocity_owner='alignment'):
         moving = abs(linear_x) > 1e-9 or abs(angular_z) > 1e-9
         if moving:
-            self._velocity_owner = 'alignment'
+            self._velocity_owner = velocity_owner
             self._velocity_owner_time = time.monotonic()
-        elif getattr(self, '_velocity_owner', 'idle') == 'alignment':
+        elif getattr(self, '_velocity_owner', 'idle') in {'alignment', 'escape'}:
             self._velocity_owner = 'idle'
         cmd = Twist()
         cmd.linear.x = float(linear_x)
@@ -4228,6 +4359,13 @@ class NavigationTaskManager:
         }
         summary['failed'].append(failure)
 
+        code = (self._navigation_failure or ('', ''))[0]
+        if code in {'NAV2_SYSTEM_ERROR', 'NAV2_DATA_UNAVAILABLE', 'RECOVERY_EXHAUSTED',
+                    'NAV2_CANCEL_TIMEOUT', 'PLANNER_TIMEOUT', 'COSTMAP_REFRESH_TIMEOUT'}:
+            # 动作或数据链失败不是点位不可达证据，不让队列连续跳过正常点位。
+            logger.error('Queue stopped at %s because navigation execution failed: %s', label, code)
+            return False
+
         if reason == "blocked_obstacle":
             logger.error(
                 "Queue segment %d/%d %s remains blocked after deterministic obstacle recovery; "
@@ -4263,6 +4401,19 @@ class NavigationTaskManager:
         """放弃前再查当前观测，过期的碰撞日志不能证明行人还在。"""
         motion = self._recovery_blocked_motion or {}
         vx, wz = motion.get('requested_vx', 0.0), motion.get('requested_wz', 0.0)
+        if vx > 0.012:
+            with self._scan_lock:
+                scan = self._last_scan
+            if not forward_scan_is_safe(scan, vx, wz):
+                return True
+            # 前方停车带从车头开始，不把车体内部的回波当作前方障碍。
+            if self._queue_front_obstacle_distance(max_x=0.75, min_x=0.38,
+                    half_width=0.353, min_points=4) is not None:
+                return True
+            with self._depth_status_lock:
+                status = self._depth_status
+                age = time.monotonic() - self._depth_status_time
+            return bool(status and 0.0 <= age <= 1.5 and status.get('front_obstacle_detected') is True)
         if abs(vx) <= 0.012 and abs(wz) >= 0.03:
             with self._scan_lock:
                 scan = self._last_scan
@@ -4283,7 +4434,7 @@ class NavigationTaskManager:
             age = time.monotonic() - self._depth_status_time
         return bool(status and 0.0 <= age <= 1.5 and status.get('front_obstacle_detected') is True)
 
-    def _queue_front_obstacle_distance(self, max_x=None, half_width=None):
+    def _queue_front_obstacle_distance(self, max_x=None, half_width=None, min_x=0.05, min_points=1):
         """Return the closest obstacle in the robot's forward center corridor.
 
         This deliberately uses the validated 2D lidar path. The D435i remains
@@ -4306,6 +4457,7 @@ class NavigationTaskManager:
         limit_x = float(max_x if max_x is not None else self.queue_obstacle_replan_distance)
         half_width = float(self.queue_obstacle_front_half_width if half_width is None else half_width)
         closest = None
+        count = 0
         angle = float(scan.angle_min)
         for raw_range in scan.ranges:
             if math.isfinite(raw_range) and scan.range_min <= raw_range <= scan.range_max:
@@ -4323,10 +4475,11 @@ class NavigationTaskManager:
                     + self.queue_stuck_laser_sin_yaw * lx
                     + self.queue_stuck_laser_cos_yaw * ly
                 )
-                if 0.05 <= x <= limit_x and abs(y) <= half_width:
+                if min_x <= x <= limit_x and abs(y) <= half_width:
+                    count += 1
                     closest = x if closest is None else min(closest, x)
             angle += float(scan.angle_increment)
-        return closest
+        return closest if count >= min_points else None
 
     def _cancel_queue_nav_and_wait(self, label, timeout_sec=3.0):
         self._velocity_owner = 'idle'

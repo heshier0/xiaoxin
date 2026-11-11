@@ -8,11 +8,18 @@ import numpy as np
 def scan_pose_sweep_is_safe(scan, poses, *, front=0.42507, rear=-0.29723,
                             half_width=0.352805, laser_x=0.29374,
                             laser_y=-0.003, laser_yaw=0.0, flip_y=True,
-                            forward_only=False, require_observation=True):
+                            forward_only=False, require_observation=True,
+                            body_bounds=(0.37007, -0.24223, 0.297805),
+                            retrace_only=False):
     """检查扫掠实测障碍；恢复路径、探测和倒退另要求外缘有效观测。"""
     if scan is None or not poses:
         return False
-    if (not require_observation and not forward_only and
+    if retrace_only and (require_observation or forward_only or
+            any(not -0.30 <= x <= 0 or abs(y) > 1e-6 or abs(yaw) > 1e-6
+                for x, y, yaw in poses) or
+            any(b[0] > a[0] for a, b in zip(poses, poses[1:]))):
+        return False
+    if (not require_observation and not forward_only and not retrace_only and
             any(abs(x) > 1e-6 or abs(y) > 1e-6 for x, y, _ in poses)):
         return False
     values = (scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max)
@@ -49,8 +56,28 @@ def scan_pose_sweep_is_safe(scan, poses, *, front=0.42507, rear=-0.29723,
         ly = -ly
     vx, vy = lc * lx - ls * ly, ls * lx + lc * ly
     valid = np.isfinite(distances) & (distances >= scan.range_min) & (distances <= scan.range_max)
-    if not require_observation and np.count_nonzero(valid) < 100:
+    body_front, body_rear, body_half_width = body_bounds
+    if (not all(math.isfinite(v) for v in body_bounds) or
+            body_rear >= body_front or body_half_width <= 0):
         return False
+    measured = np.where(valid, distances, 0.0)
+    points_x, points_y = laser_x + measured * vx, laser_y + measured * vy
+    # 与代价地图足迹清除一致：起始实体轮廓内的回波不当作外部碰撞点。
+    # 仍保留原始射线用于下方观测覆盖验证，不能据此证明车体后方空闲。
+    inside_body = ((points_x > body_rear) & (points_x < body_front) &
+                   (np.abs(points_y) < body_half_width))
+    obstacles = valid & ~inside_body
+    if not require_observation and np.count_nonzero(obstacles) < 100:
+        return False
+    initial_padding = ((points_x >= rear) & (points_x <= front) &
+                       (np.abs(points_y) <= half_width))
+
+    def body_clearance(px, py):
+        dx = np.maximum(np.maximum(body_rear - px, px - body_front), 0.0)
+        dy = np.maximum(np.abs(py) - body_half_width, 0.0)
+        return np.hypot(dx, dy)
+
+    initial_clearance = body_clearance(points_x, points_y)
     for x, y, c, s in rectangles:
         ox, oy = laser_x - x, laser_y - y
         near, far = np.zeros(len(distances)), np.full(len(distances), np.inf)
@@ -64,7 +91,17 @@ def scan_pose_sweep_is_safe(scan, poses, *, front=0.42507, rear=-0.29723,
             if not low <= position <= high:
                 far[parallel] = -np.inf
         intersects = far >= near
-        if np.any(intersects & valid & (distances >= near) & (distances <= far)):
+        collision_points = obstacles
+        if not require_observation:
+            # 已侵入安全边距但尚未接触实体的点，只允许保持或增大间距的离开动作。
+            # 新进入扫掠区域的障碍仍使用完整安全边距；朝障碍靠近仍停车。
+            relative_x = c * (points_x - x) + s * (points_y - y)
+            relative_y = -s * (points_x - x) + c * (points_y - y)
+            clearance = body_clearance(relative_x, relative_y)
+            escaping = initial_padding & (clearance > 0.0) & (
+                clearance >= initial_clearance - 1e-6)
+            collision_points = obstacles & ~escaping
+        if np.any(intersects & collision_points & (distances >= near) & (distances <= far)):
             return False
         # 日常前进沿用碰撞链的观测策略；稀疏空槽不作空闲距离或障碍。
         if not require_observation:
@@ -126,3 +163,23 @@ def rotation_scan_is_safe(scan, angle, **geometry):
     steps = max(1, math.ceil(abs(angle) / 0.04))
     return scan_pose_sweep_is_safe(
         scan, [(0.0, 0.0, angle * i / steps) for i in range(steps + 1)], **geometry)
+
+
+def forward_scan_is_safe(scan, linear_x, angular_z, prediction_time=0.8, **geometry):
+    """最终出口和恢复共用相同的前进圆弧及实测障碍判据。"""
+    if not all(math.isfinite(v) for v in (linear_x, angular_z, prediction_time)):
+        return False
+    if linear_x <= 0 or prediction_time <= 0:
+        return False
+    poses = []
+    for step in range(5):
+        elapsed = prediction_time * step / 4
+        angle = angular_z * elapsed
+        if abs(angular_z) < 1e-6:
+            x, y = linear_x * elapsed, 0.0
+        else:
+            radius = linear_x / angular_z
+            x, y = radius * math.sin(angle), radius * (1.0 - math.cos(angle))
+        poses.append((x, y, angle))
+    return scan_pose_sweep_is_safe(
+        scan, poses, forward_only=True, require_observation=False, **geometry)

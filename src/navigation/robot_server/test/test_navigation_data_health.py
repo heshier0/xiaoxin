@@ -81,3 +81,11 @@ def test_malformed_consumer_message_never_enables_navigation(monkeypatch):
     ('Control loop missed its desired rate', None)])
 def test_log_categories_do_not_treat_every_warning_as_an_obstacle(text, expected):
     assert classify_nav2_fault('controller_server', text) == expected
+
+
+def test_smoother_collision_is_path_failure_instead_of_system_retry(monkeypatch):
+    monitor, now, update = healthy_monitor(monkeypatch)
+    monitor.fault('smoother_server', 'Smoothed path leads to a collision at x: 2.633760, y: 0.485354')
+    monitor.fault('bt_navigator', 'Goal failed')
+    assert monitor.failure_kind() == 'path'
+    assert monitor.snapshot()['ready']

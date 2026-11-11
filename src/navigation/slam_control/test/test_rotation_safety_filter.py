@@ -91,6 +91,92 @@ def test_unsafe_rotation_is_stopped_even_when_collision_monitor_allows_it():
     assert node._pub.messages[-1].angular.z == 0.0
 
 
+def _escape_node():
+    from test_recent_retrace import trail
+    node = _rotation_node()
+    now = time.monotonic()
+    node._retrace_trail = trail()
+    node._retrace_trail.samples = type(node._retrace_trail.samples)(
+        (now - (104 - stamp), pose, frame)
+        for stamp, pose, frame in node._retrace_trail.samples)
+    node._escape_owner = 'idle'
+    node._escape_owner_time = 0.0
+    node._escape_corridor = None
+    node._depth_status = None
+    node._depth_status_time = 0.0
+    node._escape_owner_cb(types.SimpleNamespace(data='escape'))
+    node._last_raw_time = now
+    return node
+
+
+def test_retrace_releases_front_stop_under_independent_trail_guard():
+    node = _escape_node()
+    node._last_scan.angle_min = -math.radians(100)
+    node._last_scan.angle_increment = math.radians(200) / 719
+    cmd = Twist()
+    cmd.linear.x = -0.05
+    node._process_collision_cmd(cmd, Twist(), node._last_scan, 0.0, False)
+    assert node._pub.messages[-1].linear.x == -0.05
+    node._escape_owner = 'alignment'
+    node._publish_safe(cmd)
+    assert node._pub.messages[-1].linear.x == 0.0
+
+
+def test_retrace_expires_and_stops_at_distance_even_with_owner_heartbeat():
+    for failure in ('owner', 'raw', 'odom', 'deadline', 'distance', 'lateral', 'yaw', 'hardware', 'speed', 'depth'):
+        node = _escape_node()
+        cmd = Twist()
+        cmd.linear.x = -0.05
+        if failure == 'owner':
+            node._escape_owner_time -= 1
+        elif failure == 'raw':
+            node._last_raw_time -= 1
+        elif failure == 'odom':
+            node._retrace_trail.samples[-1] = (time.monotonic() - 1, (0.4, 0, 0), ('odom', 'base_link'))
+        elif failure == 'deadline':
+            node._escape_started -= 13
+        elif failure in {'distance', 'lateral', 'yaw'}:
+            pose = {'distance': (0.14, 0, 0), 'lateral': (0.3, 0.04, 0), 'yaw': (0.3, 0, 0.1)}[failure]
+            node._retrace_trail.samples[-1] = (time.monotonic(), pose, ('odom', 'base_link'))
+        elif failure == 'hardware':
+            node._alarm_values['back_collision'] = 0
+        elif failure == 'speed':
+            cmd.linear.x = -0.1
+        elif failure == 'depth':
+            node.use_depth_obstacles = True
+        node._process_collision_cmd(cmd, Twist(), node._last_scan, 0.0, False)
+        assert node._pub.messages[-1].linear.x == 0.0, failure
+
+
+def test_docking_bypass_remains_independent_of_expired_retrace():
+    node = _escape_node()
+    node._escape_started -= 13
+    node._docking_bypass = True
+    node._docking_state = 'BACK_IN_CONTACT'
+    node._docking_state_time = time.monotonic()
+    node._last_scan = None
+    cmd = Twist()
+    cmd.linear.x = -0.05
+    node._process_collision_cmd(cmd, Twist(), None, 10.0, True)
+    assert node._pub.messages[-1].linear.x == -0.05
+
+
+def test_retrace_stops_for_observed_rear_obstacle_and_watchdog_lease_expiry():
+    from test_motion_safety import put_point
+    node = _escape_node()
+    cmd = Twist()
+    cmd.linear.x = -0.05
+    put_point(node._last_scan, -0.32, 0)
+    node._process_collision_cmd(cmd, Twist(), node._last_scan, 0.0, False)
+    assert node._pub.messages[-1].linear.x == 0
+    node = _escape_node()
+    node._publish_safe(cmd)
+    assert node._pub.messages[-1].linear.x == -0.05
+    node._escape_owner_time -= 1
+    node._safety_watchdog()
+    assert node._pub.messages[-1].linear.x == 0
+
+
 def _rotation_node():
     node = object.__new__(RotationSafetyFilter)
     node._lock = threading.Lock()
@@ -118,6 +204,7 @@ def _rotation_node():
     node.min_valid_range = 0.05
     node.max_released_angular_speed = 0.30
     node.front = 0.42507
+    node.footprint_padding = 0.055
     node.rear = -0.29723
     node.half_width = 0.352805
     node.laser_flip_y = True

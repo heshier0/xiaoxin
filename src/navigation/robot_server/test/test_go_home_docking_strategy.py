@@ -2629,14 +2629,14 @@ def test_recovery_levels_finish_in_degraded_wait_with_no_path(monkeypatch):
     assert manager._navigation_failure[0] == 'GOAL_UNREACHABLE'
 
 
-def test_recovery_stops_after_clear_replan_succeeds(monkeypatch):
+def test_recovery_replans_without_clear_when_path_exists(monkeypatch):
     manager = make_manager((0, 0, 0))
     events = prepare_recovery(manager, monkeypatch)
     results = iter([(TaskResult.FAILED, 'nav2_result'), (TaskResult.SUCCEEDED, 'nav2_result')])
     monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: next(results))
     monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: True)
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.SUCCEEDED
-    assert events == ['clear']
+    assert events == []
     assert len(manager.navigator.goals) == 1
 
 
@@ -2657,6 +2657,7 @@ def test_cancel_during_clear_prevents_spin_backtrack_and_goal(monkeypatch):
     events = prepare_recovery(manager, monkeypatch)
     monkeypatch.setattr(manager, '_wait_navigation_attempt',
                         lambda _: (TaskResult.FAILED, 'nav2_result'))
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: False)
     manager.navigator.clearAllCostmaps = lambda: manager._cancel_requested.set()
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.CANCELED
     assert manager.navigator.goals == [] and events == []
@@ -2828,7 +2829,7 @@ def test_planner_timeout_does_not_trigger_motion_recovery(monkeypatch):
 
     monkeypatch.setattr(manager, '_queue_target_has_path', unavailable)
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.FAILED
-    assert events == ['clear']
+    assert events == []
     assert manager._navigation_failure[0] == 'PLANNER_TIMEOUT'
 
 
@@ -2958,8 +2959,8 @@ def test_transient_planner_timeout_retries_without_motion_recovery(monkeypatch):
 
     monkeypatch.setattr(manager, '_queue_target_has_path', plan)
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.SUCCEEDED
-    assert len(calls) == 2
-    assert events == ['clear']
+    assert len(calls) == 3
+    assert events == []
     assert len(manager.navigator.goals) == 1
 
 
@@ -3083,7 +3084,7 @@ def test_recovery_with_front_only_scan_never_spins_or_reverses(monkeypatch):
     monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: next(results))
     monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: True)
     assert manager._wait_navigation_with_recovery(2, 0, 0) == TaskResult.SUCCEEDED
-    assert events == ['clear'] * 3
+    assert events == []
 
 
 
@@ -3092,7 +3093,8 @@ def test_costmap_timeout_retries_without_motion_recovery(monkeypatch):
     prepare_recovery(manager, monkeypatch)
     results = iter([(TaskResult.FAILED, 'nav2_result'), (TaskResult.SUCCEEDED, 'nav2_result')])
     monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: next(results))
-    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: True)
+    plans = iter([False, True])
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: next(plans))
     clears = []
 
     def clear():
@@ -3109,6 +3111,7 @@ def test_costmap_timeout_exhaustion_keeps_specific_failure(monkeypatch):
     manager = make_manager((0, 0, 0))
     prepare_recovery(manager, monkeypatch)
     monkeypatch.setattr(manager, '_wait_navigation_attempt', lambda _: (TaskResult.FAILED, 'nav2_result'))
+    monkeypatch.setattr(manager, '_queue_target_has_path', lambda *a: False)
     clears = []
 
     def clear():

@@ -6,7 +6,7 @@ import time
 
 def classify_nav2_fault(node, message):
     text = message.lower()
-    if not any(part in node.lower() for part in ('controller', 'planner', 'costmap', 'bt_navigator')):
+    if not any(part in node.lower() for part in ('controller', 'planner', 'smoother', 'costmap', 'bt_navigator')):
         return None
     if any(part in text for part in (
             'extrapolation', 'unable to transform', 'failed to obtain robot pose',
@@ -15,6 +15,8 @@ def classify_nav2_fault(node, message):
         return 'data'
     if 'detected collision ahead' in text:
         return 'obstacle'
+    if 'smoothed path leads to a collision' in text or 'failed to smooth' in text:
+        return 'path'
     if 'no valid path' in text or 'failed to create plan' in text:
         return 'path'
     if 'controller patience exceeded' in text or 'failed to make progress' in text:

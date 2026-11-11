@@ -1,7 +1,61 @@
 import math
 from types import SimpleNamespace
 
-from slam_control.motion_safety import rotation_scan_is_safe, scan_pose_sweep_is_safe
+from slam_control.motion_safety import forward_scan_is_safe, rotation_scan_is_safe, scan_pose_sweep_is_safe
+
+
+def put_point(message, x, y):
+    dx, dy = x - 0.29374, -(y + 0.003)
+    angle = math.atan2(dy, dx)
+    index = round((angle - message.angle_min) / message.angle_increment) % len(message.ranges)
+    message.ranges[index] = math.hypot(dx, dy)
+
+
+def test_retrace_relaxes_only_coverage_for_short_straight_reverse():
+    message = front_scan()
+    poses = [(0, 0, 0), (-0.2, 0, 0)]
+    assert not scan_pose_sweep_is_safe(message, poses, require_observation=False)
+    assert scan_pose_sweep_is_safe(message, poses, require_observation=False, retrace_only=True)
+    assert not scan_pose_sweep_is_safe(message, [(0, 0, 0), (-0.2, 0, 0.1)],
+                                       require_observation=False, retrace_only=True)
+    assert not scan_pose_sweep_is_safe(message, [(0, 0, 0), (-0.4, 0, 0)],
+                                       require_observation=False, retrace_only=True)
+    message = scan()
+    put_point(message, -0.4, 0)
+    assert not scan_pose_sweep_is_safe(message, poses, require_observation=False, retrace_only=True)
+
+
+def test_starting_body_echo_does_not_block_forward_or_create_rear_observation():
+    message = front_scan()
+    put_point(message, 0.275, -0.18)
+    assert forward_scan_is_safe(message, 0.3, 0.0)
+    assert not rotation_scan_is_safe(message, -2 * math.pi)
+    assert not scan_pose_sweep_is_safe(message, [(0, 0, 0), (-0.2, 0, 0)])
+
+
+def test_existing_side_padding_allows_parallel_escape_but_not_approach():
+    message = scan()
+    put_point(message, 0.294, -0.325)
+    assert forward_scan_is_safe(message, 0.3, 0.0)
+    assert forward_scan_is_safe(message, 0.3, 0.3)
+    assert not forward_scan_is_safe(message, 0.3, -0.3)
+    assert not rotation_scan_is_safe(message, -0.2, require_observation=False)
+
+
+def test_front_padding_echo_still_blocks_forward_motion():
+    message = scan()
+    put_point(message, 0.40, 0.0)
+    assert not forward_scan_is_safe(message, 0.3, 0.0)
+
+
+def test_new_side_obstacle_keeps_full_padding_and_blind_scan_stays_blocked():
+    message = scan()
+    put_point(message, 0.55, -0.325)
+    assert not forward_scan_is_safe(message, 0.3, 0.0)
+    message.ranges = [float('inf')] * len(message.ranges)
+    for y in (-0.15, -0.20, -0.25):
+        put_point(message, 0.275, y)
+    assert not forward_scan_is_safe(message, 0.3, 0.0)
 
 
 def scan():

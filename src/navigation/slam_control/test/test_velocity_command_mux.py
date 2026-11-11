@@ -12,6 +12,14 @@ def _source(priority, stamp, message):
     return {'priority': priority, 'stamp': stamp, 'message': message}
 
 
+def test_escape_uses_only_alignment_channel_and_requires_fresh_authority():
+    node = object.__new__(VelocityCommandMux)
+    node._owner = 'escape'
+    node._owner_time = 100.0
+    assert node._allowed_sources(100.2) == {'alignment'}
+    assert node._allowed_sources(100.7) == set()
+
+
 def test_velocity_command_mux_priority_and_timeout():
     sources = {
         'controller': _source(10, 10.0, 'controller'),

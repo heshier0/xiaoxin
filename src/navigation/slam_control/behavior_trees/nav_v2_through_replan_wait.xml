@@ -1,4 +1,4 @@
-<!-- 规划连续失败三次交给任务层；旧路径经校验后才继续跟踪，不在树内清图。 -->
+<!-- 沿用稳定版平滑策略，避免全路径预检提前取消跟踪；实时停车由最终安全链负责。 -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <PipelineSequence>
@@ -8,16 +8,9 @@
           <KeepLastPath candidate="{candidate}" path="{path}" goals="{goals}">
             <Sequence>
               <ComputePathThroughPoses goals="{goals}" path="{raw_path}" planner_id="GridBased"/>
-              <Fallback>
-                <SmoothPath unsmoothed_path="{raw_path}" smoothed_path="{candidate}" smoother_id="simple_smoother" max_smoothing_duration="0.4" check_for_collisions="true"/>
-                <Sequence>
-                  <IsPathValid path="{raw_path}"/>
-                  <SetBlackboard output_key="candidate" value="{raw_path}"/>
-                </Sequence>
-              </Fallback>
+              <SmoothPath unsmoothed_path="{raw_path}" smoothed_path="{candidate}" smoother_id="simple_smoother" max_smoothing_duration="0.4"/>
             </Sequence>
           </KeepLastPath>
-          <IsPathValid path="{path}"/>
         </Sequence>
       </RateController>
       <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="position_goal_checker"/>
