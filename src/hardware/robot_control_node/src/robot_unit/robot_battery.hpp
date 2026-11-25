@@ -43,6 +43,7 @@ public:
     void query_battery_SOH();
 
     void reset_system();
+    void restart_mcu();
 
     void switch_ultrasonic(uint16_t enable);
     void deal_upload_value(const std::vector<int16_t>& raw_val);

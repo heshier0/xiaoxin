@@ -178,11 +178,11 @@ protected:
     const double & angle_to_path, const geometry_msgs::msg::Twist & curr_speed);
 
   /**
-   * @brief Clamp angular velocity to the controller output limit
-   * @param angular_vel angular velocity command
-   * @return limited angular velocity command
+   * @brief 成对限速并保持路径曲率
+   * @param linear_vel 线速度指令
+   * @param angular_vel 角速度指令
    */
-  double limitAngularVelocity(const double angular_vel) const;
+  void applyVelocityLimits(double & linear_vel, double & angular_vel) const;
 
   /**
    * @brief Whether collision is imminent

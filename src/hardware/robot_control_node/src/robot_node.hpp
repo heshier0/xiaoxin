@@ -53,6 +53,7 @@ private:
     rclcpp::Subscription<geometry_msgs::msg::Vector3>::SharedPtr head_pos_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr upgrade_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr chest_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mcu_restart_sub_;
 
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr real_vel_pub_;
     rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_pub_;
@@ -221,6 +222,7 @@ private:
                                  const mcu_upgrade::Progress* progress = nullptr,
                                  bool finished = false);
     void chest_cmd_cb(const std_msgs::msg::String::SharedPtr msg);
+    void mcu_restart_cb(const std_msgs::msg::String::SharedPtr msg);
     void planner_target_cb(const sensor_msgs::msg::JointState::SharedPtr msg);
 
     // STM32 开关机上报均为一次性推送，共用日志文件，topic 分开。

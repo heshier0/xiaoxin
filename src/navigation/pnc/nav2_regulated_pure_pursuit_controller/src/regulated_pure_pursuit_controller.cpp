@@ -403,13 +403,7 @@ geometry_msgs::msg::TwistStamped RegulatedPurePursuitController::computeVelocity
     angular_vel = linear_vel * curvature; 
   }
 
-  if (doorway_transit_active_ && linear_vel > 0.0) {
-    linear_vel = std::min(linear_vel, doorway_transit_max_linear_vel_);
-    angular_vel = std::clamp(
-      angular_vel, -doorway_transit_max_angular_vel_, doorway_transit_max_angular_vel_);
-  }
-
-  angular_vel = limitAngularVelocity(angular_vel);
+  applyVelocityLimits(linear_vel, angular_vel);
 
   // A scan-validated doorway transit retains downstream front emergency stops, while
   // preventing the inflated door jambs from aborting an otherwise controlled crossing.
@@ -540,9 +534,21 @@ void RegulatedPurePursuitController::rotateToHeading(
   angular_vel = std::clamp(angular_vel, -rotate_limit, rotate_limit);
 }
 
-double RegulatedPurePursuitController::limitAngularVelocity(const double angular_vel) const
+void RegulatedPurePursuitController::applyVelocityLimits(
+  double & linear_vel, double & angular_vel) const
 {
-  return std::clamp(angular_vel, -fabs(max_angular_vel_), fabs(max_angular_vel_));
+  double scale = 1.0;
+  double angular_limit = fabs(max_angular_vel_);
+  if (doorway_transit_active_ && linear_vel > 0.0) {
+    scale = std::min(scale, std::max(0.0, doorway_transit_max_linear_vel_) / linear_vel);
+    angular_limit = std::min(angular_limit, fabs(doorway_transit_max_angular_vel_));
+  }
+  if (fabs(angular_vel) > angular_limit) {
+    scale = std::min(scale, angular_limit / fabs(angular_vel));
+  }
+  // 成对缩放保留规划曲率，不能只压角速度而把实际转弯半径放大。
+  linear_vel *= scale;
+  angular_vel *= scale;
 }
 
 geometry_msgs::msg::Point RegulatedPurePursuitController::circleSegmentIntersection(

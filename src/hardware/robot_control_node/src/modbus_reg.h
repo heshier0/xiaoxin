@@ -185,6 +185,7 @@
 #define VOLTAGE_CHASSIS       0x0083
 #define VOLTAGE_SENSOR        0x0084
 #define VOLTAGE_OFF           0x0085
+#define MCU_RESTART           0x0087    //w 写 1 重启 MCU
 #define VOLTAGE_OUTPUT1       0x0088    //r (05FD 1533 1533mA)
 #define VOLTAGE_OUTPUT2       0x0089
 #define VOLTAGE_OUTPUT3       0x008A

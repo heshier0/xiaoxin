@@ -11,7 +11,7 @@ from rclpy.utilities import remove_ros_args
 
 from slam_control.site_paths import default_map_prefix
 
-from robot_server.http_server_v2 import NavigationServerV2
+from robot_server.http_server import NavigationServer
 from robot_server.slam_process_manager import SlamProcessManager
 
 
@@ -58,7 +58,7 @@ def main():
     args = parser.parse_args(remove_ros_args(args=sys.argv)[1:])
     navigation_manager = SlamProcessManager(default_map_prefix())
     print("server port:", args.port)
-    server = NavigationServerV2(
+    server = NavigationServer(
         host='0.0.0.0',
         port=args.port,
         debug=args.debug)

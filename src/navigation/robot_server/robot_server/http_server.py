@@ -8,7 +8,9 @@ import subprocess
 import signal
 import shutil
 import json
+import uuid
 from enum import Enum
+from collections import deque
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 
@@ -16,9 +18,9 @@ from flask_cors import CORS
 import math
 import rclpy
 from rclpy.node import Node
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, Empty
 from std_msgs.msg import Bool, String
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PoseStamped, Twist, PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 
@@ -37,9 +39,10 @@ from robot_server.slam_process_manager import SlamProcessManager
 from robot_server.static_map_checker import StaticMapReachabilityChecker
 from robot_server.bag_recorder import BagRecorder
 from robot_server.navigation_data_health import NavigationDataHealth
+from robot_server.navigation_log import emit_event
+from robot_server.localization_health import evaluate_amcl_freshness
 
 from slam_control.site_paths import bag_dir, map_dir, state_dir, log_dir
-from slam_control.recent_retrace import RecentForwardTrail
 
 
 # --- 状态枚举定义 ---
@@ -70,7 +73,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-v2-20261110-retrace-recovery"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-20261123-two-stage-escape-r17"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -187,73 +190,33 @@ POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_DISTANCE = float(os.environ.get("ROBOT_PO
 POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW = float(os.environ.get("ROBOT_POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW", "0.05"))
 QUEUE_START_MAX_GOAL_DISTANCE = float(os.environ.get("ROBOT_QUEUE_START_MAX_GOAL_DISTANCE", "1.20"))
 QUEUE_START_GOAL_DISTANCE_WARN_ONLY = _env_flag("ROBOT_QUEUE_START_GOAL_DISTANCE_WARN_ONLY", "true")
-QUEUE_STUCK_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_RECOVERY_ENABLED", "true")
-QUEUE_STUCK_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_TIMEOUT", "8.0"))
-QUEUE_STUCK_MIN_MOVE = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_MOVE", "0.025"))
-QUEUE_STUCK_MIN_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_MIN_YAW", "0.05"))
-QUEUE_STUCK_GOAL_DISTANCE_SKIP = float(os.environ.get("ROBOT_QUEUE_STUCK_GOAL_DISTANCE_SKIP", "0.35"))
-QUEUE_STUCK_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_STUCK_MAX_RECOVERIES", "4"))
-QUEUE_STUCK_SPIN_DIST = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_DIST", "0.18"))
-QUEUE_STUCK_SPIN_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_SPIN_TIMEOUT", "12.0"))
-QUEUE_STUCK_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_BACKUP_ENABLED", "false")
-QUEUE_STUCK_BACKUP_DISTANCE = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_DISTANCE", "0.20"))
-QUEUE_STUCK_BACKUP_SPEED = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SPEED", "0.035"))
 QUEUE_STUCK_BACKUP_TIMEOUT = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_TIMEOUT", "10.0"))
-QUEUE_STUCK_DIRECT_BACKUP_ENABLED = _env_flag("ROBOT_QUEUE_STUCK_DIRECT_BACKUP_ENABLED", "false")
 QUEUE_STUCK_BACKUP_REAR_X = float(os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_REAR_X", "-0.24223"))
 QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING = float(
-    os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING", "0.055"))
+    os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING", "0.025"))
 QUEUE_STUCK_BACKUP_SAFETY_MARGIN = float(
     os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SAFETY_MARGIN", "0.03"))
 QUEUE_STUCK_BACKUP_SENSOR_MAX_AGE = float(
     os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_SENSOR_MAX_AGE", "0.35"))
 QUEUE_STUCK_BACKUP_PRECHECK_SAMPLES = int(
     os.environ.get("ROBOT_QUEUE_STUCK_BACKUP_PRECHECK_SAMPLES", "3"))
-QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND = float(os.environ.get("ROBOT_QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND", "0.04"))
 QUEUE_STUCK_SCAN_MAX_AGE = float(os.environ.get("ROBOT_QUEUE_STUCK_SCAN_MAX_AGE", "0.6"))
 QUEUE_STUCK_LASER_OFFSET_X = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_X", "0.29374"))
 QUEUE_STUCK_LASER_OFFSET_Y = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_OFFSET_Y", "-0.003"))
 QUEUE_STUCK_LASER_YAW = float(os.environ.get("ROBOT_QUEUE_STUCK_LASER_YAW", "0.0"))
 QUEUE_STUCK_LASER_FLIP_Y = _env_flag("ROBOT_QUEUE_STUCK_LASER_FLIP_Y", "true")
-QUEUE_OBSTACLE_STATE_MACHINE_ENABLED = _env_flag(
-    "ROBOT_QUEUE_OBSTACLE_STATE_MACHINE_ENABLED", "true")
 QUEUE_OBSTACLE_REPLAN_DISTANCE = float(os.environ.get(
     "ROBOT_QUEUE_OBSTACLE_REPLAN_DISTANCE", "1.80"))
 QUEUE_OBSTACLE_EMERGENCY_DISTANCE = float(os.environ.get(
     "ROBOT_QUEUE_OBSTACLE_EMERGENCY_DISTANCE", "0.65"))
 QUEUE_OBSTACLE_FRONT_HALF_WIDTH = float(os.environ.get(
     "ROBOT_QUEUE_OBSTACLE_FRONT_HALF_WIDTH", "0.22"))
-QUEUE_OBSTACLE_FAR_PERSIST_SEC = float(os.environ.get(
-    "ROBOT_QUEUE_OBSTACLE_FAR_PERSIST_SEC", "0.8"))
-QUEUE_OBSTACLE_REPLAN_COOLDOWN_SEC = float(os.environ.get(
-    "ROBOT_QUEUE_OBSTACLE_REPLAN_COOLDOWN_SEC", "5.0"))
-QUEUE_OBSTACLE_DYNAMIC_WAIT_SEC = float(os.environ.get(
-    "ROBOT_QUEUE_OBSTACLE_DYNAMIC_WAIT_SEC", "2.5"))
 QUEUE_OBSTACLE_CLEAR_SAMPLES = int(os.environ.get(
     "ROBOT_QUEUE_OBSTACLE_CLEAR_SAMPLES", "3"))
-QUEUE_OBSTACLE_PROBE_YAW = float(os.environ.get(
-    "ROBOT_QUEUE_OBSTACLE_PROBE_YAW", str(math.pi / 2.0)))
-QUEUE_OBSTACLE_PROBE_SETTLE_SEC = float(os.environ.get(
-    "ROBOT_QUEUE_OBSTACLE_PROBE_SETTLE_SEC", "0.8"))
-QUEUE_OBSTACLE_BLOCKED_REPLAN_PERIOD_SEC = float(os.environ.get(
-    "ROBOT_QUEUE_OBSTACLE_BLOCKED_REPLAN_PERIOD_SEC", "1.5"))
 QUEUE_CONTINUE_ON_SEGMENT_FAILURE = _env_flag("ROBOT_QUEUE_CONTINUE_ON_SEGMENT_FAILURE", "true")
 QUEUE_MAX_CONSECUTIVE_FAILURES = int(os.environ.get("ROBOT_QUEUE_MAX_CONSECUTIVE_FAILURES", "2"))
 QUEUE_DOORWAY_DIAG_ENABLED = _env_flag("ROBOT_QUEUE_DOORWAY_DIAG_ENABLED", "true")
 QUEUE_DIAG_HALF_WIDTH = float(os.environ.get("ROBOT_QUEUE_DIAG_HALF_WIDTH", "0.297805"))
-QUEUE_NAV2_FAILURE_RECOVERY_ENABLED = _env_flag("ROBOT_QUEUE_NAV2_FAILURE_RECOVERY_ENABLED", "true")
-QUEUE_NAV2_FAILURE_MAX_RECOVERIES = int(os.environ.get("ROBOT_QUEUE_NAV2_FAILURE_MAX_RECOVERIES", "2"))
-QUEUE_NAV2_FAILURE_MIN_ELAPSED = float(os.environ.get("ROBOT_QUEUE_NAV2_FAILURE_MIN_ELAPSED", "8.0"))
-QUEUE_DOORWAY_CENTERING_ENABLED = _env_flag("ROBOT_QUEUE_DOORWAY_CENTERING_ENABLED", "true")
-QUEUE_DOORWAY_CENTERING_MAX_ATTEMPTS = int(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MAX_ATTEMPTS", "2"))
-QUEUE_DOORWAY_CENTERING_DURATION = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_DURATION", "3.2"))
-QUEUE_DOORWAY_CENTERING_SPEED = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_SPEED", "0.15"))
-QUEUE_DOORWAY_CENTERING_MIN_FRONT = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MIN_FRONT", "0.42"))
-QUEUE_DOORWAY_CENTERING_MIN_SIDE = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MIN_SIDE", "0.24"))
-QUEUE_DOORWAY_CENTERING_SIDE_GAIN = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_SIDE_GAIN", "0.75"))
-QUEUE_DOORWAY_CENTERING_YAW_GAIN = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_YAW_GAIN", "0.30"))
-QUEUE_DOORWAY_CENTERING_MAX_WZ = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MAX_WZ", "0.30"))
-QUEUE_DOORWAY_CENTERING_MIN_MOVE = float(os.environ.get("ROBOT_QUEUE_DOORWAY_CENTERING_MIN_MOVE", "0.12"))
 SINGLE_STRUCTURED_NAV_ENABLED = _env_flag("ROBOT_SINGLE_STRUCTURED_NAV_ENABLED", "false")
 SINGLE_NARROW_CLEARANCE_THRESHOLD = float(os.environ.get("ROBOT_SINGLE_NARROW_CLEARANCE_THRESHOLD", "0.50"))
 SINGLE_NARROW_MIN_SEGMENT_LENGTH = float(os.environ.get("ROBOT_SINGLE_NARROW_MIN_SEGMENT_LENGTH", "0.45"))
@@ -262,10 +225,10 @@ SINGLE_NARROW_ENTRY_OFFSET = float(os.environ.get("ROBOT_SINGLE_NARROW_ENTRY_OFF
 SINGLE_NARROW_EXIT_OFFSET = float(os.environ.get("ROBOT_SINGLE_NARROW_EXIT_OFFSET", "0.60"))
 SINGLE_NARROW_SAMPLE_STEP = float(os.environ.get("ROBOT_SINGLE_NARROW_SAMPLE_STEP", "0.08"))
 SINGLE_NARROW_MIN_SUBGOAL_SPACING = float(os.environ.get("ROBOT_SINGLE_NARROW_MIN_SUBGOAL_SPACING", "0.35"))
-SINGLE_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_TOLERANCE", "0.08"))
+SINGLE_FINAL_YAW_TOLERANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_TOLERANCE", "0.12"))
 SINGLE_FINAL_REFINE_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_DISTANCE", "0.05"))
-SINGLE_FINAL_ACCEPT_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_ACCEPT_DISTANCE", "0.14"))
-SINGLE_FINAL_YAW_ALIGN_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_ALIGN_DISTANCE", "0.14"))
+SINGLE_FINAL_ACCEPT_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_ACCEPT_DISTANCE", "0.25"))
+SINGLE_FINAL_YAW_ALIGN_DISTANCE = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_ALIGN_DISTANCE", "0.25"))
 SINGLE_FINAL_REFINE_TIMEOUT = float(os.environ.get("ROBOT_SINGLE_FINAL_REFINE_TIMEOUT", "120.0"))
 SINGLE_FINAL_STABLE_HOLD_SEC = float(os.environ.get("ROBOT_SINGLE_FINAL_STABLE_HOLD_SEC", "0.6"))
 SINGLE_FINAL_YAW_DEADBAND = float(os.environ.get("ROBOT_SINGLE_FINAL_YAW_DEADBAND", "0.03"))
@@ -468,16 +431,8 @@ GO_HOME_BEHAVIOR_TREE = os.environ.get(
 LEAVE_CHARGER_WAIT_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_WAIT_SEC", "14.0"))
 LEAVE_CHARGER_MAX_ATTEMPTS = int(os.environ.get("ROBOT_LEAVE_CHARGER_MAX_ATTEMPTS", "3"))
 LEAVE_CHARGER_STABLE_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_STABLE_SEC", "1.0"))
-LEAVE_CHARGER_DISPLAY_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_DISPLAY_SEC", "2.0"))
 DOCK_CLEARANCE_YAW_TOLERANCE = float(os.environ.get(
     "ROBOT_DOCK_CLEARANCE_YAW_TOLERANCE", "1.10"))
-DOCK_CLEARANCE_SPEED = float(os.environ.get("ROBOT_DOCK_CLEARANCE_SPEED", "0.10"))
-DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE = float(os.environ.get(
-    "ROBOT_DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE", "2.0"))
-DOCK_CLEARANCE_MIN_DISTANCE = float(os.environ.get(
-    "ROBOT_DOCK_CLEARANCE_MIN_DISTANCE", "0.20"))
-DOCK_CLEARANCE_MAX_DISTANCE = float(os.environ.get(
-    "ROBOT_DOCK_CLEARANCE_MAX_DISTANCE", "0.45"))
 
 class DockingClient:
     """负责与 ArUco 回充控制器通信的 ROS 2 客户端。"""
@@ -529,8 +484,77 @@ class DockingClient:
     def leave_charger(self, timeout=10.0):
         return self._call(self.leave_client, timeout)
 
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
 class NavigationServer:
     def __init__(self, host='0.0.0.0', port=2333, debug=False):
+        self.localization_backend = 'amcl'
+        self._amcl_lock = threading.RLock()
+        self._amcl_samples = deque(maxlen=40)
+        self._amcl_seq = 0
+        self._amcl_last_monotonic = 0.0
+        self._amcl_last_covariance = None
+        self._amcl_last_pose = None
+        self._amcl_nomotion_update_client = None
+        self._amcl_nomotion_update_last = 0.0
+        self._startup_dock_prior = None
+        self._startup_dock_guard_active = False
+        self._startup_dock_drift_reported = False
+        self._amcl_bootstrap_lock = threading.Lock()
+        self._amcl_bootstrap_thread = None
+        self._amcl_bootstrap_generation = None
+        self._amcl_bootstrap_state = 'idle'
+        self._amcl_bootstrap_monitor_started = False
+        self._docking_pose_snapshot = None
+        self._docking_pose_restore_on_end = False
+
+        self.amcl_startup_xy_std = _env_float(
+            'ROBOT_AMCL_STARTUP_XY_STD', 0.02)
+        self.amcl_startup_yaw_std = _env_float(
+            'ROBOT_AMCL_STARTUP_YAW_STD', 0.03)
+        self.amcl_manual_xy_std = _env_float(
+            'ROBOT_AMCL_MANUAL_XY_STD', 0.65)
+        self.amcl_manual_yaw_std = _env_float(
+            'ROBOT_AMCL_MANUAL_YAW_STD', 0.52)
+        self.amcl_ready_xy_std_max = _env_float(
+            'ROBOT_AMCL_READY_XY_STD_MAX', 0.45)
+        self.amcl_ready_yaw_std_max = _env_float(
+            'ROBOT_AMCL_READY_YAW_STD_MAX', 0.40)
+        self.amcl_runtime_xy_std_max = _env_float(
+            'ROBOT_AMCL_RUNTIME_XY_STD_MAX', 0.80)
+        self.amcl_runtime_yaw_std_max = _env_float(
+            'ROBOT_AMCL_RUNTIME_YAW_STD_MAX', 0.75)
+        # 静止时不以位姿消息年龄判失联；缺乏静止证据时仍按软、硬超时验证。
+        self.amcl_max_age_sec = _env_float(
+            'ROBOT_AMCL_MAX_AGE_SEC', 3.0)
+        self.amcl_hard_max_age_sec = _env_float(
+            'ROBOT_AMCL_HARD_MAX_AGE_SEC', 15.0)
+        self.amcl_refresh_wait_sec = _env_float(
+            'ROBOT_AMCL_REFRESH_WAIT_SEC', 3.0)
+        self.amcl_refresh_poll_sec = _env_float(
+            'ROBOT_AMCL_REFRESH_POLL_SEC', 0.05)
+        self.amcl_startup_timeout_sec = _env_float(
+            'ROBOT_AMCL_STARTUP_TIMEOUT_SEC', 15.0)
+        self.amcl_manual_timeout_sec = _env_float(
+            'ROBOT_AMCL_MANUAL_TIMEOUT_SEC', 15.0)
+        self.amcl_stable_position_m = _env_float(
+            'ROBOT_AMCL_STABLE_POSITION_M', 0.12)
+        self.amcl_stable_yaw_rad = _env_float(
+            'ROBOT_AMCL_STABLE_YAW_RAD', 0.12)
+        self.amcl_post_dock_xy_std = _env_float(
+            'ROBOT_AMCL_POST_DOCK_XY_STD', 0.02)
+        self.amcl_post_dock_yaw_std = _env_float(
+            'ROBOT_AMCL_POST_DOCK_YAW_STD', 0.03)
+        self.amcl_post_dock_timeout_sec = _env_float(
+            'ROBOT_AMCL_POST_DOCK_TIMEOUT_SEC', 4.0)
+        self.amcl_post_dock_max_seed_distance = _env_float(
+            'ROBOT_AMCL_POST_DOCK_MAX_SEED_DISTANCE', 0.05)
+
         logger.info("Navigation build: %s", NAVIGATION_BUILD_ID)
         if not rclpy.ok():
             rclpy.init()
@@ -553,6 +577,11 @@ class NavigationServer:
         self._bag_recorder = BagRecorder(
             BAG_BASE_DIR, raw_depth=RECORD_RAW_DEPTH_POINTS, logger=logger)
         self._motion_lock = threading.Lock()
+        self._log_run_id = uuid.uuid4().hex
+        self._velocity_samples = {}
+        self._last_motion_log = 0.0
+        self._last_safety_log_state = None
+        self._last_safety_log_time = 0.0
         self._last_cmd_vel_time = 0.0
         self._last_cmd_vel = (0.0, 0.0)
         self._active_action_until = {}
@@ -569,13 +598,13 @@ class NavigationServer:
         self._charge_signal_active = None
         self._charge_signal_time = 0.0
         self._charge_contact_edge_time = 0.0
-        # 现场只允许机器人从充电桩开机；即使 MCU 未重发接触信号，
-        # 首个运动任务也必须先脱桩。
-        self._dock_departure_pending = True
+        # 开机默认在桩上；桩外受控维护可显式关闭此假设，但必须重新定位。
+        # 实时充电信号及近桩检查仍独立决定是否必须先离桩。
+        self._dock_departure_pending = os.environ.get(
+            'ROBOT_STARTUP_AT_DOCK', 'true').strip().lower() != 'false'
         self._odom_lock = threading.Lock()
         self._latest_odom = None
         self._latest_odom_time = 0.0
-        self._retrace_trail = RecentForwardTrail()
         self._scan_lock = threading.Lock()
         self._last_scan = None
         self._last_scan_time = 0.0
@@ -621,17 +650,6 @@ class NavigationServer:
             10)
         self.relocalization_status_sub = None
         self.localization_drift_status_sub = None
-        if getattr(self, 'localization_backend', None) != 'amcl':
-            self.relocalization_status_sub = self.navigator.create_subscription(
-                String,
-                '/cartographer/relocalization_status',
-                self._relocalization_status_callback,
-                10)
-            self.localization_drift_status_sub = self.navigator.create_subscription(
-                String,
-                '/localization_drift_diagnostics',
-                self._localization_drift_status_callback,
-                10)
         self._docking_collision_bypass_active = False
         logger.info("Direct finalize cmd_vel publisher uses %s", DIRECT_CMD_TOPIC)
         logger.info("Go-home dock direct cmd_vel publisher uses %s", DOCK_DIRECT_CMD_TOPIC)
@@ -742,22 +760,8 @@ class NavigationServer:
             0.0, POST_GOAL_SELF_LOCALIZATION_NEGLIGIBLE_YAW)
         self.queue_start_max_goal_distance = max(0.20, QUEUE_START_MAX_GOAL_DISTANCE)
         self.queue_start_goal_distance_warn_only = QUEUE_START_GOAL_DISTANCE_WARN_ONLY
-        self.queue_stuck_recovery_enabled = QUEUE_STUCK_RECOVERY_ENABLED
-        self.queue_stuck_timeout = max(1.0, QUEUE_STUCK_TIMEOUT)
-        self.queue_stuck_min_move = max(0.0, QUEUE_STUCK_MIN_MOVE)
-        self.queue_stuck_min_yaw = max(0.0, QUEUE_STUCK_MIN_YAW)
-        self.queue_stuck_goal_distance_skip = max(0.0, QUEUE_STUCK_GOAL_DISTANCE_SKIP)
-        self.queue_stuck_max_recoveries = max(0, QUEUE_STUCK_MAX_RECOVERIES)
-        self.queue_stuck_spin_dist = max(0.0, QUEUE_STUCK_SPIN_DIST)
-        self.queue_stuck_spin_timeout = max(1.0, QUEUE_STUCK_SPIN_TIMEOUT)
-        self.queue_stuck_backup_enabled = QUEUE_STUCK_BACKUP_ENABLED
-        self.queue_stuck_backup_distance = max(
-            0.05, min(0.30, QUEUE_STUCK_BACKUP_DISTANCE))
-        self.queue_stuck_backup_speed = max(
-            0.01, min(0.05, QUEUE_STUCK_BACKUP_SPEED))
         self.queue_stuck_backup_timeout = max(
             1.0, min(30.0, QUEUE_STUCK_BACKUP_TIMEOUT))
-        self.queue_stuck_direct_backup_enabled = QUEUE_STUCK_DIRECT_BACKUP_ENABLED
         self.queue_stuck_backup_rear_x = min(-0.05, QUEUE_STUCK_BACKUP_REAR_X)
         self.queue_stuck_backup_footprint_padding = max(
             0.0, min(0.15, QUEUE_STUCK_BACKUP_FOOTPRINT_PADDING))
@@ -767,44 +771,21 @@ class NavigationServer:
             0.10, min(1.0, QUEUE_STUCK_BACKUP_SENSOR_MAX_AGE))
         self.queue_stuck_backup_precheck_samples = max(
             1, min(5, QUEUE_STUCK_BACKUP_PRECHECK_SAMPLES))
-        self.queue_stuck_side_clearance_deadband = max(0.0, QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND)
         self.queue_stuck_scan_max_age = max(0.05, QUEUE_STUCK_SCAN_MAX_AGE)
         self.queue_stuck_laser_offset_x = QUEUE_STUCK_LASER_OFFSET_X
         self.queue_stuck_laser_offset_y = QUEUE_STUCK_LASER_OFFSET_Y
         self.queue_stuck_laser_cos_yaw = math.cos(QUEUE_STUCK_LASER_YAW)
         self.queue_stuck_laser_sin_yaw = math.sin(QUEUE_STUCK_LASER_YAW)
         self.queue_stuck_laser_flip_y = QUEUE_STUCK_LASER_FLIP_Y
-        self.queue_obstacle_state_machine_enabled = QUEUE_OBSTACLE_STATE_MACHINE_ENABLED
         self.queue_obstacle_replan_distance = max(0.8, QUEUE_OBSTACLE_REPLAN_DISTANCE)
         self.queue_obstacle_emergency_distance = max(0.25, min(
             self.queue_obstacle_replan_distance, QUEUE_OBSTACLE_EMERGENCY_DISTANCE))
         self.queue_obstacle_front_half_width = max(0.10, QUEUE_OBSTACLE_FRONT_HALF_WIDTH)
-        self.queue_obstacle_far_persist_sec = max(0.2, QUEUE_OBSTACLE_FAR_PERSIST_SEC)
-        self.queue_obstacle_replan_cooldown_sec = max(1.0, QUEUE_OBSTACLE_REPLAN_COOLDOWN_SEC)
-        self.queue_obstacle_dynamic_wait_sec = max(0.5, QUEUE_OBSTACLE_DYNAMIC_WAIT_SEC)
         self.queue_obstacle_clear_samples = max(1, QUEUE_OBSTACLE_CLEAR_SAMPLES)
-        self.queue_obstacle_probe_yaw = max(0.5, min(math.pi, QUEUE_OBSTACLE_PROBE_YAW))
-        self.queue_obstacle_probe_settle_sec = max(0.2, QUEUE_OBSTACLE_PROBE_SETTLE_SEC)
-        self.queue_obstacle_blocked_replan_period_sec = max(0.5, QUEUE_OBSTACLE_BLOCKED_REPLAN_PERIOD_SEC)
         self.queue_continue_on_segment_failure = QUEUE_CONTINUE_ON_SEGMENT_FAILURE
         self.queue_max_consecutive_failures = max(1, QUEUE_MAX_CONSECUTIVE_FAILURES)
         self.queue_doorway_diag_enabled = QUEUE_DOORWAY_DIAG_ENABLED
         self.queue_diag_half_width = max(0.0, QUEUE_DIAG_HALF_WIDTH)
-        self.queue_nav2_failure_recovery_enabled = QUEUE_NAV2_FAILURE_RECOVERY_ENABLED
-        self.queue_nav2_failure_max_recoveries = max(0, QUEUE_NAV2_FAILURE_MAX_RECOVERIES)
-        self.queue_nav2_failure_min_elapsed = max(0.0, QUEUE_NAV2_FAILURE_MIN_ELAPSED)
-        self.queue_doorway_centering_enabled = QUEUE_DOORWAY_CENTERING_ENABLED
-        self.queue_doorway_centering_max_attempts = max(0, QUEUE_DOORWAY_CENTERING_MAX_ATTEMPTS)
-        self.queue_doorway_centering_duration = max(0.5, QUEUE_DOORWAY_CENTERING_DURATION)
-        self.queue_doorway_centering_speed = max(0.02, QUEUE_DOORWAY_CENTERING_SPEED)
-        self.queue_doorway_centering_min_front = max(0.10, QUEUE_DOORWAY_CENTERING_MIN_FRONT)
-        self.queue_doorway_centering_min_side = max(0.05, QUEUE_DOORWAY_CENTERING_MIN_SIDE)
-        self.queue_doorway_centering_side_gain = max(0.0, QUEUE_DOORWAY_CENTERING_SIDE_GAIN)
-        self.queue_doorway_centering_yaw_gain = max(0.0, QUEUE_DOORWAY_CENTERING_YAW_GAIN)
-        self.queue_doorway_centering_max_wz = max(0.02, QUEUE_DOORWAY_CENTERING_MAX_WZ)
-        self.queue_doorway_centering_min_move = max(0.0, QUEUE_DOORWAY_CENTERING_MIN_MOVE)
-        self._last_queue_summary = None
-        self._last_queue_summary_lock = threading.Lock()
         self.single_structured_nav_enabled = SINGLE_STRUCTURED_NAV_ENABLED
         self.single_narrow_clearance_threshold = SINGLE_NARROW_CLEARANCE_THRESHOLD
         self.single_narrow_min_segment_length = SINGLE_NARROW_MIN_SEGMENT_LENGTH
@@ -980,6 +961,27 @@ class NavigationServer:
         self._setup_log_subscription()
 
         self._setup_routes()
+        self._navigation_event('service_started', startup_at_dock=self._dock_departure_pending,
+                               recording_enabled=self._bag_recorder.config.enabled)
+
+        self.amcl_pose_sub = self.navigator.create_subscription(
+            PoseWithCovarianceStamped,
+            '/amcl_pose',
+            self._amcl_pose_callback,
+            20)
+        self._amcl_nomotion_update_client = self.navigator.create_client(
+            Empty, '/request_nomotion_update')
+
+        # V2 运动恢复统一由任务管理器执行，点位失败策略沿用现有配置。
+        self.queue_segment_anchor_enabled = False
+        self.queue_odom_map_fusion_enabled = False
+        self.post_goal_self_localization_enabled = False
+        self.require_depth_obstacles = False
+
+        logger.info(
+            'Navigation v2 build: %s; localization=AMCL; '
+            'Cartographer=mapping-only; depth=shadow; recovery=task-manager-layered',
+            NAVIGATION_BUILD_ID)
 
         # Fixed-dock startup starts in set_nav_handle(), after the active map is known.
 
@@ -1005,36 +1007,20 @@ class NavigationServer:
         if self._localization_bootstrap_started:
             return
         self._localization_bootstrap_started = True
-
         generation = self._current_localization_generation()
-        threading.Thread(
-            target=self._restore_initial_pose_when_ready,
-            args=(generation,),
-            name="FixedDockPoseRestorer",
-            daemon=True).start()
+        self._schedule_amcl_bootstrap(generation)
+        if not self._amcl_bootstrap_monitor_started:
+            self._amcl_bootstrap_monitor_started = True
+            threading.Thread(
+                target=self._amcl_bootstrap_recovery_loop,
+                name='AmclDockBootstrapRecovery',
+                daemon=True).start()
 
-        threading.Thread(
-            target=self._startup_localization_recovery_loop,
-            name="StartupLocalizationRecovery",
-            daemon=True).start()
-
-    def _startup_localization_recovery_loop(self):
-        """Recover startup localization without depending on an HTTP client poll."""
-        while not self._navigation_localization_ready.wait(0.5):
-            try:
-                self._try_recover_startup_localization_ready(
-                    "background startup recovery")
-            except Exception as error:
-                logger.warning("Startup localization recovery monitor failed: %s", error)
 
     def _current_localization_generation(self):
         with self._localization_generation_lock:
             return self._localization_generation
 
-    def _bump_localization_generation(self):
-        with self._localization_generation_lock:
-            self._localization_generation += 1
-            return self._localization_generation
 
     def _begin_localization_transition(self, mode, config):
         with self._localization_generation_lock:
@@ -1095,27 +1081,6 @@ class NavigationServer:
             self._last_localization_failure_reason = None
         logger.info("Pose trusted for navigation: %s", reason)
 
-    def _prepare_startup_relocalization_retry(self, generation, reason):
-        """Keep a failed seed recoverable by later map-editor/nav polling."""
-        with self._localization_generation_lock:
-            if generation != self._localization_generation:
-                return False
-            self._navigation_localization_ready.clear()
-            self._pose_trusted.clear()
-            self._set_localization_mode(
-                "navigation_local_initializing",
-                NAVIGATION_LOCALIZATION_CONFIG)
-            self._startup_relocalization_generation = generation
-            self._startup_relocalization_started_monotonic = None
-            self._startup_relocalization_request_id = None
-            self._startup_relocalization_expected_pose = None
-            self._startup_relocalization_probe_attempts = 0
-            self._startup_relocalization_retry_after_monotonic = 0.0
-            self._startup_relocalization_probe_exhausted_logged = False
-            self._startup_relocalization_rejection_logged_id = None
-            self._pose_restore_done.set()
-        logger.info("Localization remains recoverable after %s", reason)
-        return True
 
     def _set_localization_mode(self, mode, config, generation=None):
         if generation is None:
@@ -1131,61 +1096,57 @@ class NavigationServer:
                 self._localization_config = config
             return True
 
-    def _commit_navigation_localization_ready(
-            self, generation, reason, allow_manual_required=False):
-        """Publish navigation readiness only for the current localization run."""
-        with self._localization_generation_lock:
-            if generation != self._localization_generation:
-                return False
-            if self._manual_relocalization_required and not allow_manual_required:
-                return False
-            self._set_localization_mode(
-                "navigation_local", NAVIGATION_LOCALIZATION_CONFIG)
-            self._mark_pose_trusted(reason)
-            self._navigation_localization_ready.set()
-            return True
 
     def _get_localization_status(self):
-        with self._localization_mode_lock:
-            return {
-                'mode': self._localization_mode,
-                'config': self._localization_config,
-                'switching': self._localization_switching.is_set(),
-                'navigation_ready': self._navigation_localization_ready.is_set(),
-                'pose_trusted': self._pose_trusted.is_set(),
+        process_state = 'UNKNOWN'
+        if self.navigation_manager is not None:
+            try:
+                process_state = str(
+                    self.navigation_manager.get_slam_state().get('state', 'UNKNOWN'))
+            except Exception:
+                pass
+        mapping_active = process_state == 'MAPPING'
+        mapping_transition = process_state.startswith('MAPPING')
+        sample = self._amcl_snapshot()
+        mode = self._localization_mode
+        if mapping_active:
+            mode = 'mapping'
+        elif mapping_transition:
+            mode = process_state.lower()
+        status = {
+            'backend': 'amcl',
+            'mode': mode,
+            'config': 'amcl_params.yaml',
+            'switching': self._localization_switching.is_set(),
+            'navigation_ready': (
+                False if mapping_transition else self._navigation_localization_ready.is_set()),
+            'pose_trusted': self._pose_trusted.is_set(),
+            'process_state': process_state,
+            'startup_state': self._amcl_bootstrap_state,
+        }
+        executor_ok, executor_reason = self._executor_health()
+        status['executor_healthy'] = executor_ok
+        if not executor_ok:
+            status['executor_error'] = executor_reason
+            status['navigation_ready'] = False
+            status['pose_trusted'] = False
+        drift = self._startup_dock_drift(sample)
+        if drift is not None:
+            status['navigation_ready'] = False
+            status['pose_trusted'] = False
+            status['dock_drift_m'] = round(drift, 3)
+        if sample:
+            status['amcl'] = {
+                'age_sec': round(sample['age_sec'], 3),
+                'std_x': round(sample['std_x'], 4),
+                'std_y': round(sample['std_y'], 4),
+                'std_yaw': round(sample['std_yaw'], 4),
+                'pose': {
+                    'x': sample['x'], 'y': sample['y'], 'theta': sample['yaw']},
             }
+        return status
 
-    def _wait_initialpose_subscriber(
-            self, timeout_sec, localization_generation=None):
-        if localization_generation is None:
-            localization_generation = (
-                self._current_localization_generation())
-        deadline = time.time() + max(1.0, float(timeout_sec))
-        while time.time() < deadline:
-            if (
-                    localization_generation !=
-                    self._current_localization_generation()
-            ):
-                return False
-            try:
-                if self.navigator.count_subscribers('initialpose') > 0:
-                    return True
-            except Exception:
-                pass
-            time.sleep(0.25)
-        return False
 
-    def _wait_relocalization_status_publisher(self, timeout_sec):
-        deadline = time.monotonic() + max(0.1, float(timeout_sec))
-        while time.monotonic() < deadline:
-            try:
-                if self.navigator.count_publishers(
-                        '/cartographer/relocalization_status') > 0:
-                    return True
-            except Exception:
-                pass
-            time.sleep(0.1)
-        return False
 
     def _wait_static_map_received(
             self, timeout_sec, localization_generation=None):
@@ -1213,483 +1174,10 @@ class NavigationServer:
             time.sleep(0.1)
         return False
 
-    def _switch_to_navigation_localization_if_needed(self, reason, generation=None, seed_pose=None):
-        with self._relocalization_transaction_lock:
-            return self._switch_to_navigation_localization_if_needed_locked(
-                reason, generation, seed_pose)
 
-    def _switch_to_navigation_localization_if_needed_locked(
-            self, reason, generation=None, seed_pose=None):
-        commit_generation = (
-            self._current_localization_generation()
-            if generation is None else generation
-        )
-        if commit_generation != self._current_localization_generation():
-            logger.info("Skipping stale localization config switch")
-            return False
-        status = self._get_localization_status()
-        if (
-            status.get('config') == NAVIGATION_LOCALIZATION_CONFIG and
-            not status.get('switching')
-        ):
-            if not self._commit_navigation_localization_ready(
-                    commit_generation, reason):
-                logger.info("Skipping stale localization config completion")
-                return False
-            logger.info(
-                "Navigation localization config is already active after %s; keeping current Cartographer instance",
-                reason)
-            return True
 
-        if (not AUTO_SWITCH_TO_NAVIGATION_LOCALIZATION
-                or STARTUP_LOCALIZATION_CONFIG == NAVIGATION_LOCALIZATION_CONFIG):
-            return self._commit_navigation_localization_ready(
-                commit_generation, reason)
 
-        if not self.navigation_manager:
-            logger.warning("Navigation manager unavailable; cannot switch localization config")
-            self._prepare_startup_relocalization_retry(
-                commit_generation,
-                "navigation localization switch skipped: no manager")
-            self._mark_pose_untrusted(
-                "navigation localization switch skipped: no manager",
-                commit_generation)
-            return False
 
-        try:
-            if seed_pose is not None:
-                x, y, theta = seed_pose
-            else:
-                x, y, theta = self.navigator.getCurrentPose()
-            x = float(x)
-            y = float(y)
-            theta = self._normalize_angle(float(theta))
-            if not all(math.isfinite(v) for v in (x, y, theta)):
-                logger.warning("Cannot switch localization config because current pose is invalid")
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "navigation localization switch invalid seed")
-                self._mark_pose_untrusted(
-                    "navigation localization switch skipped: invalid pose",
-                    commit_generation)
-                return False
-
-            with self._localization_generation_lock:
-                if commit_generation != self._localization_generation:
-                    return False
-                self._navigation_localization_ready.clear()
-                self._localization_switching.set()
-                self._set_localization_mode(
-                    "switching_to_navigation_local",
-                    NAVIGATION_LOCALIZATION_CONFIG,
-                    commit_generation)
-            logger.info(
-                "Switching Cartographer from %s to %s after %s, seed pose x=%.3f y=%.3f yaw=%.3f",
-                STARTUP_LOCALIZATION_CONFIG, NAVIGATION_LOCALIZATION_CONFIG, reason, x, y, theta)
-
-            if not self.navigation_manager.switch_localization_config(NAVIGATION_LOCALIZATION_CONFIG):
-                if commit_generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale localization process switch failure")
-                    return False
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "navigation localization process switch failed")
-                self._mark_pose_untrusted(
-                    "navigation localization switch failed",
-                    commit_generation)
-                return False
-
-            time.sleep(max(0.0, LOCALIZATION_SWITCH_SETTLE_SEC))
-            if commit_generation != self._current_localization_generation():
-                logger.info("Skipping stale localization seed after config switch")
-                return False
-
-            if not self._wait_initialpose_subscriber(
-                    BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC,
-                    commit_generation):
-                if commit_generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale localization subscriber wait")
-                    return False
-                logger.warning("Cartographer initialpose subscriber not available after config switch")
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "navigation localization switch subscriber unavailable")
-                self._mark_pose_untrusted(
-                    "navigation localization switch did not expose initialpose",
-                    commit_generation)
-                return False
-
-            if not self._wait_static_map_received(
-                    BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC,
-                    commit_generation):
-                if commit_generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale localization static map wait")
-                    return False
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "navigation localization switch static map unavailable")
-                self._mark_pose_untrusted(
-                    "navigation localization switch did not find the static map",
-                    commit_generation)
-                return False
-
-            requested_pose = (x, y, theta)
-            scan_status, _ = self._publish_initial_pose_and_wait_status(
-                requested_pose,
-                max(
-                    self.post_goal_self_localization_timeout,
-                    STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC),
-                commit_generation)
-            if commit_generation != self._current_localization_generation():
-                logger.info(
-                    "Skipping stale localization scan validation result")
-                return False
-            corrected_pose_ok = (
-                scan_status is not None
-                and self._scan_relocalization_status_ok(scan_status)
-            )
-            seed_pose_ok = (
-                scan_status is not None
-                and self._scan_relocalization_seed_pose_ok(scan_status)
-            )
-            if not corrected_pose_ok and not seed_pose_ok:
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "navigation localization switch scan validation failed")
-                self._mark_pose_untrusted(
-                    "navigation localization switch was not scan validated",
-                    commit_generation)
-                return False
-            expected_pose = (
-                self._matched_pose_from_status(scan_status)
-                if corrected_pose_ok else requested_pose)
-            self._last_pose_health_sample = None
-            stable_pose = (
-                self._wait_stable_relocalized_pose(
-                    expected_pose,
-                    "navigation localization switch",
-                    LOCALIZATION_SWITCH_READY_TIMEOUT_SEC,
-                    abort_on_cancel=False,
-                    localization_generation=commit_generation)
-                if expected_pose is not None else None)
-            if stable_pose is None:
-                if commit_generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale localization stability failure")
-                    return False
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "navigation localization switch stability check failed")
-                self._mark_pose_untrusted(
-                    "navigation localization switch did not produce a stable pose",
-                    commit_generation)
-                return False
-            if commit_generation != self._current_localization_generation():
-                logger.info("Skipping stale localization switch completion")
-                return False
-
-            if not self._commit_navigation_localization_ready(
-                    commit_generation,
-                    f"navigation localization active after {reason}"):
-                logger.info("Skipping stale localization switch completion")
-                return False
-            logger.info("Navigation localization config is active: %s", NAVIGATION_LOCALIZATION_CONFIG)
-            return True
-        except Exception as e:
-            logger.error("Failed to switch localization config: %s", e)
-            if commit_generation != self._current_localization_generation():
-                return False
-            self._prepare_startup_relocalization_retry(
-                commit_generation,
-                "navigation localization switch exception")
-            self._mark_pose_untrusted(
-                f"navigation localization switch exception: {e}",
-                commit_generation)
-            return False
-        finally:
-            if commit_generation == self._current_localization_generation():
-                self._localization_switching.clear()
-
-    def _apply_manual_initial_pose(
-            self, x, y, theta, generation, previous_pose=None):
-        with self._relocalization_transaction_lock:
-            return self._apply_manual_initial_pose_locked(
-                x, y, theta, generation, previous_pose)
-
-    def _apply_manual_initial_pose_locked(
-            self, x, y, theta, generation, previous_pose=None):
-        commit_generation = (
-            self._current_localization_generation()
-            if generation is None else generation
-        )
-        trajectory_id = None
-        try:
-            with self._localization_generation_lock:
-                if commit_generation != self._localization_generation:
-                    logger.info("Skipping stale manual initial pose request")
-                    return
-                self._pose_restore_done.set()
-                self._last_pose_health_sample = None
-            status = self._get_localization_status()
-            has_initialpose_subscriber = self._wait_initialpose_subscriber(
-                timeout_sec=1.0,
-                localization_generation=commit_generation)
-            if commit_generation != self._current_localization_generation():
-                logger.info(
-                    "Skipping stale manual initial pose subscriber probe")
-                return
-            needs_localization_start = (
-                status.get('config') != NAVIGATION_LOCALIZATION_CONFIG
-                or not has_initialpose_subscriber
-            )
-
-            if needs_localization_start:
-                if not self.navigation_manager:
-                    logger.warning("Manual initial pose cannot start localization: no navigation manager")
-                    self._prepare_startup_relocalization_retry(
-                        commit_generation, "manual initial pose: no manager")
-                    self._mark_pose_untrusted(
-                        "manual initial pose skipped: no navigation manager",
-                        commit_generation)
-                    return
-                with self._localization_generation_lock:
-                    if commit_generation != self._localization_generation:
-                        return
-                    with self._localization_generation_lock:
-                        if generation != self._localization_generation:
-                            return
-                        self._navigation_localization_ready.clear()
-                        self._localization_switching.set()
-                    self._set_localization_mode(
-                        "switching_to_navigation_local",
-                        NAVIGATION_LOCALIZATION_CONFIG,
-                        commit_generation)
-                logger.info(
-                    "Manual initial pose starts navigation localization: x=%.3f y=%.3f yaw=%.3f",
-                    x, y, theta)
-                if not self.navigation_manager.switch_localization_config(NAVIGATION_LOCALIZATION_CONFIG):
-                    if commit_generation != self._current_localization_generation():
-                        logger.info(
-                            "Skipping stale manual localization start failure")
-                        return
-                    self._prepare_startup_relocalization_retry(
-                        commit_generation,
-                        "manual initial pose localization start failed")
-                    self._mark_pose_untrusted(
-                        "manual initial pose localization start failed",
-                        commit_generation)
-                    return
-                time.sleep(max(0.0, LOCALIZATION_SWITCH_SETTLE_SEC))
-
-            if commit_generation != self._current_localization_generation():
-                logger.info("Skipping stale manual initial pose after localization start")
-                return
-
-            if not self._wait_initialpose_subscriber(
-                    BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC,
-                    commit_generation):
-                if commit_generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale manual localization subscriber wait")
-                    return
-                logger.warning("Manual initial pose failed: Cartographer initialpose subscriber not available")
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "manual initial pose subscriber unavailable")
-                self._mark_pose_untrusted(
-                    "manual initial pose did not find initialpose subscriber",
-                    commit_generation)
-                return
-            if not self._wait_static_map_received(
-                    BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC,
-                    commit_generation):
-                if commit_generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale manual localization static map wait")
-                    return
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "manual initial pose static map unavailable")
-                self._mark_pose_untrusted(
-                    "manual initial pose did not find the static map",
-                    commit_generation)
-                return
-
-            requested_pose = (
-                float(x), float(y), self._normalize_angle(float(theta)))
-            manual_requested_pose = requested_pose
-            candidate_recheck_ok = False
-            scan_status, trajectory_id = self._publish_initial_pose_and_wait_status(
-                requested_pose, self.post_goal_self_localization_timeout,
-                commit_generation)
-            if commit_generation != self._current_localization_generation():
-                logger.info(
-                    "Skipping stale manual scan validation result")
-                return
-            scan_status_ok = (
-                scan_status is not None
-                and self._scan_relocalization_status_ok(scan_status))
-            corrected_pose = (
-                self._matched_pose_from_status(scan_status)
-                if scan_status_ok else None)
-            corrected_pose_ok = (
-                scan_status_ok
-                and self._manual_relocalization_within_tolerance(scan_status)
-                and self._manual_relocalization_pose_within_tolerance(
-                    corrected_pose, manual_requested_pose)
-            )
-            if (
-                    not corrected_pose_ok
-                    and scan_status is not None
-                    and self._manual_relocalization_candidate_ok(scan_status)):
-                candidate_pose = self._matched_pose_from_status(scan_status)
-                if candidate_pose is not None:
-                    if commit_generation != self._current_localization_generation():
-                        logger.info(
-                            "Skipping stale manual coarse relocalization recheck")
-                        return
-                    logger.info(
-                        "Manual initial pose coarse match accepted for strict "
-                        "recheck: correction_distance=%.3f correction_yaw=%.3f",
-                        float(scan_status['correction_distance']),
-                        float(scan_status['correction_yaw']))
-                    requested_pose = candidate_pose
-                    scan_status, trajectory_id = self._publish_initial_pose_and_wait_status(
-                        requested_pose,
-                        self.post_goal_self_localization_timeout,
-                        commit_generation)
-                    if (
-                            commit_generation !=
-                            self._current_localization_generation()
-                    ):
-                        logger.info(
-                            "Skipping stale manual coarse recheck result")
-                        return
-                    scan_status_ok = (
-                        scan_status is not None
-                        and self._scan_relocalization_status_ok(scan_status))
-                    corrected_pose = (
-                        self._matched_pose_from_status(scan_status)
-                        if scan_status_ok else None)
-                    corrected_pose_ok = (
-                        scan_status_ok
-                        and self._manual_relocalization_within_tolerance(
-                            scan_status)
-                        and self._manual_relocalization_pose_within_tolerance(
-                            corrected_pose, manual_requested_pose)
-                    )
-                    candidate_recheck_ok = (
-                        not corrected_pose_ok
-                        and scan_status is not None
-                        and self._manual_relocalization_recheck_ok(
-                            scan_status, manual_requested_pose)
-                    )
-            if not corrected_pose_ok and not candidate_recheck_ok:
-                if commit_generation != self._current_localization_generation():
-                    return
-                origin_score = (
-                    scan_status.get('origin_score')
-                    if scan_status else None)
-                logger.warning(
-                    "Manual initial pose rejected by scan validation: "
-                    "origin_score=%s correction must be <=%.3fm and <=%.3frad",
-                    origin_score,
-                    self.manual_relocalization_max_correction_distance,
-                    self.manual_relocalization_max_correction_yaw)
-                if self._rollback_manual_initial_pose(
-                        previous_pose, commit_generation, trajectory_id,
-                        "manual initial pose rejected"):
-                    return False
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "manual initial pose scan validation failed")
-                self._mark_pose_untrusted(
-                    "manual initial pose did not match the current scan",
-                    commit_generation)
-                return False
-            expected_pose = (
-                corrected_pose
-                if corrected_pose_ok else requested_pose)
-            stable_pose = (
-                self._wait_stable_relocalized_pose(
-                    expected_pose,
-                    "manual initial pose",
-                    self.post_goal_self_localization_timeout,
-                    abort_on_cancel=False,
-                    localization_generation=commit_generation)
-                if expected_pose is not None else None)
-            if stable_pose is None:
-                if commit_generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale manual pose stability failure")
-                    return
-                if self._rollback_manual_initial_pose(
-                        previous_pose, commit_generation, trajectory_id,
-                        "manual initial pose stability check failed"):
-                    return False
-                self._prepare_startup_relocalization_retry(
-                    commit_generation,
-                    "manual initial pose stability check failed")
-                self._mark_pose_untrusted(
-                    "manual initial pose did not produce a stable pose",
-                    commit_generation)
-                return False
-            if commit_generation != self._current_localization_generation():
-                logger.info("Skipping stale manual initial pose completion")
-                return
-
-            # The validated trajectory is ready to publish. Clear the
-            # process-switch marker before commit; navigation remains
-            # blocked by navigation_ready until the commit below succeeds.
-            self._localization_switching.clear()
-            if not self._commit_navigation_localization_ready(
-                    commit_generation,
-                    "manual initial pose received",
-                    allow_manual_required=True):
-                logger.info("Skipping stale manual initial pose completion")
-                return
-            with self._localization_generation_lock:
-                if commit_generation != self._localization_generation:
-                    return
-                self._set_manual_relocalization_required(
-                    False, "manual initial pose received")
-            logger.info(
-                "Manual initial pose applied: x=%.3f, y=%.3f, theta=%.3f",
-                *stable_pose)
-            return True
-        except Exception as e:
-            logger.error("Manual initial pose worker failed: %s", e)
-            if commit_generation != self._current_localization_generation():
-                return False
-            if self._rollback_manual_initial_pose(
-                    previous_pose, commit_generation, trajectory_id,
-                    "manual initial pose exception"):
-                return False
-            self._prepare_startup_relocalization_retry(
-                commit_generation, "manual initial pose exception")
-            self._mark_pose_untrusted(
-                f"manual initial pose exception: {e}",
-                commit_generation)
-            return False
-        finally:
-            if commit_generation == self._current_localization_generation():
-                self._localization_switching.clear()
-
-    def _rollback_manual_initial_pose(
-            self, previous_pose, generation, trajectory_id, context):
-        if previous_pose is None or trajectory_id is None:
-            return False
-        if not self._rollback_post_goal_relocalization(
-                previous_pose, context, generation, trajectory_id):
-            return False
-        self._localization_switching.clear()
-        return self._commit_navigation_localization_ready(
-            generation,
-            f"{context}: previous trusted pose restored",
-            allow_manual_required=True)
 
     def _cache_reported_pose(self, x, y, theta):
         if not all(math.isfinite(v) for v in (x, y, theta)):
@@ -1723,300 +1211,108 @@ class NavigationServer:
             logger.warning("Failed to update manual relocalization lock: %s", e)
 
     def _restore_initial_pose_when_ready(self, generation=None):
-        with self._relocalization_transaction_lock:
-            return self._restore_initial_pose_when_ready_locked(generation)
+        """Initialize AMCL from the calibrated dock prior.
 
-    def _start_pose_restore_for_generation(self, generation):
-        threading.Thread(
-            target=self._restore_initial_pose_when_ready,
-            args=(generation,),
-            name="PoseRestorer",
-            daemon=True).start()
-
-    def _restore_initial_pose_when_ready_locked(self, generation=None):
-        try:
-            if generation is None:
-                generation = self._current_localization_generation()
-            with self._localization_generation_lock:
-                if generation != self._localization_generation:
-                    logger.info("Skipping stale startup pose restore request")
-                    return
-                self._startup_relocalization_generation = generation
-                self._startup_relocalization_started_monotonic = None
-                self._startup_relocalization_request_id = None
-                self._startup_relocalization_expected_pose = None
-                self._startup_relocalization_probe_attempts = 0
-                self._startup_relocalization_retry_after_monotonic = 0.0
-                self._startup_relocalization_probe_exhausted_logged = False
-                self._startup_relocalization_rejection_logged_id = None
-                self._startup_implicit_relocalization_status = None
-                self._startup_implicit_relocalization_generation = None
-            dock_evidence_lock = getattr(self, '_startup_dock_evidence_lock', None)
-            if dock_evidence_lock is not None:
-                with dock_evidence_lock:
-                    self._startup_dock_evidence = []
-            else:
-                self._startup_dock_evidence = []
-            self._startup_dock_candidate_promotions = 0
-            pose = self._resolve_startup_pose()
-            if pose:
-                requested_pose = (
-                    float(pose['x']), float(pose['y']),
-                    self._normalize_angle(float(pose['theta'])))
-                with self._localization_generation_lock:
-                    if generation != self._localization_generation:
-                        return
-                    # Every retry in this generation must use this calibrated
-                    # dock seed, even if TF or a previous match says otherwise.
-                    self._startup_relocalization_seed_pose = requested_pose
-                is_dock_startup_pose = str(pose.get('source', '')).startswith('dock_pose_from_')
-                status = self._get_localization_status()
-                if (
-                    is_dock_startup_pose
-                    and status.get('config') != NAVIGATION_LOCALIZATION_CONFIG
-                ):
-                    if generation is not None and generation != self._current_localization_generation():
-                        logger.info("Skipping stale dock startup localization request")
-                        return
-                    if not self.navigation_manager:
-                        logger.warning("Dock startup localization cannot start navigation config: no manager")
-                        self._prepare_startup_relocalization_retry(
-                            generation, "dock startup has no navigation manager")
-                        self._mark_pose_untrusted(
-                            "dock startup localization skipped: no navigation manager",
-                            generation)
-                        return
-
-                    self._navigation_localization_ready.clear()
-                    self._localization_switching.set()
-                    logger.info(
-                        "Dock startup pose resolved; starting %s before publishing fixed initial pose "
-                        "x=%.3f y=%.3f yaw=%.3f",
-                        NAVIGATION_LOCALIZATION_CONFIG, pose['x'], pose['y'], pose['theta'])
-                    try:
-                        if not self.navigation_manager.switch_localization_config(NAVIGATION_LOCALIZATION_CONFIG):
-                            if generation != self._current_localization_generation():
-                                logger.info(
-                                    "Skipping stale dock localization "
-                                    "process switch failure")
-                                return
-                            self._prepare_startup_relocalization_retry(
-                                generation,
-                                "dock startup navigation localization start failed")
-                            self._mark_pose_untrusted(
-                                "dock startup navigation localization start failed",
-                                generation)
-                            return
-                        self._set_localization_mode(
-                            "dock_startup_navigation_local",
-                            NAVIGATION_LOCALIZATION_CONFIG,
-                            generation)
-                        time.sleep(max(0.0, LOCALIZATION_SWITCH_SETTLE_SEC))
-                    finally:
-                        if generation == self._current_localization_generation():
-                            self._localization_switching.clear()
-
-                deadline = time.time() + max(1.0, BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC)
-                while time.time() < deadline:
-                    if generation is not None and generation != self._current_localization_generation():
-                        logger.info("Skipping stale pose restore request")
-                        return
-                    try:
-                        if self.navigator.count_subscribers('initialpose') > 0:
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.5)
-                else:
-                    logger.warning("Cartographer initialpose subscriber not available; skipping startup pose restore")
-                    self._prepare_startup_relocalization_retry(
-                        generation,
-                        "startup initialpose subscriber unavailable")
-                    self._mark_pose_untrusted(
-                        "startup initialpose subscriber unavailable",
-                        generation)
-                    return
-
-                if not self._wait_static_map_received(
-                        BOOT_INITIAL_POSE_SUB_TIMEOUT_SEC,
-                        generation):
-                    if generation != self._current_localization_generation():
-                        logger.info(
-                            "Skipping stale startup static map wait")
-                        return
-                    logger.warning(
-                        "Static map not ready; skipping startup pose restore")
-                    self._prepare_startup_relocalization_retry(
-                        generation, "startup static map unavailable")
-                    self._mark_pose_untrusted(
-                        "startup static map unavailable",
-                        generation)
-                    return
-                time.sleep(max(0.0, BOOT_INITIAL_POSE_SETTLE_SEC))
-                if generation is not None and generation != self._current_localization_generation():
-                    logger.info("Skipping stale pose restore request after subscriber wait")
-                    return
-                validation_timeout = max(
-                    self.post_goal_self_localization_timeout,
-                    STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC)
-
-                # Cartographer may finish its automatic startup trajectory
-                # before FixedDockPoseRestorer publishes an explicit initial
-                # pose.  A request_id=0 result is valid startup evidence when
-                # it is accepted, high quality, and remains inside the local
-                # dock search region.  Consume it before publishing the older
-                # configured dock seed; otherwise a correct localization can
-                # be overwritten by a stale tag_0/dock calibration.
-                implicit_status = None
-                with self._localization_generation_lock:
-                    if (
-                        getattr(
-                            self, '_startup_implicit_relocalization_generation',
-                            None) == generation
-                    ):
-                        stored_implicit = getattr(
-                            self, '_startup_implicit_relocalization_status', None)
-                        implicit_status = (
-                            dict(stored_implicit)
-                            if isinstance(stored_implicit, dict) else None)
-                if (
-                    implicit_status is not None
-                    and self._startup_implicit_relocalization_result_ok(
-                        implicit_status)
-                ):
-                    implicit_pose = self._matched_pose_from_status(
-                        implicit_status)
-                    if implicit_pose is not None:
-                        stable_pose = self._wait_stable_startup_dock_pose(
-                            implicit_pose,
-                            "implicit Cartographer dock startup localization",
-                            validation_timeout, generation)
-                        if stable_pose is not None:
-                            logger.info(
-                                "Using accepted implicit Cartographer startup "
-                                "localization; skipping configured dock seed "
-                                "publish: pose=(%.3f, %.3f, %.3f) score=%.3f",
-                                stable_pose[0], stable_pose[1], stable_pose[2],
-                                float(implicit_status.get('score', 0.0)))
-                            if self._switch_to_navigation_localization_if_needed(
-                                    "accepted implicit Cartographer startup "
-                                    "localization", generation, stable_pose):
-                                return
-                        else:
-                            logger.warning(
-                                "Implicit Cartographer startup localization "
-                                "was accepted but did not remain stable; "
-                                "falling back to explicit dock-seed validation")
-
-                scan_status, _ = self._publish_initial_pose_and_wait_status(
-                    requested_pose, validation_timeout, generation)
-                if generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale startup scan validation result")
-                    return
-                corrected_pose_ok = (
-                    scan_status is not None
-                    and self._scan_relocalization_status_ok(scan_status)
-                )
-                # The configured dock pose is the local search prior, but a
-                # small physical dock/tag_0 shift is allowed.  A large rejected
-                # correction becomes a candidate only after repeated matches
-                # agree spatially; it is never applied from a single scan.
-                dock_evidence_ok = (
-                    scan_status is not None
-                    and self._startup_dock_seed_consensus_ok(scan_status)
-                )
-                dock_candidate = (
-                    None if corrected_pose_ok or dock_evidence_ok else
-                    self._startup_dock_consensus_candidate())
-                if dock_candidate is not None:
-                    self._set_localization_mode(
-                        "navigation_local_initializing",
-                        NAVIGATION_LOCALIZATION_CONFIG,
-                        generation)
-                    if self._promote_startup_dock_candidate(
-                            dock_candidate, generation,
-                            "initial fixed-dock validation"):
-                        return
-                if not corrected_pose_ok and not dock_evidence_ok:
-                    origin_score = (
-                        scan_status.get('origin_score')
-                        if scan_status else None)
-                    logger.warning(
-                        "Fixed-dock startup scan is not yet convincing: "
-                        "source=%s origin_score=%s; collecting local dock "
-                        "candidate consensus",
-                        pose.get('source', 'auto_restore'), origin_score)
-                    self._set_localization_mode(
-                        "navigation_local_initializing",
-                        NAVIGATION_LOCALIZATION_CONFIG,
-                        generation)
-                    self._prepare_startup_relocalization_retry(
-                        generation, "fixed dock startup needs more scan evidence")
-                    self._mark_pose_untrusted(
-                        "fixed dock startup awaiting temporal scan consensus",
-                        generation)
-                    return
-                expected_pose = (
-                    self._matched_pose_from_status(scan_status)
-                    if corrected_pose_ok else requested_pose)
-                if expected_pose is None:
-                    expected_pose = requested_pose
-                stable_pose = self._wait_stable_startup_dock_pose(
-                    expected_pose,
-                    "fixed dock startup pose restore",
-                    validation_timeout,
-                    generation)
-                if stable_pose is None:
-                    if generation != self._current_localization_generation():
-                        logger.info(
-                            "Skipping stale startup pose stability failure")
-                        return
-                    self._set_localization_mode(
-                        "navigation_local_initializing",
-                        NAVIGATION_LOCALIZATION_CONFIG,
-                        generation)
-                    self._mark_pose_untrusted(
-                        "startup pose restore did not produce a stable pose",
-                        generation)
-                    return
-                if generation != self._current_localization_generation():
-                    logger.info(
-                        "Skipping stale scan-validated startup pose")
-                    return
-                if not self._switch_to_navigation_localization_if_needed(
-                        "scan-validated fixed dock startup pose restored",
-                        generation, stable_pose):
-                    return
-                return
-
-            logger.warning(
-                "Startup localization has no deterministic pose source; "
-                "non-dock automatic global localization is disabled. "
-                "Please set initial pose from map_edit before navigation.")
+        The physical invariant (power-on at charger) is the prior. AMCL is
+        allowed to correct that prior inside a local uncertainty cloud; no
+        Cartographer trajectory is created or restarted.
+        """
+        if generation is None:
+            generation = self._current_localization_generation()
+        if generation != self._current_localization_generation():
+            return False
+        if not self._startup_dock_prior_still_safe():
+            self._amcl_bootstrap_state = 'manual_pose_required'
             self._mark_pose_untrusted(
-                "startup localization requires manual initial pose",
+                'AMCL startup dock prior is no longer safe after robot movement',
                 generation)
-            ok, reason = self._check_pose_health()
-            if ok:
-                logger.info(
-                    "Startup auto-restore skipped but map->base_link TF is healthy; "
-                    "waiting for scan-validated startup relocalization evidence.")
-            else:
-                logger.warning(
-                    "Navigation remains blocked until initial pose is set: %s", reason)
-            return
-        except Exception as e:
-            logger.error(f"Failed to restore initial pose: {e}")
-            if generation == self._current_localization_generation():
+            return False
+
+        self._amcl_bootstrap_state = 'running'
+        self._navigation_localization_ready.clear()
+        self._pose_restore_done.clear()
+        self._localization_switching.set()
+        self._set_localization_mode(
+            'amcl_startup_initializing', 'amcl_params.yaml', generation)
+        try:
+            if not self._wait_static_map_received(
+                    self.amcl_startup_timeout_sec, generation):
+                executor_ok, executor_reason = self._executor_health()
+                with self._static_map_lock:
+                    expected_map_generation = self._static_map_expected_generation
+                    received_map_generation = self._static_map_received_generation
+                if not executor_ok:
+                    self._amcl_bootstrap_state = 'executor_failed'
+                    self._mark_pose_untrusted(executor_reason, generation)
+                    return False
+                self._amcl_bootstrap_state = 'waiting_map'
                 self._mark_pose_untrusted(
-                    f"startup pose restore exception: {e}",
-                    generation)
+                    'AMCL startup waiting for static map', generation)
+                logger.warning(
+                    'AMCL startup map wait expired: executor_alive=%s '
+                    'localization_generation=%s expected_map_generation=%s '
+                    'received_map_generation=%s',
+                    self.spin_thread.is_alive(), generation,
+                    expected_map_generation, received_map_generation)
+                return False
+
+            pose = self._resolve_startup_pose()
+            if not pose:
+                self._amcl_bootstrap_state = 'missing_dock_prior'
+                self._mark_pose_untrusted(
+                    'AMCL startup requires dock/tag_0 prior', generation)
+                return False
+            expected = (
+                float(pose['x']), float(pose['y']),
+                self._normalize_angle(float(pose['theta'])))
+            self._startup_dock_prior = expected
+            self._startup_dock_guard_active = True
+            self._startup_dock_drift_reported = False
+            ok, reason, start_seq = self._publish_amcl_prior(
+                expected[0], expected[1], expected[2],
+                self.amcl_startup_xy_std, self.amcl_startup_yaw_std)
+            if not ok:
+                self._amcl_bootstrap_state = (
+                    'waiting_initialpose'
+                    if 'subscriber unavailable' in reason else 'failed')
+                self._mark_pose_untrusted(reason, generation)
+                return False
+
+            converged = self._wait_amcl_convergence(
+                start_seq,
+                self.amcl_startup_timeout_sec,
+                expected_pose=expected,
+                max_seed_distance=0.05,
+                max_seed_yaw=0.08)
+            if converged is None:
+                self._amcl_bootstrap_state = 'convergence_failed'
+                self._mark_pose_untrusted(
+                    'AMCL did not converge from dock prior', generation)
+                return False
+            if generation != self._current_localization_generation():
+                return False
+
+            self._set_localization_mode(
+                'amcl_localization', 'amcl_params.yaml', generation)
+            self._mark_pose_trusted(
+                'AMCL converged from fixed-dock startup prior')
+            self._manual_relocalization_required = False
+            self._navigation_localization_ready.set()
+            self._amcl_bootstrap_state = 'ready'
+            logger.info(
+                'AMCL startup READY: pose=(%.3f, %.3f, %.3f), '
+                'dock prior=(%.3f, %.3f, %.3f)',
+                converged[0], converged[1], converged[2],
+                expected[0], expected[1], expected[2])
+            return True
         finally:
             if generation == self._current_localization_generation():
+                self._localization_switching.clear()
                 self._pose_restore_done.set()
-                self._try_recover_startup_localization_ready(
-                    "startup pose restore completed")
+
+    def _start_pose_restore_for_generation(self, generation):
+        return self._schedule_amcl_bootstrap(generation)
+
 
     def _resolve_startup_pose(self):
         home_pose = self._load_home_pose_from_current_map()
@@ -2124,14 +1420,19 @@ class NavigationServer:
         logger.info("Subscribed to /map topic for static map reachability checking")
 
     def _setup_motion_state_subscriptions(self):
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        diagnostic_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.navigator.create_subscription(
             String, '/navigation/motion_safety', self._motion_safety_callback, 10)
         self.navigator.create_subscription(Twist, '/cmd_vel', self._cmd_vel_callback, 10)
+        for topic in ('/cmd_vel_controller', '/cmd_vel_recovery', '/cmd_vel_alignment',
+                      '/cmd_vel_nav', '/cmd_vel_pre_collision', '/cmd_vel_collision'):
+            self.navigator.create_subscription(
+                Twist, topic, lambda msg, name=topic: self._velocity_sample_callback(name, msg), diagnostic_qos)
         self.navigator.create_subscription(String, '/alarm_state', self._alarm_state_callback, 10)
         self.navigator.create_subscription(
             String, '/localization_drift_diagnostics',
             self._localization_drift_callback, 10)
-        from rclpy.qos import QoSProfile, ReliabilityPolicy
         wheel_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.navigator.create_subscription(
             Odometry, '/odom', self._odom_callback, wheel_qos)
@@ -2165,6 +1466,14 @@ class NavigationServer:
                 return
             with self._scan_lock:
                 self._motion_safety_status = dict(payload, received=time.monotonic())
+            now = time.monotonic()
+            state = (payload['blocked'], payload['reason'],
+                     (payload.get('check') or {}).get('code'))
+            if (state != getattr(self, '_last_safety_log_state', None) or
+                    now - getattr(self, '_last_safety_log_time', 0.0) >= 30.0):
+                self._last_safety_log_state, self._last_safety_log_time = state, now
+                self._navigation_event('motion_safety', safety=payload,
+                                       motion=self._motion_log_snapshot())
         except (ValueError, TypeError):
             return
 
@@ -2388,8 +1697,6 @@ class NavigationServer:
             detail['reason'] = 'false_obstacle'
         return detail
 
-    def _is_depth_obstacle_ready(self):
-        return self._depth_obstacle_error() is None
 
     def _depth_obstacle_error(self):
         status, status_age = self._depth_status_snapshot()
@@ -2438,6 +1745,7 @@ class NavigationServer:
             self._scan_generation += 1
 
     def _cmd_vel_callback(self, msg):
+        self._velocity_sample_callback('/cmd_vel', msg)
         linear = float(msg.linear.x)
         angular = float(msg.angular.z)
         if abs(linear) < 0.003 and abs(angular) < 0.01:
@@ -2446,11 +1754,55 @@ class NavigationServer:
             self._last_cmd_vel_time = time.time()
             self._last_cmd_vel = (linear, angular)
 
+    def _velocity_sample_callback(self, topic, msg):
+        now = time.monotonic()
+        with self._motion_lock:
+            if not hasattr(self, '_velocity_samples'):
+                self._velocity_samples = {}
+            self._velocity_samples[topic] = (now, float(msg.linear.x), float(msg.angular.z))
+        manager = getattr(self, 'task_manager', None)
+        if (topic == '/cmd_vel' and manager is not None and manager.active.is_set() and
+                now - getattr(self, '_last_motion_log', 0.0) >= 2.0):
+            self._last_motion_log = now
+            self._navigation_event('motion_sample', motion=self._motion_log_snapshot())
+
+    def _motion_log_snapshot(self):
+        now = time.monotonic()
+        with self._motion_lock:
+            chain = {name: {'age_sec': round(now - item[0], 3),
+                            'vx': item[1], 'wz': item[2]}
+                     for name, item in getattr(self, '_velocity_samples', {}).items()}
+        with self._odom_lock:
+            odom = self._latest_odom
+            odom_age = now - self._latest_odom_time if odom is not None else None
+            if odom is not None:
+                p, q, v = odom.pose.pose.position, odom.pose.pose.orientation, odom.twist.twist
+                measured = {'x': p.x, 'y': p.y,
+                            'yaw': math.atan2(2 * (q.w * q.z + q.x * q.y),
+                                              1 - 2 * (q.y * q.y + q.z * q.z)),
+                            'vx': v.linear.x, 'wz': v.angular.z}
+            else:
+                measured = None
+        return {'velocity_chain': chain, 'odom_age_sec': odom_age, 'odom': measured,
+                'map_pose': getattr(self, '_amcl_last_pose', None)}
+
+    def _navigation_event(self, event, **fields):
+        manager = getattr(self, 'task_manager', None)
+        context = manager.get_task_result() if manager is not None else {}
+        context = {key: (context or {}).get(key) for key in (
+            'task_id', 'attempt_id', 'task_kind', 'task_point_index', 'task_point_name')}
+        if manager is not None:
+            action = manager.__dict__.get('_logged_motion') or {}
+            context.update(log_task_id=manager.__dict__.get('_log_task_id'),
+                           action_id=action.get('action_id') or manager.__dict__.get('_log_nav2_action_id'),
+                           task_active=manager.active.is_set())
+        emit_event(logger, event, dict(context, build_id=NAVIGATION_BUILD_ID,
+                   run_id=getattr(self, '_log_run_id', None)), **fields)
+
     def _odom_callback(self, msg):
         with self._odom_lock:
             self._latest_odom = msg
             self._latest_odom_time = time.monotonic()
-            self._retrace_trail.observe(msg, self._latest_odom_time, time.time())
 
     def _alarm_state_callback(self, msg):
         try:
@@ -2463,6 +1815,13 @@ class NavigationServer:
         if any(data.get(key, {}).get("value") == 0
                for key in ("urgent_stop", "front_collision", "back_collision")):
             self.task_manager.emergency_stop()
+        values = {key: data.get(key, {}).get('value') for key in (
+            'urgent_stop', 'front_collision', 'back_collision', 'charge_state')}
+        previous_values = getattr(self, '_last_logged_hardware', None)
+        if values != previous_values:
+            self._last_logged_hardware = values
+            self._navigation_event('hardware_state_changed', source='/alarm_state',
+                                   previous=previous_values, current=values)
         try:
             raw_value = int(data.get("charge_state", {}).get("value"))
         except (TypeError, ValueError):
@@ -2474,12 +1833,21 @@ class NavigationServer:
             return
         with self._charge_signal_lock:
             was_active = self._charge_signal_active is True
+            previous = (self._charge_signal_active, self._dock_departure_pending)
             self._charge_signal_active = (raw_value == 0)
             self._charge_signal_time = time.monotonic()
             if raw_value == 0:
                 self._dock_departure_pending = True
                 if not was_active:
                     self._charge_contact_edge_time = self._charge_signal_time
+            current = (self._charge_signal_active, self._dock_departure_pending)
+        if previous != current:
+            self._navigation_event(
+                'charge_state_changed', source='/alarm_state', raw_value=raw_value,
+                previous={'charge_signal_active': previous[0], 'dock_departure_pending': previous[1]},
+                current={'charge_signal_active': current[0], 'dock_departure_pending': current[1]},
+                source_stamp=None,
+                motion=self._motion_log_snapshot())
         self._bag_recorder.charge(raw_value == 0)
 
     def _localization_drift_callback(self, msg):
@@ -2491,34 +1859,11 @@ class NavigationServer:
             self._latest_localization_drift = data
             self._latest_localization_drift_time = time.monotonic()
 
-    def _localization_drift_health(self, require_good=False):
-        """Return generic drift-monitor health when a fresh sample exists."""
-        with self._localization_drift_lock:
-            data = self._latest_localization_drift
-            received_at = self._latest_localization_drift_time
-        if not data or received_at <= 0.0:
-            return True, 'drift monitor unavailable'
-        age = time.monotonic() - received_at
-        if age > LOCALIZATION_DRIFT_STATUS_MAX_AGE_SEC:
-            return True, f'drift monitor stale ({age:.2f}s)'
-        health = str(data.get('pose_health', 'UNKNOWN')).upper()
-        classes = data.get('classification') or []
-        detail = ','.join(str(item) for item in classes) or health
-        if health == 'CRITICAL':
-            return False, f'localization drift monitor critical: {detail}'
-        if require_good and health not in {'GOOD', 'OK'}:
-            return False, f'localization drift monitor not stable: {health} {detail}'
-        return True, f'drift monitor {health}: {detail}'
 
     def _check_navigation_pose_health(self, require_good=False):
-        ok, reason = self._check_pose_health()
-        if not ok:
-            return False, reason
-        drift_ok, drift_reason = self._localization_drift_health(
-            require_good=require_good)
-        if not drift_ok:
-            return False, drift_reason
-        return True, reason
+        healthy, reason = self._amcl_runtime_health(
+            require_converged=False, refresh_stale=True)
+        return self._nav2_pipeline_health() if healthy else (False, reason)
 
     def _charge_contact_since(self, started_at):
         """本次动作开始后是否出现过充电接触上升沿。"""
@@ -2707,6 +2052,9 @@ class NavigationServer:
         context = {'build_id': NAVIGATION_BUILD_ID,
                    **(self.task_manager.get_task_result() or {})}
         path = self._bag_recorder.start(task_label, context=context, topics=topics)
+        self._navigation_event('recording_status', path=path,
+                               enabled=self._bag_recorder.config.enabled,
+                               error=self._bag_recorder.last_error)
         if diagnostic:
             self._bag_recorder.result("FAILED", {"diagnostic": task_label, **context})
         return path
@@ -2806,8 +2154,11 @@ class NavigationServer:
                 logger.info("Robot is stopped; normalizing ERROR state to IDLE")
                 state = RobotState.IDLE
         with self._state_lock:
-            logger.info(f"Robot State {self._current_state.value} -> {state.value}")
+            previous = self._current_state
             self._current_state = state
+        if previous != state:
+            self._navigation_event('robot_state_changed', previous=previous.value, current=state.value,
+                                   source=threading.current_thread().name)
 
     def _resolve_operational_state(self, motion=None) -> RobotState:
         """Derive user-visible state from http_server task lifecycle, not each Nav2 action."""
@@ -2878,58 +2229,26 @@ class NavigationServer:
             self.queue_home_proximity_distance,
             DOCK_CLEARANCE_YAW_TOLERANCE)
 
-    def _ensure_undocked(self):
-        """Drive clear of the dock before handing the task to Nav2."""
-        docking_status = self.docking_client.get_status() if self.docking_client else None
-        if docking_status == "LEAVE_CHARGER":
-            logger.warning(
-                "Navigation departure rejected because the auto-docking "
-                "controller already owns LEAVE_CHARGER; retry after it finishes.")
-            return False
+    def _validate_dock_departure_pose(self):
+        """真实充电触点有效时，先核对桩位再离桩，避免带着漂移起点规划。"""
+        if self._is_charge_signal_active(max_age=2.0):
+            expected = self._resolve_startup_pose()
+            sample = self._amcl_snapshot()
+            if not expected:
+                self._mark_pose_untrusted('Confirmed charging dock pose is unavailable before departure')
+                return False
+            distance = (math.hypot(sample['x'] - expected['x'], sample['y'] - expected['y'])
+                        if sample is not None else math.inf)
+            angle = (abs(self._normalize_angle(sample['yaw'] - expected.get('theta', 0.0)))
+                     if sample is not None else math.inf)
+            if distance > self.amcl_post_dock_max_seed_distance or angle > 0.08:
+                logger.warning('离桩前充电桩位不一致: distance=%.3f yaw=%.3f，重新收敛后再离桩',
+                               distance, angle)
+                if not self._on_docking_charge_confirmed():
+                    return False
+                self._release_startup_dock_guard()
+        return True
 
-        charge_signal_active = self._is_charge_signal_active(
-            max_age=DOCK_CLEARANCE_CHARGE_SIGNAL_MAX_AGE)
-        with self._charge_signal_lock:
-            departure_pending = self._dock_departure_pending
-        near_dock = self._dock_clearance_fallback_required()
-        direct_clearance_required = (
-            departure_pending or
-            charge_signal_active or
-            near_dock
-        )
-        if not direct_clearance_required:
-            if docking_status == "CHARGING":
-                logger.warning(
-                    "Ignoring stale CHARGING status away from the dock because "
-                    "the live charge signal is inactive.")
-            return True
-
-        max_distance = max(0.0, DOCK_CLEARANCE_MAX_DISTANCE)
-        completion_distance = min(
-            max_distance, max(0.0, DOCK_CLEARANCE_MIN_DISTANCE))
-        if max_distance <= 1e-3:
-            logger.error("Dock departure distance limit must be greater than zero.")
-            return False
-        distance = min(
-            max_distance,
-            max(completion_distance, self.queue_departure_distance))
-        speed = max(0.03, abs(DOCK_CLEARANCE_SPEED))
-        logger.info(
-            "Dock departure started: drive forward up to %.2f m; "
-            "complete after %.2f m without timeout.",
-            distance, completion_distance)
-        self._leaving_charger_display_until = time.time() + max(
-            0.0, LEAVE_CHARGER_DISPLAY_SEC)
-        self._set_state(RobotState.LEAVING_CHARGER)
-        departed = self._direct_forward(
-            distance, speed, "Dock safety clearance",
-            completion_distance=completion_distance,
-            timeout_enabled=False,
-            use_odom=True)
-        if departed:
-            with self._charge_signal_lock:
-                self._dock_departure_pending = False
-        return departed
 
     @staticmethod
     def _normalize_angle(theta):
@@ -3008,510 +2327,91 @@ class NavigationServer:
         except Exception as e:
             return False, f"Pose health check exception: {e}"
 
-    def _start_startup_relocalization_probe(self, generation, context):
-        with self._localization_generation_lock:
-            if generation != self._localization_generation:
-                return False
-            expected_pose = self._startup_relocalization_seed_pose
-        if expected_pose is None:
-            logger.debug(
-                "Startup relocalization probe deferred after %s: "
-                "fixed dock seed is unavailable",
-                context)
-            return False
-        with self._static_map_lock:
-            static_map_ready = (
-                self._static_map_received
-                and self._static_map_received_generation ==
-                self._static_map_expected_generation)
-        if not static_map_ready:
-            logger.debug(
-                "Startup relocalization probe deferred after %s: "
-                "static map is unavailable",
-                context)
-            return False
-        try:
-            if self.navigator.count_subscribers('initialpose') <= 0:
-                logger.debug(
-                    "Startup relocalization probe deferred after %s: "
-                    "initialpose subscriber unavailable",
-                    context)
-                return False
-        except Exception as error:
-            logger.debug(
-                "Startup relocalization subscriber check failed after %s: %s",
-                context, error)
-            return False
-
-        with self._localization_generation_lock:
-            if generation != self._localization_generation:
-                return False
-            if expected_pose != self._startup_relocalization_seed_pose:
-                return False
-            if (
-                self._manual_relocalization_required
-                or self._localization_switching.is_set()
-                or self._navigation_localization_ready.is_set()
-                or self._startup_relocalization_request_id is not None
-            ):
-                return False
-            now = time.monotonic()
-            if now < self._startup_relocalization_retry_after_monotonic:
-                return False
-            if (
-                self._startup_relocalization_probe_attempts >=
-                STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS
-            ):
-                if self._startup_relocalization_retry_after_monotonic <= 0.0:
-                    self._startup_relocalization_retry_after_monotonic = (
-                        now +
-                        STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
-                    if not self._startup_relocalization_probe_exhausted_logged:
-                        logger.warning(
-                            "Startup relocalization probe exhausted after %d "
-                            "attempts; retrying automatically after %.1fs",
-                            self._startup_relocalization_probe_attempts,
-                            STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
-                        self._startup_relocalization_probe_exhausted_logged = (
-                            True)
-                    return False
-                logger.info(
-                    "Startup relocalization probe resumes after cooldown")
-                self._startup_relocalization_probe_attempts = 0
-                self._startup_relocalization_probe_exhausted_logged = False
-            if self._startup_relocalization_probe_exhausted_logged:
-                logger.info(
-                    "Startup relocalization probe resumes after cooldown")
-                self._startup_relocalization_probe_exhausted_logged = False
-            self._startup_relocalization_retry_after_monotonic = 0.0
-            status = self._get_localization_status()
-            if (
-                status.get('mode') != 'navigation_local_initializing'
-                or status.get('config') != NAVIGATION_LOCALIZATION_CONFIG
-            ):
-                return False
-
-            with self._relocalization_condition:
-                self._last_relocalization_started = None
-                self._last_relocalization_status = None
-                self._latest_relocalization_trajectory_id = -1
-            self._startup_relocalization_started_monotonic = time.monotonic()
-            self._startup_relocalization_expected_pose = expected_pose
-            self._startup_relocalization_request_id = -1
-            self._startup_relocalization_probe_attempts += 1
-            try:
-                request_id = int(
-                    self.navigator.setInitialPoseByPoint(*expected_pose))
-                if request_id <= 0:
-                    raise ValueError("initial pose publisher returned no request id")
-            except Exception as error:
-                self._startup_relocalization_started_monotonic = None
-                self._startup_relocalization_expected_pose = None
-                self._startup_relocalization_request_id = None
-                logger.warning(
-                    "Startup relocalization probe failed after %s: %s",
-                    context, error)
-                return False
-            self._startup_relocalization_request_id = request_id
-            request_contexts = getattr(
-                self, '_relocalization_request_context', None)
-            if request_contexts is None:
-                request_contexts = {}
-                self._relocalization_request_context = request_contexts
-            request_contexts[request_id] = {
-                'generation': generation,
-                'source': 'fixed_dock_startup',
-            }
-            while len(request_contexts) > 32:
-                request_contexts.pop(next(iter(request_contexts)))
-            self._last_pose_health_sample = None
-
-        logger.info(
-            "Startup relocalization probe requested after %s: "
-            "request=%d pose=(%.3f, %.3f, %.3f)",
-            context, request_id, *expected_pose)
-        return True
 
     def _try_recover_startup_localization_ready(self, context):
-        if (
-            self._manual_relocalization_required
-            or self._localization_switching.is_set()
-        ):
+        executor_ok, reason = self._executor_health()
+        if not executor_ok:
+            self._mark_pose_untrusted(reason)
             return False
         if self._navigation_localization_ready.is_set():
             return True
-        if not self._pose_restore_done.is_set():
-            return False
-
-        status = self._get_localization_status()
-        if (
-            status.get('mode') != 'navigation_local_initializing'
-            or status.get('config') != NAVIGATION_LOCALIZATION_CONFIG
-        ):
-            return False
-
-        current_generation = self._current_localization_generation()
-        if self._startup_relocalization_generation != current_generation:
-            return False
-        expected_request_id = self._startup_relocalization_request_id
-        expected_pose = self._startup_relocalization_expected_pose
-        if expected_request_id is None:
-            self._start_startup_relocalization_probe(
-                current_generation, context)
-            return False
-        if expected_request_id <= 0 or expected_pose is None:
-            return False
-        # A fresh TF alone can be a default/ambiguous Cartographer pose.
-        # Require scan-validated evidence for the request sent by this
-        # startup generation; delayed results from an older process do not
-        # carry the current request id and cannot unlock navigation.
-        started_at = self._startup_relocalization_started_monotonic
-        with self._relocalization_condition:
-            relocalization_started = self._last_relocalization_started
-            relocalization = self._last_relocalization_status
-            latest_trajectory = self._latest_relocalization_trajectory_id
-
-        def _evidence_matches(started, result, trajectory_id):
-            started_received_at = (
-                started.get('_received_monotonic', 0.0)
-                if started else 0.0)
-            result_received_at = (
-                result.get('_received_monotonic', 0.0)
-                if result else 0.0)
-            return (
-                started_at is not None
-                and started is not None
-                and result is not None
-                and started.get('request_id') == expected_request_id
-                and result.get('request_id') == expected_request_id
-                and started.get('trajectory_id') == trajectory_id
-                and result.get('trajectory_id') == trajectory_id
-                and started_received_at >= started_at
-                and result_received_at >= started_received_at
-                and self._relocalization_status_matches_pose(
-                    started, expected_pose)
-                and self._relocalization_status_matches_pose(
-                    result, expected_pose)
-            )
-
-        result_matches = _evidence_matches(
-            relocalization_started, relocalization, latest_trajectory)
-        if not result_matches:
-            timed_out = (
-                started_at is not None
-                and time.monotonic() - started_at >=
-                STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC
-            )
-            if not timed_out:
-                return False
-            with self._localization_generation_lock:
-                if (
-                    current_generation != self._localization_generation
-                    or self._startup_relocalization_request_id !=
-                    expected_request_id
-                ):
-                    return False
-                with self._relocalization_condition:
-                    relocalization_started = self._last_relocalization_started
-                    relocalization = self._last_relocalization_status
-                    latest_trajectory = (
-                        self._latest_relocalization_trajectory_id)
-                    result_matches = _evidence_matches(
-                        relocalization_started,
-                        relocalization,
-                        latest_trajectory)
-                    if not result_matches:
-                        self._last_relocalization_started = None
-                        self._last_relocalization_status = None
-                        self._latest_relocalization_trajectory_id = -1
-                if not result_matches:
-                    self._startup_relocalization_started_monotonic = None
-                    self._startup_relocalization_request_id = None
-                    self._startup_relocalization_expected_pose = None
-            if not result_matches:
-                logger.warning(
-                    "Startup relocalization probe request %d timed out after "
-                    "%.1fs; retrying (%d/%d)",
-                    expected_request_id,
-                    STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC,
-                    self._startup_relocalization_probe_attempts,
-                    STARTUP_RELOCALIZATION_PROBE_MAX_ATTEMPTS)
-                self._start_startup_relocalization_probe(
-                    current_generation, f"{context} timeout retry")
-                return False
-
-        corrected_pose_ok = self._scan_relocalization_status_ok(relocalization)
-        dock_evidence_ok = self._startup_dock_seed_consensus_ok(
-            relocalization)
-        dock_candidate = (
-            None if corrected_pose_ok or dock_evidence_ok else
-            self._startup_dock_consensus_candidate())
-        if dock_candidate is not None:
-            if self._promote_startup_dock_candidate(
-                    dock_candidate, current_generation, context):
-                return False
-        if not corrected_pose_ok and not dock_evidence_ok:
-            if self._startup_relocalization_rejection_logged_id != expected_request_id:
-                logger.warning(
-                    "Startup relocalization probe request %d was rejected; "
-                    "retrying automatically after %.1fs",
-                    expected_request_id,
-                    STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
-                self._startup_relocalization_rejection_logged_id = (
-                    expected_request_id)
-            with self._localization_generation_lock:
-                if (
-                    current_generation == self._localization_generation
-                    and self._startup_relocalization_request_id ==
-                    expected_request_id
-                ):
-                    self._startup_relocalization_started_monotonic = None
-                    self._startup_relocalization_request_id = None
-                    self._startup_relocalization_expected_pose = None
-                    self._startup_relocalization_retry_after_monotonic = (
-                        time.monotonic() +
-                        STARTUP_RELOCALIZATION_PROBE_RETRY_COOLDOWN_SEC)
-                    with self._relocalization_condition:
-                        self._last_relocalization_started = None
-                        self._last_relocalization_status = None
-                        self._latest_relocalization_trajectory_id = -1
-            return False
-        if dock_evidence_ok and not corrected_pose_ok:
-            logger.info(
-                "Startup localization keeps the calibrated dock seed despite "
-                "a rejected correction: origin_score=%.3f dock_evidence=true",
-                float(relocalization['origin_score']))
-
-        stable_expected_pose = (
-            self._matched_pose_from_status(relocalization)
-            if corrected_pose_ok else expected_pose)
-        if stable_expected_pose is None:
-            stable_expected_pose = expected_pose
-        stable_pose = self._wait_stable_startup_dock_pose(
-            stable_expected_pose,
-            f"startup recovery after {context}",
-            STARTUP_RELOCALIZATION_PROBE_TIMEOUT_SEC,
-            current_generation)
-        if stable_pose is None:
-            return False
-
-        if not self._commit_navigation_localization_ready(
-                current_generation,
-                f"startup localization recovered after {context}"):
-            return False
-        logger.info(
-            "Startup localization readiness recovered after %s; "
-            "scan match and current TF/pose are healthy",
-            context)
-        return True
-
-    def _enforce_pose_health_or_lock(self, context):
-        executor_ok, executor_reason = self._executor_health()
-        if not executor_ok:
-            self._mark_pose_untrusted(executor_reason)
-            logger.error(
-                "Navigation request blocked because ROS executor failed: %s",
-                executor_reason)
-            return False
-        if self._manual_relocalization_required:
-            status = self._get_localization_status()
-            ok, reason = self._check_pose_health()
-            if (
-                status.get('navigation_ready')
-                and status.get('config') == NAVIGATION_LOCALIZATION_CONFIG
-                and not status.get('switching')
-                and ok
-            ):
-                self._set_manual_relocalization_required(
-                    False, f"{context}: current localization is healthy")
-                logger.warning(
-                    "Cleared stale manual relocalization lock before %s",
-                    context)
-            else:
-                logger.error(
-                    "Navigation request blocked pending manual relocalization: "
-                    "%s (%s)", context, reason)
-                return False
-        if self._localization_switching.is_set() or not self._navigation_localization_ready.is_set():
-            if self._try_recover_startup_localization_ready(context):
-                return True
-            status = self._get_localization_status()
-            logger.warning(
-                "Navigation request blocked until localization config is ready: %s mode=%s config=%s",
-                context, status.get('mode'), status.get('config'))
-            return False
-        ok, reason = self._check_pose_health()
+        ok, reason = self._amcl_runtime_health(
+            require_converged=True, refresh_stale=True)
         if ok:
-            if not self._pose_trusted.is_set():
-                self._mark_pose_trusted(
-                    f"{context}: localization health recovered")
+            generation = self._current_localization_generation()
+            self._set_localization_mode(
+                'amcl_localization', 'amcl_params.yaml', generation)
+            self._mark_pose_trusted(f'{context}: AMCL localization healthy')
+            self._navigation_localization_ready.set()
             return True
-        msg = f"{context}: {reason}"
-        self._mark_pose_untrusted(msg)
-        logger.warning("Pose health check blocked navigation request: %s", msg)
+        logger.debug('%s: AMCL not ready: %s', context, reason)
         return False
 
+    def _enforce_pose_health_or_lock(self, context):
+        if self._localization_switching.is_set():
+            return False
+        if not self._navigation_localization_ready.is_set():
+            if not self._try_recover_startup_localization_ready(context):
+                return False
+        ok, reason = self._amcl_runtime_health(
+            require_converged=False, refresh_stale=True)
+        if not ok:
+            self._mark_pose_untrusted(f'{context}: {reason}')
+            return False
+        if not self._pose_trusted.is_set():
+            self._mark_pose_trusted(f'{context}: AMCL health recovered')
+        return True
+
     def _relocalization_diagnostic_snapshot(self):
-        with self._relocalization_condition:
-            status = (
-                dict(self._last_relocalization_diagnostic)
-                if self._last_relocalization_diagnostic else {})
+        sample = self._amcl_snapshot()
+        if not sample:
+            return {'source': 'amcl', 'matched': None, 'accepted': None}
+        return {
+            'source': 'amcl',
+            'matched': True,
+            'accepted': self._navigation_localization_ready.is_set(),
+            'reason': 'amcl_covariance',
+            'score': None,
+            'origin_score': None,
+            'correction_distance': None,
+            'correction_yaw': None,
+            'std_x': sample['std_x'],
+            'std_y': sample['std_y'],
+            'std_yaw': sample['std_yaw'],
+        }
 
-        diagnostic = {}
-        for key in ('request_id', 'trajectory_id', 'reason', 'source'):
-            if key in status:
-                diagnostic[key] = status[key]
-        for key in ('accepted', 'matched'):
-            value = status.get(key)
-            diagnostic[key] = value if isinstance(value, bool) else None
-        for key in (
-                'score', 'origin_score',
-                'correction_distance', 'correction_yaw'):
-            try:
-                value = float(status[key])
-                diagnostic[key] = value if math.isfinite(value) else None
-            except (KeyError, TypeError, ValueError):
-                diagnostic[key] = None
-        return diagnostic
-
-    @staticmethod
-    def _pose_health_error_code(reason):
-        reason_lower = str(reason).lower()
-        if 'unavailable' in reason_lower and 'tf ' in reason_lower:
-            return 'tf_unavailable'
-        if 'stale' in reason_lower and 'tf ' in reason_lower:
-            return 'tf_stale'
-        if 'non-finite' in reason_lower:
-            return 'pose_invalid'
-        if 'out of map bounds' in reason_lower:
-            return 'pose_out_of_bounds'
-        if 'pose jump' in reason_lower:
-            return 'pose_jump'
-        if 'pose health check exception' in reason_lower:
-            return 'pose_invalid'
-        return None
 
     def _localization_failure_payload(self, context):
         localization = self._get_localization_status()
-        relocalization = self._relocalization_diagnostic_snapshot()
-        with self._localization_generation_lock:
-            failure_reason = self._last_localization_failure_reason
-            restore_done = self._pose_restore_done.is_set()
-            request_id = self._startup_relocalization_request_id
-
-        relocalization_reason = str(
-            relocalization.get('reason') or '').lower()
-        relocalization_source = str(
-            relocalization.get('source') or '')
-        is_manual_relocalization = (
-            relocalization_source == 'manual_initial_pose')
+        process_state = str(localization.get('process_state', ''))
         executor_ok, executor_reason = self._executor_health()
         if not executor_ok:
-            error_code = 'ros_executor_failed'
+            code = 'ros_executor_failed'
             message = 'The ROS executor is unavailable.'
             reason = executor_reason
-        elif self._manual_relocalization_required:
-            error_code = 'manual_relocalization_required'
-            message = 'Localization requires a new initial pose.'
-            reason = failure_reason or 'manual relocalization is required'
-        elif localization.get('switching'):
-            error_code = 'localization_switching'
-            message = 'The localization process is switching configuration.'
-            reason = failure_reason or 'localization configuration is switching'
-        elif localization.get('mode') in ('mapping', 'update_mapping'):
-            error_code = 'mapping_active'
-            message = 'Navigation is unavailable while map creation is active.'
-            reason = (
-                failure_reason
-                or f"localization mode is {localization.get('mode')}")
-        elif localization.get('mode') == 'map_saving':
-            error_code = 'map_reload_required'
-            message = (
-                'The saved map must be loaded and relocalized before '
-                'navigation.')
-            reason = failure_reason or 'map save finished the active trajectory'
-        elif localization.get('mode') == 'manual_initial_pose_pending':
-            error_code = 'relocalization_pending'
-            message = 'The selected initial pose is being validated.'
-            reason = failure_reason or 'manual initial pose validation is pending'
-        elif request_id is not None:
-            error_code = 'relocalization_pending'
-            message = 'Cartographer scan validation is still in progress.'
-            reason = 'waiting for Cartographer relocalization result'
-        elif (
-                relocalization_reason == 'no_match'
-                or relocalization.get('matched') is False
-        ):
-            error_code = 'relocalization_no_match'
-            message = (
-                'Cartographer could not match the selected initial pose to '
-                'the current laser scan.'
-                if is_manual_relocalization else
-                'Cartographer could not match the fixed dock pose to the '
-                'current laser scan.')
-            reason = relocalization.get('reason') or 'no_match'
-        elif (
-                relocalization_reason == 'safety_gate'
-                or (
-                    relocalization.get('matched') is True
-                    and relocalization.get('accepted') is False
-                )
-        ):
-            error_code = 'relocalization_safety_gate'
-            message = (
-                'Cartographer found a match for the selected initial pose, '
-                'but it exceeded the manual correction limits '
-                f'({self.manual_relocalization_max_correction_distance:.2f} m / '
-                f'{self.manual_relocalization_max_correction_yaw:.2f} rad).'
-                if is_manual_relocalization else
-                'Cartographer found a nearby dock candidate; startup is '
-                'collecting repeated scan matches before accepting the shifted '
-                'dock pose.')
-            reason = relocalization.get('reason') or 'safety_gate'
-        elif not restore_done:
-            error_code = 'startup_localization_pending'
-            message = 'Fixed-dock startup localization has not completed.'
-            reason = failure_reason or 'fixed dock startup localization is pending'
-        elif failure_reason and (
-                'startup' in failure_reason.lower()
-                or 'navigation localization switch' in failure_reason.lower()
-        ):
-            error_code = 'startup_localization_pending'
-            message = 'Fixed-dock startup localization has not completed.'
-            reason = failure_reason
+        elif process_state.startswith('MAPPING'):
+            code = 'mapping_active'
+            message = 'Navigation is unavailable while Cartographer mapping is active.'
+            reason = f'mapping mode owns the lidar/map pipeline ({process_state})'
+        elif self._localization_switching.is_set():
+            code = 'relocalization_pending'
+            message = 'AMCL is applying an initial-pose prior.'
+            reason = 'AMCL localization transition in progress'
         else:
-            pose_ok, pose_reason = self._check_pose_health()
-            pose_code = (
-                None if pose_ok
-                else self._pose_health_error_code(pose_reason))
-            if pose_code:
-                error_code = pose_code
-                message = {
-                    'tf_unavailable': 'Localization transform is unavailable.',
-                    'tf_stale': 'Localization transform is stale.',
-                    'pose_invalid': 'The current localization pose is invalid.',
-                    'pose_out_of_bounds': 'The current pose is outside the active map.',
-                    'pose_jump': 'The localization pose changed implausibly.',
-                }[pose_code]
-                reason = pose_reason
-            else:
-                error_code = 'localization_not_ready'
-                message = 'Robot localization is not ready for navigation.'
-                reason = (
-                    failure_reason or pose_reason
-                    or 'localization readiness has not been established')
-
+            ok, health_reason = self._amcl_runtime_health(require_converged=True)
+            code = 'startup_localization_pending' if not self._pose_restore_done.is_set() else 'localization_not_ready'
+            message = 'AMCL localization is not ready for navigation.'
+            reason = health_reason if not ok else 'AMCL readiness has not been committed'
         return {
             'accepted': False,
             'retryable': True,
-            # Compatibility for existing clients.
             'error': 'Robot localization is not ready',
-            'error_code': error_code,
+            'error_code': code,
             'message': message,
-            'reason': str(reason),
+            'reason': reason,
             'context': context,
             'localization': localization,
-            'relocalization': relocalization,
+            'relocalization': self._relocalization_diagnostic_snapshot(),
         }
 
     def _localization_required_navigation_error(self, context):
@@ -3538,111 +2438,9 @@ class NavigationServer:
         })
         return status
 
-    @staticmethod
-    def _relocalization_status_matches_pose(status, expected_pose):
-        try:
-            requested = status['requested_pose']
-            dx = float(requested['x']) - float(expected_pose[0])
-            dy = float(requested['y']) - float(expected_pose[1])
-            yaw = abs(NavigationServer._normalize_angle(
-                float(requested['yaw']) - float(expected_pose[2])))
-        except (KeyError, TypeError, ValueError):
-            return False
-        return math.hypot(dx, dy) <= 0.03 and yaw <= 0.03
 
-    def _wait_for_relocalization_start(
-            self, expected_pose, request_id, started_at, timeout_sec,
-            localization_generation):
-        deadline = time.monotonic() + max(0.1, float(timeout_sec))
-        while True:
-            if (
-                    localization_generation !=
-                    self._current_localization_generation()
-            ):
-                return None
-            with self._relocalization_condition:
-                status = self._last_relocalization_started
-                if (
-                    status is not None and
-                    status.get('request_id') == request_id and
-                    status.get('_received_monotonic', 0.0) >= started_at and
-                    self._relocalization_status_matches_pose(
-                        status, expected_pose)
-                ):
-                    return status
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return None
-                self._relocalization_condition.wait(timeout=min(0.25, remaining))
 
-    def _wait_for_relocalization_status(
-            self, trajectory_id, expected_pose, request_id,
-            started_at, timeout_sec, localization_generation):
-        deadline = time.monotonic() + max(0.1, float(timeout_sec))
-        while True:
-            if (
-                    localization_generation !=
-                    self._current_localization_generation()
-            ):
-                return None
-            with self._relocalization_condition:
-                status = self._last_relocalization_status
-                if (
-                    status is not None and
-                    status.get('trajectory_id') == trajectory_id and
-                    status.get('request_id') == request_id and
-                    status.get('_received_monotonic', 0.0) >= started_at and
-                    self._relocalization_status_matches_pose(
-                        status, expected_pose)
-                ):
-                    return status
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return None
-                self._relocalization_condition.wait(timeout=min(0.25, remaining))
 
-    def _publish_initial_pose_and_wait_status(
-            self, pose, timeout_sec, localization_generation=None):
-        if localization_generation is None:
-            localization_generation = self._current_localization_generation()
-        pose = (
-            float(pose[0]),
-            float(pose[1]),
-            self._normalize_angle(float(pose[2])),
-        )
-        with self._localization_generation_lock:
-            if localization_generation != self._localization_generation:
-                return None, None
-            with self._relocalization_condition:
-                self._last_relocalization_started = None
-                self._last_relocalization_status = None
-            started_at = time.monotonic()
-            deadline = started_at + max(0.1, float(timeout_sec))
-            request_id = self.navigator.setInitialPoseByPoint(*pose)
-            request_contexts = getattr(
-                self, '_relocalization_request_context', None)
-            if request_contexts is None:
-                request_contexts = {}
-                self._relocalization_request_context = request_contexts
-            request_contexts[request_id] = {
-                'generation': localization_generation,
-                'source': getattr(
-                    self, '_localization_source', 'unknown'),
-            }
-            while len(request_contexts) > 32:
-                request_contexts.pop(next(iter(request_contexts)))
-        self._last_pose_health_sample = None
-        started = self._wait_for_relocalization_start(
-            pose, request_id, started_at, deadline - time.monotonic(),
-            localization_generation)
-        if started is None:
-            return None, None
-        trajectory_id = started['trajectory_id']
-        status = self._wait_for_relocalization_status(
-            trajectory_id, pose, request_id,
-            started_at, deadline - time.monotonic(),
-            localization_generation)
-        return status, trajectory_id
 
     @staticmethod
     def _matched_pose_from_status(status):
@@ -3656,246 +2454,13 @@ class NavigationServer:
         except (KeyError, TypeError, ValueError):
             return None
 
-    def _wait_stable_relocalized_pose(
-            self, expected_pose, context, timeout_sec, abort_on_cancel=True,
-            localization_generation=None):
-        if localization_generation is None:
-            localization_generation = self._current_localization_generation()
-        deadline = time.monotonic() + max(0.5, float(timeout_sec))
-        stable_since = None
-        last_reason = "unknown"
-        while time.monotonic() < deadline:
-            if (
-                    localization_generation !=
-                    self._current_localization_generation()
-            ):
-                logger.info(
-                    "%s stability wait cancelled by a newer localization "
-                    "generation",
-                    context)
-                return None
-            if abort_on_cancel and self._get_state() == RobotState.CANCELLING:
-                return None
-            ok, last_reason = self._check_pose_health()
-            try:
-                pose = self.navigator.getCurrentPose()
-                distance = self._distance_xy(
-                    pose[0], pose[1], expected_pose[0], expected_pose[1])
-                yaw = abs(self._normalize_angle(pose[2] - expected_pose[2]))
-            except Exception as error:
-                last_reason = f"pose read failed: {error}"
-                time.sleep(0.1)
-                continue
-            if ok and distance <= 0.20 and yaw <= 0.20:
-                now = time.monotonic()
-                if stable_since is None:
-                    stable_since = now
-                if now - stable_since >= self.post_goal_self_localization_stable_sec:
-                    return tuple(float(value) for value in pose)
-            else:
-                stable_since = None
-            time.sleep(0.1)
-        logger.warning(
-            "%s did not reach a stable validated pose: %s", context, last_reason)
-        return None
 
-    def _scan_relocalization_status_ok(self, status):
-        return _scan_validated_relocalization_status_ok(
-            status,
-            self.post_goal_self_localization_min_score,
-            self.post_goal_self_localization_nontrivial_min_score,
-            self.post_goal_self_localization_max_correction_distance,
-            self.post_goal_self_localization_max_correction_yaw,
-            self.post_goal_self_localization_min_score_improvement,
-            self.post_goal_self_localization_negligible_distance,
-            self.post_goal_self_localization_negligible_yaw)
 
-    def _manual_relocalization_candidate_ok(self, status):
-        """Accept a coarse manual candidate for a strict second-pass check.
 
-        The operator click is only a search center.  A candidate may be rejected
-        by Cartographer's one-shot safety gate and still be useful when it
-        clearly improves scan alignment and remains inside the bounded local
-        search window.  The candidate is never committed here; it must pass an
-        independent strict re-seed below.
-        """
-        try:
-            score = float(status['score'])
-        except (KeyError, TypeError, ValueError):
-            return False
-        if not (math.isfinite(score) and score >= self.manual_relocalization_min_candidate_score):
-            return False
-        if status.get('matched') is not True:
-            return False
-        if status.get('accepted') is True:
-            return self._manual_relocalization_within_tolerance(status)
-        if status.get('reason') != 'safety_gate':
-            return False
-        # For a manual map click, the first pass is intentionally coarse.
-        # Do not require score improvement relative to the clicked seed: in
-        # repetitive corridors origin_score may already be high.  Safety comes
-        # from the independent strict re-seed, not from a cliff threshold here.
-        return self._manual_relocalization_within_tolerance(status)
 
-    def _manual_relocalization_within_tolerance(self, status):
-        try:
-            correction_distance = float(status['correction_distance'])
-            correction_yaw = float(status['correction_yaw'])
-        except (KeyError, TypeError, ValueError):
-            return False
-        return (
-            math.isfinite(correction_distance)
-            and math.isfinite(correction_yaw)
-            and 0.0 <= correction_distance <=
-            self.manual_relocalization_max_correction_distance
-            and 0.0 <= correction_yaw <=
-            self.manual_relocalization_max_correction_yaw
-        )
 
-    def _manual_relocalization_pose_within_tolerance(
-            self, matched_pose, requested_pose):
-        if matched_pose is None or requested_pose is None:
-            return False
-        try:
-            correction_distance = self._distance_xy(
-                matched_pose[0], matched_pose[1],
-                requested_pose[0], requested_pose[1])
-            correction_yaw = abs(self._normalize_angle(
-                matched_pose[2] - requested_pose[2]))
-        except (IndexError, TypeError, ValueError):
-            return False
-        return (
-            math.isfinite(correction_distance)
-            and math.isfinite(correction_yaw)
-            and correction_distance <=
-            self.manual_relocalization_max_correction_distance
-            and correction_yaw <= self.manual_relocalization_max_correction_yaw
-        )
 
-    def _manual_relocalization_recheck_ok(self, status, requested_pose):
-        """Strictly confirm a coarse candidate on an independent re-seed."""
-        if status.get('matched') is not True:
-            return False
-        if status.get('accepted') is False and status.get('reason') != 'safety_gate':
-            return False
-        try:
-            score = float(status['score'])
-            local_correction_distance = float(status['correction_distance'])
-            local_correction_yaw = float(status['correction_yaw'])
-            matched_pose = self._matched_pose_from_status(status)
-        except (KeyError, TypeError, ValueError):
-            return False
-        return (
-            matched_pose is not None
-            and all(math.isfinite(value) for value in (
-                score, local_correction_distance, local_correction_yaw))
-            and score >= self.manual_relocalization_strict_score
-            and 0.0 <= local_correction_distance <=
-            self.post_goal_self_localization_negligible_distance
-            and 0.0 <= local_correction_yaw <=
-            self.post_goal_self_localization_negligible_yaw
-            and self._manual_relocalization_pose_within_tolerance(
-                matched_pose, requested_pose)
-        )
 
-    def _record_startup_dock_evidence(self, status):
-        """Record one fixed-dock scan result for temporal consensus.
-
-        The configured dock pose is a strong search prior, not an immutable
-        map truth.  The physical dock may have moved slightly or tag_0 may be
-        imprecise, so rejected safety-gate matches are retained as evidence.
-        """
-        if not status:
-            return None
-        try:
-            origin_score = float(status.get('origin_score'))
-            match_score = float(status.get('score'))
-            correction_distance = float(status.get('correction_distance', 0.0))
-            correction_yaw = float(status.get('correction_yaw', 0.0))
-        except (TypeError, ValueError):
-            return None
-        if not all(math.isfinite(value) for value in (
-                origin_score, match_score, correction_distance,
-                correction_yaw)):
-            return None
-        matched_pose = self._matched_pose_from_status(status)
-        sample = {
-            'origin_score': origin_score,
-            'score': match_score,
-            'matched': status.get('matched') is True,
-            'accepted': status.get('accepted') is True,
-            'reason': str(status.get('reason', '')),
-            'correction_distance': correction_distance,
-            'correction_yaw': correction_yaw,
-            'matched_pose': matched_pose,
-            'received': time.monotonic(),
-        }
-        lock = getattr(self, '_startup_dock_evidence_lock', None)
-        if lock is None:
-            self._startup_dock_evidence = list(
-                getattr(self, '_startup_dock_evidence', []))
-            self._startup_dock_evidence.append(sample)
-            keep = max(STARTUP_DOCK_CONSENSUS_SAMPLES * 3, 9)
-            self._startup_dock_evidence = self._startup_dock_evidence[-keep:]
-        else:
-            with lock:
-                self._startup_dock_evidence.append(sample)
-                keep = max(STARTUP_DOCK_CONSENSUS_SAMPLES * 3, 9)
-                self._startup_dock_evidence = self._startup_dock_evidence[-keep:]
-        return sample
-
-    def _startup_dock_seed_consensus_ok(self, status):
-        """Return True only when the configured dock seed itself is plausible.
-
-        A high score alone is not enough: if the matcher repeatedly proposes a
-        20-30 cm shift, that is evidence that the physical dock/tag_0 location
-        moved slightly.  Such evidence is handled by candidate consensus below
-        instead of locking navigation to the stale configured seed.
-        """
-        sample = self._record_startup_dock_evidence(status)
-        if sample is None:
-            return False
-        correction_is_small = (
-            0.0 <= sample['correction_distance'] <= STARTUP_DOCK_POSE_TOLERANCE_M
-            and 0.0 <= sample['correction_yaw'] <= STARTUP_DOCK_YAW_TOLERANCE_RAD
-        )
-        if (
-            correction_is_small
-            and sample['origin_score'] >= STARTUP_DOCK_STRICT_ORIGIN_SCORE
-            and sample['matched']
-            and sample['score'] >= STARTUP_DOCK_MIN_MATCH_SCORE
-        ):
-            return True
-
-        lock = getattr(self, '_startup_dock_evidence_lock', None)
-        if lock is None:
-            samples = list(getattr(self, '_startup_dock_evidence', []))
-        else:
-            with lock:
-                samples = list(self._startup_dock_evidence)
-        samples = samples[-STARTUP_DOCK_CONSENSUS_SAMPLES:]
-        if len(samples) < STARTUP_DOCK_CONSENSUS_SAMPLES:
-            return False
-        # Temporal agreement may validate the configured seed only when every
-        # recent matcher correction remains inside the seed tolerance.
-        if not all(
-            item['matched']
-            and item['correction_distance'] <= STARTUP_DOCK_POSE_TOLERANCE_M
-            and item['correction_yaw'] <= STARTUP_DOCK_YAW_TOLERANCE_RAD
-            for item in samples
-        ):
-            return False
-        origins = [item['origin_score'] for item in samples]
-        matches = [item['score'] for item in samples]
-        origin_median = sorted(origins)[len(origins) // 2]
-        score_median = sorted(matches)[len(matches) // 2]
-        spread = max(origins) - min(origins)
-        return (
-            min(origins) >= STARTUP_DOCK_RELAXED_ORIGIN_SCORE
-            and origin_median >= STARTUP_DOCK_RELAXED_ORIGIN_SCORE
-            and score_median >= STARTUP_DOCK_MIN_MATCH_SCORE
-            and spread <= STARTUP_DOCK_MAX_SCORE_SPREAD
-        )
 
     def _startup_implicit_relocalization_result_ok(self, status):
         """Accept only a safe automatic Cartographer startup result.
@@ -3956,295 +2521,12 @@ class NavigationServer:
             and yaw_shift <= STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW
         )
 
-    def _startup_dock_consensus_candidate(self):
-        """Return a repeatable nearby matched pose, or None.
 
-        This is intentionally local: startup is guaranteed to occur on the
-        charging dock, and the dock is expected to be fixed.  We therefore
-        accept only a small, repeatable correction around the configured seed
-        instead of doing whole-map global localization.
-        """
-        lock = getattr(self, '_startup_dock_evidence_lock', None)
-        if lock is None:
-            samples = list(getattr(self, '_startup_dock_evidence', []))
-        else:
-            with lock:
-                samples = list(self._startup_dock_evidence)
-        samples = samples[-STARTUP_DOCK_CONSENSUS_SAMPLES:]
-        if len(samples) < STARTUP_DOCK_CONSENSUS_SAMPLES:
-            return None
-        for item in samples:
-            if (
-                not item.get('matched')
-                or item.get('matched_pose') is None
-                or float(item.get('score', 0.0)) < STARTUP_DOCK_CANDIDATE_MIN_SCORE
-                or (
-                    float(item.get('score', 0.0))
-                    - float(item.get('origin_score', 0.0))
-                ) < STARTUP_DOCK_CANDIDATE_MIN_SCORE_IMPROVEMENT
-                or float(item.get('correction_distance', float('inf'))) >
-                STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE
-                or float(item.get('correction_yaw', float('inf'))) >
-                STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW
-            ):
-                return None
 
-        poses = [tuple(item['matched_pose']) for item in samples]
-        xs = sorted(pose[0] for pose in poses)
-        ys = sorted(pose[1] for pose in poses)
-        x = xs[len(xs) // 2]
-        y = ys[len(ys) // 2]
-        sin_sum = sum(math.sin(pose[2]) for pose in poses)
-        cos_sum = sum(math.cos(pose[2]) for pose in poses)
-        yaw = math.atan2(sin_sum, cos_sum)
-        position_spread = max(
-            self._distance_xy(pose[0], pose[1], x, y) for pose in poses)
-        yaw_spread = max(
-            abs(self._normalize_angle(pose[2] - yaw)) for pose in poses)
-        if (
-            position_spread > STARTUP_DOCK_CANDIDATE_MAX_POSITION_SPREAD
-            or yaw_spread > STARTUP_DOCK_CANDIDATE_MAX_YAW_SPREAD
-        ):
-            return None
-        logger.info(
-            'Fixed-dock candidate consensus: pose=(%.3f, %.3f, %.3f) '
-            'spread=(%.3fm, %.3frad) samples=%d',
-            x, y, yaw, position_spread, yaw_spread, len(samples))
-        return (float(x), float(y), float(yaw))
 
-    def _promote_startup_dock_candidate(self, candidate_pose, generation, context):
-        """Re-seed Cartographer once from a repeatable nearby dock candidate."""
-        if candidate_pose is None:
-            return False
-        candidate_pose = (
-            float(candidate_pose[0]), float(candidate_pose[1]),
-            self._normalize_angle(float(candidate_pose[2])))
-        with self._localization_generation_lock:
-            if generation != self._localization_generation:
-                return False
-            current_seed = self._startup_relocalization_seed_pose
-            if current_seed is None:
-                return False
-            shift = self._distance_xy(
-                candidate_pose[0], candidate_pose[1],
-                current_seed[0], current_seed[1])
-            yaw_shift = abs(self._normalize_angle(
-                candidate_pose[2] - current_seed[2]))
-            if (
-                shift > STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_DISTANCE
-                or yaw_shift > STARTUP_DOCK_CANDIDATE_MAX_CORRECTION_YAW
-                or self._startup_dock_candidate_promotions >=
-                STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS
-            ):
-                logger.warning(
-                    'Fixed-dock candidate promotion rejected: shift=%.3fm '
-                    'yaw=%.3frad promotions=%d/%d',
-                    shift, yaw_shift, self._startup_dock_candidate_promotions,
-                    STARTUP_DOCK_MAX_CANDIDATE_PROMOTIONS)
-                return False
-            old_seed = current_seed
-            self._startup_dock_candidate_promotions += 1
-            self._startup_relocalization_seed_pose = candidate_pose
-            self._startup_relocalization_started_monotonic = None
-            self._startup_relocalization_request_id = None
-            self._startup_relocalization_expected_pose = None
-            self._startup_relocalization_retry_after_monotonic = 0.0
-            # Confirmation from the promoted pose is a new validation phase;
-            # do not inherit the old seed's probe budget/cooldown.
-            self._startup_relocalization_probe_attempts = 0
-            self._startup_relocalization_probe_exhausted_logged = False
-            self._startup_relocalization_rejection_logged_id = None
-            self._set_localization_mode(
-                'navigation_local_initializing',
-                NAVIGATION_LOCALIZATION_CONFIG,
-                generation)
-            with self._relocalization_condition:
-                self._last_relocalization_started = None
-                self._last_relocalization_status = None
-                self._latest_relocalization_trajectory_id = -1
-            lock = getattr(self, '_startup_dock_evidence_lock', None)
-            if lock is None:
-                self._startup_dock_evidence = []
-            else:
-                with lock:
-                    self._startup_dock_evidence = []
-        logger.warning(
-            'Fixed-dock seed promoted after temporal consensus: '
-            'old=(%.3f, %.3f, %.3f) new=(%.3f, %.3f, %.3f) '
-            'shift=%.3fm yaw=%.3frad context=%s',
-            old_seed[0], old_seed[1], old_seed[2],
-            candidate_pose[0], candidate_pose[1], candidate_pose[2],
-            shift, yaw_shift, context)
-        return self._start_startup_relocalization_probe(
-            generation, f'{context}: promoted dock candidate')
 
-    def _startup_dock_stationary(self):
-        lock = getattr(self, '_odom_lock', None)
-        if lock is None:
-            return True
-        with lock:
-            msg = self._latest_odom
-            received_at = self._latest_odom_time
-        if msg is None or received_at <= 0.0:
-            return False
-        if time.monotonic() - received_at > 1.0:
-            return False
-        linear = abs(float(msg.twist.twist.linear.x))
-        angular = abs(float(msg.twist.twist.angular.z))
-        return (
-            linear <= STARTUP_DOCK_MAX_LINEAR_SPEED_MPS
-            and angular <= STARTUP_DOCK_MAX_ANGULAR_SPEED_RPS
-        )
 
-    def _wait_stable_startup_dock_pose(
-            self, expected_pose, context, timeout_sec, localization_generation):
-        deadline = time.monotonic() + max(1.0, float(timeout_sec))
-        stable_since = None
-        last_reason = 'waiting for fixed dock pose'
-        charge_seen = False
-        while time.monotonic() < deadline:
-            if localization_generation != self._current_localization_generation():
-                return None
-            ok, last_reason = self._check_pose_health()
-            try:
-                charge_seen = charge_seen or self._is_charge_signal_active(
-                    STARTUP_DOCK_CHARGE_SIGNAL_MAX_AGE_SEC)
-            except Exception:
-                pass
-            try:
-                pose = self.navigator.getCurrentPose()
-                distance = self._distance_xy(
-                    pose[0], pose[1], expected_pose[0], expected_pose[1])
-                yaw = abs(self._normalize_angle(pose[2] - expected_pose[2]))
-            except Exception as error:
-                last_reason = f'dock pose read failed: {error}'
-                time.sleep(0.1)
-                continue
-            stationary = self._startup_dock_stationary()
-            if (
-                ok
-                and stationary
-                and distance <= STARTUP_DOCK_POSE_TOLERANCE_M
-                and yaw <= STARTUP_DOCK_YAW_TOLERANCE_RAD
-            ):
-                now = time.monotonic()
-                if stable_since is None:
-                    stable_since = now
-                if now - stable_since >= STARTUP_DOCK_STABLE_SEC:
-                    logger.info(
-                        'Fixed-dock startup pose stable: dist=%.3fm yaw=%.3frad '
-                        'stationary=true charge_seen=%s hold=%.1fs',
-                        distance, yaw, charge_seen, STARTUP_DOCK_STABLE_SEC)
-                    return tuple(float(value) for value in pose)
-            else:
-                stable_since = None
-                last_reason = (
-                    f'dock seed stability dist={distance:.3f} yaw={yaw:.3f} '
-                    f'stationary={stationary} pose_health={ok}')
-            time.sleep(0.1)
-        logger.warning('%s did not verify fixed dock pose: %s', context, last_reason)
-        return None
 
-    def _scan_relocalization_seed_pose_ok(self, status):
-        """Validate a map-bound saved or user-selected pose at its origin."""
-        try:
-            origin_score = float(status['origin_score'])
-        except (KeyError, TypeError, ValueError):
-            return False
-        return (
-            math.isfinite(origin_score)
-            and origin_score >= self.seeded_relocalization_min_origin_score
-        )
-
-    def _relocalization_transaction_is_current(
-            self, generation, trajectory_id):
-        if generation != self._current_localization_generation():
-            return False
-        with self._relocalization_condition:
-            return self._latest_relocalization_trajectory_id == trajectory_id
-
-    def _rollback_post_goal_relocalization(
-            self, previous_pose, context, generation, superseded_trajectory_id):
-        if not self._relocalization_transaction_is_current(
-                generation, superseded_trajectory_id):
-            logger.warning(
-                "%s rollback aborted: a newer relocalization request owns the pose",
-                context)
-            return False
-        logger.warning(
-            "%s: rolling back to pre-anchor pose (%.3f, %.3f, %.3f)",
-            context, *previous_pose)
-        trajectory_id = None
-
-        def _fail_current_rollback(reason, message):
-            with self._localization_generation_lock:
-                if generation != self._localization_generation:
-                    return False
-                if trajectory_id is not None:
-                    with self._relocalization_condition:
-                        if self._latest_relocalization_trajectory_id != trajectory_id:
-                            return False
-                self._mark_pose_untrusted(reason)
-                self._set_manual_relocalization_required(False, reason)
-            logger.error(message)
-            return False
-
-        try:
-            status, trajectory_id = self._publish_initial_pose_and_wait_status(
-                previous_pose, self.post_goal_self_localization_timeout,
-                generation)
-            if status is None or trajectory_id is None:
-                reason = f"{context}: relocalization rollback was not scan validated"
-                return _fail_current_rollback(
-                    reason,
-                    f"{context} rollback rejected: no scan match result")
-            if not self._relocalization_transaction_is_current(
-                    generation, trajectory_id):
-                logger.warning(
-                    "%s rollback result ignored: newer relocalization detected",
-                    context)
-                return False
-            if not self._scan_relocalization_status_ok(status):
-                reason = f"{context}: relocalization rollback was not scan validated"
-                return _fail_current_rollback(
-                    reason,
-                    f"{context} rollback rejected: scan match not accepted")
-            expected_pose = self._matched_pose_from_status(status)
-            if expected_pose is None:
-                reason = f"{context}: relocalization rollback pose malformed"
-                return _fail_current_rollback(
-                    reason, f"{context} rollback pose malformed")
-            restored_pose = self._wait_stable_relocalized_pose(
-                expected_pose,
-                f"{context} rollback",
-                self.post_goal_self_localization_timeout,
-                abort_on_cancel=False,
-                localization_generation=generation)
-            if restored_pose is None:
-                reason = f"{context}: relocalization rollback failed"
-                return _fail_current_rollback(
-                    reason, f"{context} rollback did not stabilize")
-            if not self._relocalization_transaction_is_current(
-                    generation, trajectory_id):
-                logger.warning(
-                    "%s rollback completion ignored: newer relocalization detected",
-                    context)
-                return False
-            with self._localization_generation_lock:
-                if generation != self._localization_generation:
-                    return False
-                with self._relocalization_condition:
-                    if self._latest_relocalization_trajectory_id != trajectory_id:
-                        return False
-                self._set_manual_relocalization_required(
-                    False, f"{context}: scan-validated rollback complete")
-                self._mark_pose_trusted(
-                    f"{context}: relocalization rollback complete")
-            return True
-        except Exception as error:
-            reason = f"{context}: relocalization rollback exception"
-            return _fail_current_rollback(
-                reason, f"{context} rollback failed: {error}")
 
     def _apply_scan_validated_post_goal_pose(self, target_pose, context):
         logger.info(
@@ -4252,98 +2534,6 @@ class NavigationServer:
             "disabled", context)
         return None
 
-    def _apply_scan_validated_post_goal_pose_locked(
-            self, target_pose, context, generation):
-        if not self._wait_initialpose_subscriber(
-                timeout_sec=1.0,
-                localization_generation=generation):
-            logger.warning("%s skipped: initialpose subscriber unavailable", context)
-            return None
-        if not self._wait_relocalization_status_publisher(timeout_sec=1.0):
-            logger.warning(
-                "%s skipped safely: Cartographer validation publisher unavailable",
-                context)
-            return None
-
-        try:
-            previous_pose = tuple(
-                float(value) for value in self.navigator.getCurrentPose())
-        except Exception as error:
-            logger.warning("%s skipped: failed to read current pose: %s", context, error)
-            return None
-
-        logger.info(
-            "%s starts: requested=(%.3f, %.3f, %.3f) previous=(%.3f, %.3f, %.3f)",
-            context, *target_pose, *previous_pose)
-        with self._relocalization_condition:
-            baseline_trajectory_id = self._latest_relocalization_trajectory_id
-        status, trajectory_id = self._publish_initial_pose_and_wait_status(
-            target_pose, self.post_goal_self_localization_timeout,
-            generation)
-        if status is None:
-            logger.warning(
-                "%s rejected: no Cartographer validation result within %.1fs",
-                context, self.post_goal_self_localization_timeout)
-            self._rollback_post_goal_relocalization(
-                previous_pose,
-                context,
-                generation,
-                trajectory_id if trajectory_id is not None
-                else baseline_trajectory_id)
-            return None
-
-        if not self._scan_relocalization_status_ok(status):
-            logger.warning(
-                "%s rejected by scan gate: accepted=%s score=%s "
-                "correction=(%sm, %srad) reason=%s",
-                context,
-                status.get('accepted'),
-                status.get('score'),
-                status.get('correction_distance'),
-                status.get('correction_yaw'),
-                status.get('reason', 'unknown'))
-            self._rollback_post_goal_relocalization(
-                previous_pose, context, generation, trajectory_id)
-            return None
-
-        if not self._relocalization_transaction_is_current(
-                generation, trajectory_id):
-            logger.warning(
-                "%s result ignored: a newer relocalization request owns the pose",
-                context)
-            return False
-
-        matched_pose = self._matched_pose_from_status(status)
-        if matched_pose is None:
-            logger.warning("%s rejected: matched pose is malformed", context)
-            self._rollback_post_goal_relocalization(
-                previous_pose, context, generation, trajectory_id)
-            return None
-        stable_pose = self._wait_stable_relocalized_pose(
-            matched_pose, context, self.post_goal_self_localization_timeout,
-            localization_generation=generation)
-        if stable_pose is None:
-            self._rollback_post_goal_relocalization(
-                previous_pose, context, generation, trajectory_id)
-            return None
-        if not self._relocalization_transaction_is_current(
-                generation, trajectory_id):
-            logger.warning(
-                "%s completion ignored: newer relocalization detected", context)
-            return False
-
-        self._set_manual_relocalization_required(
-            False, f"{context}: scan-validated anchor applied")
-        self._mark_pose_trusted(f"{context}: scan-validated anchor applied")
-        logger.info(
-            "%s applied: score=%.3f correction=(%.3fm, %.3frad) "
-            "pose=(%.3f, %.3f, %.3f)",
-            context,
-            float(status['score']),
-            float(status['correction_distance']),
-            float(status['correction_yaw']),
-            *stable_pose)
-        return True
 
     def _post_goal_self_localize_after_single_goal(
             self, target_x, target_y, target_theta, tag=None):
@@ -4405,14 +2595,6 @@ class NavigationServer:
             return True
 
         tag_label = tag or f"segment_{idx}"
-        verify_result = self.task_manager._verify_queue_segment_arrival(
-            idx, total, target_x, target_y, target_theta, tag=tag)
-        if verify_result != TaskResult.SUCCEEDED:
-            logger.warning(
-                "Queue segment %d/%d %s self-localization skipped: arrival verify failed",
-                idx, total, tag_label)
-            return False
-
         target_x = float(target_x)
         target_y = float(target_y)
         target_theta = self._normalize_angle(float(target_theta))
@@ -4427,79 +2609,6 @@ class NavigationServer:
         return self._post_goal_self_localize_after_queue_segment(
             idx, total, target_x, target_y, target_theta, tag=tag)
 
-    def _recover_from_pose_drift(self, context):
-        ok, reason = self._check_navigation_pose_health()
-        if ok:
-            return True
-
-        # Drift-monitor CRITICAL samples are often one pose-graph correction
-        # that settles within ~1 s.  Do not turn a recoverable correction into
-        # a failed queue/go-home attempt.  Hard TF/pose failures still cancel
-        # immediately; soft drift gets a short grace window first.
-        base_ok, base_reason = self._check_pose_health()
-        soft_drift = (
-            base_ok and
-            str(reason).startswith('localization drift monitor critical:')
-        )
-        if soft_drift and self.soft_drift_grace_sec > 0.0:
-            logger.warning(
-                "%s: transient localization correction observed: %s; "
-                "holding the current Nav2 action for up to %.1fs before escalation",
-                context, reason, self.soft_drift_grace_sec)
-            interval = 0.25
-            checks = max(1, int(math.ceil(self.soft_drift_grace_sec / interval)))
-            healthy_samples = 0
-            for _ in range(checks):
-                time.sleep(interval)
-                base_ok, base_reason = self._check_pose_health()
-                drift_ok, drift_reason = self._localization_drift_health()
-                if base_ok and drift_ok:
-                    healthy_samples += 1
-                    if healthy_samples >= self.soft_drift_healthy_samples:
-                        logger.info(
-                            "%s: localization correction settled without canceling Nav2",
-                            context)
-                        return True
-                else:
-                    healthy_samples = 0
-                    if not base_ok:
-                        reason = base_reason
-                        break
-                    reason = drift_reason
-
-        msg = f"{context}: {reason}"
-        self.navigator.cancelTask()
-        self._mark_pose_untrusted(msg)
-        logger.warning(
-            "Navigation cancelled because localization remained unhealthy: %s; "
-            "waiting for pose to settle before retry", msg)
-
-        healthy_samples = 0
-        last_reason = reason
-        for _ in range(8):
-            time.sleep(0.25)
-            ok, last_reason = self._check_navigation_pose_health()
-            if ok:
-                healthy_samples += 1
-                if healthy_samples >= 3:
-                    try:
-                        self.navigator.clearLocalCostmap()
-                    except Exception as error:
-                        logger.warning(
-                            "Failed to clear local costmap after pose correction: %s", error)
-                    self._mark_pose_trusted(
-                        f"{context}: pose stabilized after correction")
-                    logger.warning(
-                        "%s: pose stabilized after correction; current Nav2 "
-                        "attempt remains canceled and may be retried", context)
-                    return False
-            else:
-                healthy_samples = 0
-
-        logger.error(
-            "%s: localization did not stabilize after cancellation: %s",
-            context, last_reason)
-        return False
 
     def _wheel_odom_callback(self, msg):
         with self._wheel_odom_lock:
@@ -4555,30 +2664,6 @@ class NavigationServer:
             'time': time.time(),
         }
 
-    def _wheel_map_divergence(self, baseline):
-        if not baseline or baseline.get('map') is None:
-            return 0.0, None, 0.0
-        source_key = 'odom' if baseline.get('odom') is not None else 'wheel'
-        if source_key == 'odom':
-            odom_pose = self._get_latest_odom_pose()
-        else:
-            odom_pose = self._get_latest_wheel_pose()
-        if odom_pose is None or baseline.get(source_key) is None:
-            return 0.0, None, 0.0
-        ox0, oy0, oyaw0 = baseline[source_key]
-        mx0, my0, myaw0 = baseline['map']
-        ox, oy, oyaw = odom_pose
-        try:
-            mx, my, myaw = self.navigator.getCurrentPose()
-            mx, my, myaw = float(mx), float(my), float(myaw)
-        except Exception:
-            return 0.0, None, 0.0
-        wheel_travel = self._distance_xy(ox0, oy0, ox, oy)
-        expected_mx = mx0 + (ox - ox0)
-        expected_my = my0 + (oy - oy0)
-        expected_myaw = self._normalize_angle(myaw0 + (oyaw - oyaw0))
-        divergence = self._distance_xy(mx, my, expected_mx, expected_my)
-        return divergence, (expected_mx, expected_my, expected_myaw), wheel_travel
 
     def _maybe_correct_map_pose_from_wheel_odom(self, context, baseline):
         logger.debug(
@@ -4586,38 +2671,6 @@ class NavigationServer:
             context)
         return True
 
-    def _maybe_correct_map_pose_from_wheel_odom_locked(
-            self, context, baseline):
-        """When wheel odom and map pose diverge, re-seed Cartographer from wheel delta."""
-        if not self.queue_odom_map_fusion_enabled:
-            return True
-        now = time.time()
-        if now - self._last_odom_map_fusion_time < self.queue_odom_map_fusion_cooldown_sec:
-            return True
-        divergence, expected_pose, wheel_travel = self._wheel_map_divergence(baseline)
-        if expected_pose is None:
-            return True
-        if wheel_travel < self.queue_odom_map_fusion_min_travel_m:
-            return True
-        if divergence < self.queue_odom_map_divergence_threshold_m:
-            return True
-        if not self._wait_initialpose_subscriber(timeout_sec=1.0):
-            logger.warning("%s: odom/map fusion skipped (no initialpose subscriber)", context)
-            return False
-        ex, ey, etheta = expected_pose
-        logger.warning(
-            "%s: correcting Cartographer pose from odom prediction (divergence=%.2fm travel=%.2fm) "
-            "-> (%.2f, %.2f, %.2f)",
-            context, divergence, wheel_travel, ex, ey, etheta)
-        self.navigator.setInitialPoseByPoint(ex, ey, etheta)
-        self._last_odom_map_fusion_time = now
-        self._last_pose_health_sample = None
-        time.sleep(1.0)
-        try:
-            self.navigator.clearAllCostmaps()
-        except Exception as e:
-            logger.warning("%s: costmap clear after odom/map correction failed: %s", context, e)
-        return True
 
     @staticmethod
     def _is_home_tag(tag):
@@ -4626,302 +2679,18 @@ class NavigationServer:
         normalized = str(tag).strip().lower().replace("-", "_")
         return normalized in {"tag0", "tag_0"}
 
-    @staticmethod
-    def _normalize_tag(tag):
-        return str(tag).strip().lower().replace("-", "_")
 
-    def _load_current_map_points(self):
-        if not self.navigation_manager:
-            return []
-        map_file = self.navigation_manager.get_current_map_file()
-        if not map_file:
-            return []
-        point_file = os.path.splitext(map_file)[0] + ".json"
-        if not os.path.exists(point_file):
-            return []
-        try:
-            import json
-            with open(point_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            return data.get('points', [])
-        except Exception as e:
-            logger.warning("Failed to load map points from %s: %s", point_file, e)
-            return []
 
-    def _get_tag_pose(self, normalized_tag):
-        for point in self._load_current_map_points():
-            tag = self._normalize_tag(point.get('tag', ''))
-            if tag == normalized_tag:
-                try:
-                    return (
-                        float(point['x']),
-                        float(point['y']),
-                        self._normalize_angle(float(point.get('theta', 0.0))))
-                except (KeyError, TypeError, ValueError):
-                    return None
-        return None
 
     def _segment_heading(self, x1, y1, x2, y2, fallback_theta):
         if self._distance_xy(x1, y1, x2, y2) < self.queue_heading_min_segment:
             return fallback_theta
         return math.atan2(y2 - y1, x2 - x1)
 
-    def _sample_world_path(self, path_points, min_spacing):
-        if not path_points:
-            return []
 
-        sampled = [tuple(path_points[0])]
-        for point in path_points[1:]:
-            px, py = float(point[0]), float(point[1])
-            if self._distance_xy(sampled[-1][0], sampled[-1][1], px, py) >= min_spacing:
-                sampled.append((px, py))
 
-        last_x, last_y = float(path_points[-1][0]), float(path_points[-1][1])
-        if self._distance_xy(sampled[-1][0], sampled[-1][1], last_x, last_y) > 1e-3:
-            sampled.append((last_x, last_y))
-        return sampled
 
-    def _offset_index_along_path(self, path_points, start_idx, offset_distance, direction):
-        idx = int(start_idx)
-        if not path_points:
-            return idx
 
-        step = 1 if direction >= 0 else -1
-        remaining = max(0.0, float(offset_distance))
-        while 0 <= idx + step < len(path_points) and remaining > 1e-6:
-            next_idx = idx + step
-            remaining -= self._distance_xy(
-                path_points[idx][0], path_points[idx][1],
-                path_points[next_idx][0], path_points[next_idx][1]
-            )
-            idx = next_idx
-        return idx
-
-    def _arc_length(self, path_points, start_idx, end_idx):
-        if start_idx == end_idx:
-            return 0.0
-        total = 0.0
-        step = 1 if end_idx >= start_idx else -1
-        idx = start_idx
-        while idx != end_idx and 0 <= idx + step < len(path_points):
-            next_idx = idx + step
-            total += self._distance_xy(
-                path_points[idx][0], path_points[idx][1],
-                path_points[next_idx][0], path_points[next_idx][1]
-            )
-            idx = next_idx
-        return total
-
-    def _plan_structured_single_route(self, goal_pose):
-        with self._static_map_lock:
-            if not self._static_map_received:
-                logger.info("Structured single route skipped because static map is not ready")
-                return None
-
-        current_x, current_y, current_theta = self.navigator.getCurrentPose()
-        goal_x = float(goal_pose['x'])
-        goal_y = float(goal_pose['y'])
-        goal_theta = self._normalize_angle(float(goal_pose.get('theta', 0.0)))
-        path_points = self.static_map_checker.find_path(current_x, current_y, goal_x, goal_y)
-        if not path_points or len(path_points) < 3:
-            logger.info("Structured single route skipped because no static-map path is available")
-            return None
-
-        sampled = self._sample_world_path(path_points, self.single_narrow_sample_step)
-        if len(sampled) < 3:
-            return None
-
-        clearances = [
-            self.static_map_checker.get_clearance_world(point[0], point[1])
-            for point in sampled
-        ]
-        positive_clearances = [c for c in clearances if c > 0.0]
-        min_clearance = min(positive_clearances) if positive_clearances else float("inf")
-        geometry_force_structured = min_clearance <= self.single_narrow_clearance_threshold
-        if not self.single_structured_nav_enabled and not geometry_force_structured:
-            return None
-        narrow_flags = [
-            0.0 < clearance <= self.single_narrow_clearance_threshold
-            for clearance in clearances
-        ]
-
-        raw_segments = []
-        start_idx = None
-        for idx, is_narrow in enumerate(narrow_flags):
-            if is_narrow and start_idx is None:
-                start_idx = idx
-            elif not is_narrow and start_idx is not None:
-                end_idx = idx - 1
-                if self._arc_length(sampled, start_idx, end_idx) >= self.single_narrow_min_segment_length:
-                    raw_segments.append((start_idx, end_idx))
-                start_idx = None
-        if start_idx is not None:
-            end_idx = len(sampled) - 1
-            if self._arc_length(sampled, start_idx, end_idx) >= self.single_narrow_min_segment_length:
-                raw_segments.append((start_idx, end_idx))
-
-        forced_candidate_indices = []
-        if geometry_force_structured and sampled and positive_clearances:
-            min_idx = min(
-                range(len(clearances)),
-                key=lambda idx: clearances[idx] if clearances[idx] > 0.0 else float("inf")
-            )
-            force_entry_offset = max(self.single_narrow_entry_offset, 0.80)
-            force_exit_offset = max(self.single_narrow_exit_offset, 0.80)
-            entry_idx = self._offset_index_along_path(
-                sampled, min_idx, force_entry_offset, -1)
-            exit_idx = self._offset_index_along_path(
-                sampled, min_idx, force_exit_offset, 1)
-            center_window_start = max(0, min(entry_idx, exit_idx))
-            center_window_end = min(len(sampled) - 1, max(entry_idx, exit_idx))
-            center_idx = max(
-                range(center_window_start, center_window_end + 1),
-                key=lambda idx: clearances[idx] if clearances[idx] > 0.0 else -1.0
-            )
-            forced_candidate_indices = [entry_idx, center_idx, exit_idx]
-
-        if not raw_segments and not forced_candidate_indices:
-            logger.info("Structured single route found no narrow passages; using direct NavToPose")
-            return None
-
-        merged_segments = []
-        for seg_start, seg_end in raw_segments:
-            if not merged_segments:
-                merged_segments.append([seg_start, seg_end])
-                continue
-            prev_start, prev_end = merged_segments[-1]
-            gap = self._arc_length(sampled, prev_end, seg_start)
-            if gap <= self.single_narrow_segment_merge_gap:
-                merged_segments[-1][1] = seg_end
-            else:
-                merged_segments.append([seg_start, seg_end])
-
-        candidate_indices = []
-        for seg_start, seg_end in merged_segments:
-            entry_idx = self._offset_index_along_path(
-                sampled, seg_start, self.single_narrow_entry_offset, -1)
-            center_idx = max(
-                range(seg_start, seg_end + 1),
-                key=lambda idx: clearances[idx] if clearances[idx] > 0.0 else -1.0
-            )
-            exit_idx = self._offset_index_along_path(
-                sampled, seg_end, self.single_narrow_exit_offset, 1)
-            candidate_indices.extend([entry_idx, center_idx, exit_idx])
-
-        candidate_indices = sorted(set(
-            idx for idx in candidate_indices if 0 < idx < len(sampled) - 1
-        ))
-        if forced_candidate_indices:
-            candidate_indices = sorted(set(
-                candidate_indices +
-                [idx for idx in forced_candidate_indices if 0 < idx < len(sampled) - 1]
-            ))
-        if not candidate_indices:
-            return None
-
-        structured = []
-        anchor_x, anchor_y = current_x, current_y
-        for idx in candidate_indices:
-            px, py = sampled[idx]
-            if self._distance_xy(anchor_x, anchor_y, px, py) < self.single_narrow_min_subgoal_spacing:
-                continue
-            if self._distance_xy(px, py, goal_x, goal_y) < self.single_narrow_min_subgoal_spacing:
-                continue
-            structured.append([px, py, goal_theta])
-            anchor_x, anchor_y = px, py
-
-        structured.append([goal_x, goal_y, goal_theta])
-        if len(structured) <= 1:
-            return None
-
-        for idx in range(len(structured) - 1):
-            structured[idx][2] = self._segment_heading(
-                structured[idx][0], structured[idx][1],
-                structured[idx + 1][0], structured[idx + 1][1],
-                goal_theta
-            )
-            structured[idx][2] = self._normalize_angle(structured[idx][2])
-
-        logger.info(
-            "Structured single route built from static map (geometry_force=%s): narrow_segments=%d, subgoals=%s",
-            geometry_force_structured,
-            len(merged_segments),
-            ", ".join(
-                f"({x:.2f}, {y:.2f}, {theta:.2f})" for x, y, theta in structured
-            )
-        )
-        return [tuple(point) for point in structured]
-
-    def _prepare_queue_waypoints(self, *args, **kwargs):
-        return self.task_manager._prepare_queue_waypoints(*args, **kwargs)
-    def _maybe_refine_queue_final_pose(self, *args, **kwargs):
-        return self.task_manager._maybe_refine_queue_final_pose(*args, **kwargs)
-    def _finalize_single_goal_pose(self, *args, **kwargs):
-        return self.task_manager._finalize_single_goal_pose(*args, **kwargs)
-    def _wait_current_task_result(self, *args, **kwargs):
-        return self.task_manager._wait_current_task_result(*args, **kwargs)
-    def _publish_direct_cmd(self, *args, **kwargs):
-        return self.task_manager._publish_direct_cmd(*args, **kwargs)
-    def _stop_direct_cmd(self, *args, **kwargs):
-        return self.task_manager._stop_direct_cmd(*args, **kwargs)
-    def _direct_align_yaw(self, *args, **kwargs):
-        return self.task_manager._direct_align_yaw(*args, **kwargs)
-    def _direct_forward(self, *args, **kwargs):
-        return self.task_manager._direct_forward(*args, **kwargs)
-    def _direct_align_home_yaw(self, *args, **kwargs):
-        return self.task_manager._direct_align_home_yaw(*args, **kwargs)
-    def _direct_align_home_back_in_yaw(self, *args, **kwargs):
-        return self.task_manager._direct_align_home_back_in_yaw(*args, **kwargs)
-    def _home_dock_pose_error(self, *args, **kwargs):
-        return self.task_manager._home_dock_pose_error(*args, **kwargs)
-    def _home_dock_approach_pose(self, *args, **kwargs):
-        return self.task_manager._home_dock_approach_pose(*args, **kwargs)
-    def _prepare_home_docking_pose(self, *args, **kwargs):
-        return self.task_manager._prepare_home_docking_pose(*args, **kwargs)
-    def _ensure_home_docking_pose(self, *args, **kwargs):
-        return self.task_manager._ensure_home_docking_pose(*args, **kwargs)
-    def _maybe_refine_queue_segment_pose(self, *args, **kwargs):
-        return self.task_manager._maybe_refine_queue_segment_pose(*args, **kwargs)
-    def _wait_queue_segment_idle(self, *args, **kwargs):
-        return self.task_manager._wait_queue_segment_idle(*args, **kwargs)
-    def _queue_target_has_path(self, *args, **kwargs):
-        return self.task_manager._queue_target_has_path(*args, **kwargs)
-    def _is_queue_segment_stuck(self, *args, **kwargs):
-        return self.task_manager._is_queue_segment_stuck(*args, **kwargs)
-    def _queue_clearance_snapshot(self, *args, **kwargs):
-        return self.task_manager._queue_clearance_snapshot(*args, **kwargs)
-    def _queue_side_clearances(self, *args, **kwargs):
-        return self.task_manager._queue_side_clearances(*args, **kwargs)
-    def _log_queue_doorway_diagnostic(self, *args, **kwargs):
-        return self.task_manager._log_queue_doorway_diagnostic(*args, **kwargs)
-    def _log_queue_nav2_failure_diagnostic(self, *args, **kwargs):
-        return self.task_manager._log_queue_nav2_failure_diagnostic(*args, **kwargs)
-    def _finalize_queue_segment_pose(self, *args, **kwargs):
-        return self.task_manager._finalize_queue_segment_pose(*args, **kwargs)
-    def _finalize_queue_segment_pose_impl(self, *args, **kwargs):
-        return self.task_manager._finalize_queue_segment_pose_impl(*args, **kwargs)
-    def _verify_queue_segment_arrival(self, *args, **kwargs):
-        return self.task_manager._verify_queue_segment_arrival(*args, **kwargs)
-    def _queue_recovery_spin_delta(self, *args, **kwargs):
-        return self.task_manager._queue_recovery_spin_delta(*args, **kwargs)
-    def _queue_snapshot_is_doorway_open(self, *args, **kwargs):
-        return self.task_manager._queue_snapshot_is_doorway_open(*args, **kwargs)
-    def _run_queue_doorway_centering_assist(self, *args, **kwargs):
-        return self.task_manager._run_queue_doorway_centering_assist(*args, **kwargs)
-    def _queue_waypoint_label(self, *args, **kwargs):
-        return self.task_manager._queue_waypoint_label(*args, **kwargs)
-    def _is_queue_critical_waypoint(self, *args, **kwargs):
-        return self.task_manager._is_queue_critical_waypoint(*args, **kwargs)
-    def _set_last_queue_summary(self, *args, **kwargs):
-        return self.task_manager._set_last_queue_summary(*args, **kwargs)
-    def _get_last_queue_summary(self, *args, **kwargs):
-        return self.task_manager._get_last_queue_summary(*args, **kwargs)
-    def _queue_skip_or_fail_segment(self, *args, **kwargs):
-        return self.task_manager._queue_skip_or_fail_segment(*args, **kwargs)
-    def _run_queue_stuck_recovery(self, *args, **kwargs):
-        return self.task_manager._run_queue_stuck_recovery(*args, **kwargs)
-    def _run_queue_waypoints_sequentially(self, *args, **kwargs):
-        return self.task_manager._run_queue_waypoints_sequentially(*args, **kwargs)
     def _log_request(self):
         if request.method == 'POST':
             data = request.get_json(silent=True)
@@ -4990,96 +2759,76 @@ class NavigationServer:
         return send_from_directory(MAP_BASE_DIR, filename, as_attachment=True)
 
     def _handle_set_initial_pose(self):
-        generation = None
+        if self.navigation_manager is not None:
+            try:
+                process_state = str(
+                    self.navigation_manager.get_slam_state().get('state', ''))
+            except Exception:
+                process_state = ''
+            if process_state.startswith('MAPPING'):
+                return jsonify({
+                    'accepted': False,
+                    'error_code': 'MAPPING_ACTIVE',
+                    'retryable': True,
+                    'message': (
+                        'Manual localization is unavailable while Cartographer '
+                        'mapping is active or changing state.'),
+                    'process_state': process_state,
+                }), 409
+
         data = request.get_json() or {}
         pose = data.get('pose')
         if not pose:
             return jsonify({'error': 'No pose'}), 400
 
-        # /initialpose is destructive in the current Cartographer integration:
-        # it finishes the active trajectory before the replacement is scan
-        # validated.  Never allow UI/API timing to restart localization while
-        # Nav2 (or docking/undocking) is still moving the robot.  The caller
-        # should retry the same pose after nav_state becomes idle.
         task_manager = getattr(self, 'task_manager', None)
         task_active = bool(task_manager and task_manager.active.is_set())
-        current_state = self._get_state()
-        motion_state = current_state in (
-            RobotState.NAVIGATING,
-            RobotState.CANCELLING,
-            RobotState.DOCKING,
-            RobotState.LEAVING_CHARGER,
-        )
-        if task_active or motion_state:
-            logger.warning(
-                "Manual initial pose rejected while robot task is active: "
-                "state=%s task_active=%s", current_state, task_active)
+        state = self._get_state()
+        if task_active or state in (
+                RobotState.NAVIGATING, RobotState.CANCELLING,
+                RobotState.DOCKING, RobotState.LEAVING_CHARGER):
             return jsonify({
                 'accepted': False,
                 'error_code': 'ROBOT_TASK_ACTIVE',
                 'retryable': True,
-                'message': 'Stop/wait for the active navigation task before relocalization.',
+                'message': 'Stop the active robot task before relocalization.',
             }), 409
         if self._localization_switching.is_set():
             return jsonify({
                 'accepted': False,
                 'error_code': 'LOCALIZATION_BUSY',
                 'retryable': True,
-                'message': 'A localization transition is already in progress.',
+                'message': 'Localization is already changing state.',
             }), 409
+
         try:
             x = float(pose['x'])
             y = float(pose['y'])
-            theta = self._normalize_angle(float(pose['theta']))
-            previous_pose = None
-            status = self._get_localization_status()
-            if (
-                status.get('navigation_ready')
-                and status.get('config') == NAVIGATION_LOCALIZATION_CONFIG
-                and not status.get('switching')
-                and self._pose_trusted.is_set()
-            ):
-                try:
-                    candidate = tuple(
-                        float(value)
-                        for value in self.navigator.getCurrentPose())
-                    if all(math.isfinite(value) for value in candidate):
-                        previous_pose = candidate
-                except Exception as error:
-                    logger.warning(
-                        "Manual initial pose cannot cache rollback pose: %s",
-                        error)
-            generation = self._begin_localization_transition(
-                "manual_initial_pose_pending", NAVIGATION_LOCALIZATION_CONFIG)
-            threading.Thread(
-                target=self._apply_manual_initial_pose,
-                args=(x, y, theta, generation, previous_pose),
-                name="ManualRelocalization",
-                daemon=True).start()
-            if self._get_state() == RobotState.ERROR:
-                self._set_state(RobotState.IDLE)
-            logger.info(
-                "Manual initial pose requested: x=%.3f, y=%.3f, theta=%.3f",
-                x, y, theta)
-            return jsonify({'status': 'pending', 'switch_pending': True}), 200
-        except Exception as e:
-            if generation is not None:
-                self._prepare_startup_relocalization_retry(
-                    generation, "manual initial pose handler exception")
-                self._mark_pose_untrusted(
-                    f"manual initial pose handler exception: {e}",
-                    generation)
-            cached_pose = self._get_cached_reported_pose()
-            if cached_pose:
-                age_sec = max(0.0, time.time() - cached_pose.pop('stamp', time.time()))
-                return jsonify({
-                    'status': 'success',
-                    'localized': False,
-                    'stale': True,
-                    'reason': f'current pose lookup failed ({e}); showing cached pose age {age_sec:.1f}s',
-                    'pose': cached_pose
-                }), 200
-            return jsonify({'error': str(e)}), 500
+            theta = self._normalize_angle(float(pose.get('theta', 0.0)))
+        except (KeyError, TypeError, ValueError):
+            return jsonify({'error': 'Invalid pose'}), 400
+
+        previous_pose = None
+        if self._navigation_localization_ready.is_set():
+            try:
+                candidate = tuple(float(v) for v in self.navigator.getCurrentPose())
+                if all(math.isfinite(v) for v in candidate):
+                    previous_pose = candidate
+            except Exception:
+                previous_pose = None
+
+        generation = self._begin_localization_transition(
+            'manual_initial_pose_pending', 'amcl_params.yaml')
+        threading.Thread(
+            target=self._apply_manual_amcl_initial_pose,
+            args=(x, y, theta, generation, previous_pose),
+            name='ManualAmclRelocalization',
+            daemon=True).start()
+        return jsonify({
+            'status': 'pending',
+            'switch_pending': True,
+            'backend': 'amcl',
+        }), 200
 
     def _handle_get_nav_state(self):
 
@@ -5118,7 +2867,7 @@ class NavigationServer:
             'motion': motion,
             'localization': self._get_localization_client_status(),
             'localization_drift': self._localization_drift_status_snapshot(),
-            'last_queue_summary': self._get_last_queue_summary(),
+            'last_queue_summary': self.task_manager._get_last_queue_summary(),
         }), 200
     def _handle_ack_task_result(self):
         data = request.get_json(silent=True) or {}
@@ -5254,8 +3003,8 @@ class NavigationServer:
         data = request.get_json() or {}
         pose = data.get('pose')
         if not pose: return jsonify({'error': 'No pose'}), 400
-        if not isinstance(pose, dict) or ('revisit' in pose and not isinstance(pose['revisit'], bool)):
-            return jsonify({'accepted': False, 'error': 'Invalid pose or revisit flag'}), 400
+        if not isinstance(pose, dict):
+            return jsonify({'accepted': False, 'error': 'Invalid pose'}), 400
         
         task_context = {
             'task_id': data.get('task_id'),
@@ -5398,6 +3147,7 @@ class NavigationServer:
             start.header.stamp = self.navigator.get_clock().now().to_msg()
             start.pose.position.x = x_start
             start.pose.position.y = y_start
+            start.pose.orientation.w = 1.0
             
             # Goal pose (ROS 格式)
             goal = PoseStamped()
@@ -5432,7 +3182,7 @@ class NavigationServer:
                     return jsonify({'status': 'success', 'reachable': False})
             else:
                 # 使用 Nav2 原生 global_costmap（包含临时障碍物）
-                path = self.navigator.getPath(start, goal, use_start=True)
+                path = self.navigator.getPath(start, goal, planner_id='GridBased', use_start=True)
                 if path and len(path.poses) > 0:
                     path_points = [{'x': p.pose.position.x, 'y': p.pose.position.y} for p in path.poses]
                     return jsonify({'status': 'success', 'reachable': True, 'path': path_points})
@@ -5454,27 +3204,8 @@ class NavigationServer:
 
     # --- 线程任务逻辑 ---
 
-    def _move_clear_of_dock(self):
-        """从充电桩离开后前进0.8m，避免在墙边触发原地旋转撞墙"""
-        try:
-            x, y, theta = self.navigator.getCurrentPose()
-            clear_x = x + 0.8 * math.cos(theta)
-            clear_y = y + 0.8 * math.sin(theta)
-            logger.info(f"Dock clearance: moving to ({clear_x:.2f}, {clear_y:.2f})")
-            self.navigator.goToPoseByPoint(clear_x, clear_y, theta)
-            t0 = time.time()
-            while not self.navigator.isTaskComplete() and time.time() - t0 < 12.0:
-                if self._get_state() == RobotState.CANCELLING:
-                    return
-                time.sleep(0.3)
-        except Exception as e:
-            logger.warning(f"Dock clearance move failed (continuing): {e}")
 
-    def run_navigation_task(self, mode, data):
-        self.task_manager.run_navigation_task(mode, data)
 
-    def run_go_home_task(self, pose: dict):
-        self.task_manager.run_go_home_task(pose)
 
     def _handle_get_slam_state(self):
         if not self.navigation_manager:
@@ -5715,6 +3446,534 @@ class NavigationServer:
             logger.exception("Failed to destroy ROS nodes during shutdown")
             return False
         return True
+
+
+    @staticmethod
+    def _yaw_from_quaternion(q):
+        return math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+    def _amcl_pose_callback(self, msg):
+        try:
+            covariance = list(msg.pose.covariance)
+            x = float(msg.pose.pose.position.x)
+            y = float(msg.pose.pose.position.y)
+            yaw = self._normalize_angle(
+                self._yaw_from_quaternion(msg.pose.pose.orientation))
+            var_x = max(0.0, float(covariance[0]))
+            var_y = max(0.0, float(covariance[7]))
+            var_yaw = max(0.0, float(covariance[35]))
+            values = (x, y, yaw, var_x, var_y, var_yaw)
+            if not all(math.isfinite(value) for value in values):
+                return
+            with self._amcl_lock:
+                self._amcl_seq += 1
+                sample = {
+                    'seq': self._amcl_seq,
+                    'time': time.monotonic(),
+                    'x': x,
+                    'y': y,
+                    'yaw': yaw,
+                    'var_x': var_x,
+                    'var_y': var_y,
+                    'var_yaw': var_yaw,
+                    'odom_pose': self._get_latest_odom_pose(max_age=1.0),
+                }
+                self._amcl_samples.append(sample)
+                self._amcl_last_monotonic = sample['time']
+                self._amcl_last_covariance = (var_x, var_y, var_yaw)
+                self._amcl_last_pose = (x, y, yaw)
+            drift = self._startup_dock_drift(sample)
+            if drift is not None:
+                self._navigation_localization_ready.clear()
+                if not self._startup_dock_drift_reported:
+                    self._startup_dock_drift_reported = True
+                    self._mark_pose_untrusted(
+                        f'AMCL drifted {drift:.3f} m from confirmed dock startup pose')
+                else:
+                    self._pose_trusted.clear()
+        except Exception as error:
+            logger.warning('Ignoring invalid AMCL pose sample: %s', error)
+
+
+    def _startup_dock_drift(self, sample):
+        """桩位先验在首次导航前应保持与静止 AMCL 位姿一致。"""
+        expected = self._startup_dock_prior
+        if not self._startup_dock_guard_active or expected is None or sample is None:
+            return None
+        distance = math.hypot(
+            sample['x'] - expected[0], sample['y'] - expected[1])
+        return distance if distance > 0.20 else None
+
+
+    def _release_startup_dock_guard(self):
+        if self._startup_dock_guard_active:
+            self._startup_dock_guard_active = False
+            logger.info('Dock startup pose guard released for navigation')
+
+
+    def _amcl_snapshot(self):
+        with self._amcl_lock:
+            if not self._amcl_samples:
+                return None
+            sample = dict(self._amcl_samples[-1])
+        sample['age_sec'] = max(0.0, time.monotonic() - sample['time'])
+        sample['std_x'] = math.sqrt(sample['var_x'])
+        sample['std_y'] = math.sqrt(sample['var_y'])
+        sample['std_yaw'] = math.sqrt(sample['var_yaw'])
+        return sample
+
+
+    def _amcl_covariance_ok(self, sample, startup=False):
+        if not sample:
+            return False
+        xy_limit = (
+            self.amcl_ready_xy_std_max if startup
+            else self.amcl_runtime_xy_std_max)
+        yaw_limit = (
+            self.amcl_ready_yaw_std_max if startup
+            else self.amcl_runtime_yaw_std_max)
+        return (
+            sample['std_x'] <= xy_limit and
+            sample['std_y'] <= xy_limit and
+            sample['std_yaw'] <= yaw_limit)
+
+
+    def _amcl_stationary_since_sample(self, sample):
+        """只有新鲜里程计证明自上次定位后未移动，才允许 AMCL 安静。"""
+        reference = sample.get('odom_pose')
+        if reference is None:
+            return False
+        motion = self._get_motion_snapshot()
+        if motion['cmd_vel_active']:
+            return False
+        current = self._get_latest_odom_pose(max_age=1.0)
+        if current is None or not all(math.isfinite(v) for v in (*reference, *current)):
+            return False
+        with self._odom_lock:
+            velocity = self._latest_odom.twist.twist
+            values = (velocity.linear.x, velocity.linear.y, velocity.angular.z)
+        if not all(math.isfinite(v) for v in values):
+            return False
+        return (math.hypot(current[0] - reference[0], current[1] - reference[1]) <= 0.005
+                and abs(self._normalize_angle(current[2] - reference[2])) <= 0.01
+                and math.hypot(values[0], values[1]) <= 0.005
+                and abs(values[2]) <= 0.005)
+
+
+    def _amcl_runtime_health(self, require_converged=False, refresh_stale=False):
+        """静止时验证里程计、协方差和 TF，运动或证据不足时再验证位姿新鲜度。"""
+        #if getattr(self, '_dock_amcl_hold', False):
+        #    return False, 'ArUco docking owns local odometry; AMCL updates are paused'
+        process_state = None
+        if self.navigation_manager is not None:
+            try:
+                process_state = self.navigation_manager.get_slam_state().get('state')
+            except Exception:
+                pass
+        if process_state and str(process_state).startswith('MAPPING'):
+            return False, f'navigation localization unavailable in {process_state}'
+
+        sample = self._amcl_snapshot()
+        if sample is None:
+            return False, 'AMCL pose unavailable'
+        drift = self._startup_dock_drift(sample)
+        if drift is not None:
+            return False, f'AMCL drifted {drift:.3f} m from the confirmed dock pose'
+
+        # 静止时位姿消息不更新是正常行为，不能用强制激光匹配充当在线心跳。
+        if self._amcl_stationary_since_sample(sample):
+            if not self._amcl_covariance_ok(sample, startup=require_converged):
+                return False, 'Stationary AMCL covariance too large'
+            base_ok, base_reason = self._check_pose_health()
+            if not base_ok:
+                return False, base_reason
+            return True, 'AMCL stationary; odometry and map->base_link TF remain healthy'
+
+        freshness = evaluate_amcl_freshness(
+            sample['age_sec'], self.amcl_max_age_sec, self.amcl_hard_max_age_sec)
+        if freshness.should_refresh:
+            start_seq = int(sample['seq'])
+            requested = self._request_amcl_nomotion_update()
+            if refresh_stale and (requested or freshness.hard_stale):
+                refreshed = self._wait_for_amcl_sample_after(
+                    start_seq, self.amcl_refresh_wait_sec)
+                if refreshed is not None:
+                    sample = refreshed
+                    freshness = evaluate_amcl_freshness(
+                        sample['age_sec'], self.amcl_max_age_sec,
+                        self.amcl_hard_max_age_sec)
+
+        if not freshness.usable:
+            return False, freshness.reason
+        if not self._amcl_covariance_ok(sample, startup=require_converged):
+            return False, (
+                'AMCL covariance too large '
+                f"(std_x={sample['std_x']:.2f}, std_y={sample['std_y']:.2f}, "
+                f"std_yaw={sample['std_yaw']:.2f})")
+        base_ok, base_reason = self._check_pose_health()
+        if not base_ok:
+            return False, base_reason
+        if freshness.should_refresh:
+            return True, freshness.reason
+        return True, 'AMCL and map->base_link TF are healthy'
+
+
+    def _wait_for_amcl_sample_after(self, start_seq, timeout_sec):
+        """在限定时间内重试无运动更新，等待新位姿回调。"""
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        poll = max(0.01, float(self.amcl_refresh_poll_sec))
+        while time.monotonic() < deadline:
+            sample = self._amcl_snapshot()
+            if sample is not None and int(sample['seq']) > int(start_seq):
+                return sample
+            self._request_amcl_nomotion_update()
+            time.sleep(poll)
+        return None
+
+
+    def _request_amcl_nomotion_update(self):
+        """Ask AMCL for a stationary update and report whether it was sent."""
+        client = self._amcl_nomotion_update_client
+        now = time.monotonic()
+        if client is None or now - self._amcl_nomotion_update_last < 1.0:
+            return False
+        try:
+            if not client.service_is_ready():
+                return False
+            client.call_async(Empty.Request())
+            # Rate-limit only requests that were actually handed to ROS.
+            self._amcl_nomotion_update_last = now
+            return True
+        except Exception as error:
+            logger.debug('AMCL no-motion update request failed: %s', error)
+            return False
+
+
+    def _wait_amcl_convergence(
+            self, start_seq, timeout_sec, expected_pose=None,
+            max_seed_distance=None, max_seed_yaw=None):
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        while time.monotonic() < deadline:
+            # 静止在充电桩上时，AMCL 不一定会因运动阈值自动连续发布位姿。
+            # 主动请求无运动更新，让启动收敛仍然使用多帧一致性判断。
+            self._request_amcl_nomotion_update()
+            with self._amcl_lock:
+                samples = [
+                    dict(item) for item in self._amcl_samples
+                    if int(item['seq']) > int(start_seq)
+                ]
+            if len(samples) >= 3:
+                recent = samples[-3:]
+                latest = recent[-1]
+                latest['age_sec'] = max(
+                    0.0, time.monotonic() - latest['time'])
+                latest['std_x'] = math.sqrt(latest['var_x'])
+                latest['std_y'] = math.sqrt(latest['var_y'])
+                latest['std_yaw'] = math.sqrt(latest['var_yaw'])
+                if self._amcl_covariance_ok(latest, startup=True):
+                    ref = recent[-1]
+                    position_spread = max(
+                        math.hypot(item['x'] - ref['x'], item['y'] - ref['y'])
+                        for item in recent)
+                    yaw_spread = max(
+                        abs(self._normalize_angle(item['yaw'] - ref['yaw']))
+                        for item in recent)
+                    seed_ok = True
+                    if expected_pose is not None and max_seed_distance is not None:
+                        seed_ok = (
+                            math.hypot(
+                                ref['x'] - float(expected_pose[0]),
+                                ref['y'] - float(expected_pose[1]))
+                            <= float(max_seed_distance))
+                    if expected_pose is not None and max_seed_yaw is not None:
+                        # 桩位必须同时满足位置、朝向和不确定度，不能只看三帧稳定。
+                        seed_ok = (seed_ok and
+                            abs(self._normalize_angle(ref['yaw'] - expected_pose[2])) <= max_seed_yaw
+                            and latest['std_x'] <= max_seed_distance
+                            and latest['std_y'] <= max_seed_distance
+                            and latest['std_yaw'] <= max_seed_yaw)
+                    base_ok, _ = self._check_pose_health()
+                    if (
+                        seed_ok and base_ok and
+                        position_spread <= self.amcl_stable_position_m and
+                        yaw_spread <= self.amcl_stable_yaw_rad
+                    ):
+                        return (ref['x'], ref['y'], ref['yaw'])
+            time.sleep(0.15)
+        return None
+
+
+    def _publish_amcl_prior(self, x, y, theta, xy_std, yaw_std):
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                if self.navigator.count_subscribers('initialpose') > 0:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+        else:
+            return False, 'AMCL /initialpose subscriber unavailable', 0
+
+        with self._amcl_lock:
+            start_seq = self._amcl_seq
+        self.navigator.setInitialPoseByPointWithCovariance(
+            x, y, theta, xy_std=xy_std, yaw_std=yaw_std)
+        return True, '', start_seq
+
+
+    def _current_map_pose_or_none(self):
+        try:
+            if not self.navigator.tf_buffer.can_transform(
+                    'map', 'base_link', rclpy.time.Time()):
+                return None
+            x, y, yaw = self.navigator.getCurrentPose()
+        except Exception as error:
+            logger.warning('Docking pose snapshot cannot read map pose: %s', error)
+            return None
+        if not all(math.isfinite(float(value)) for value in (x, y, yaw)):
+            return None
+        return (float(x), float(y), float(yaw))
+
+
+    def _begin_docking_localization(self):
+        """记住倒车前的地图位姿。对桩期间里程计打滑不能留给下一次导航。"""
+        self._docking_pose_snapshot = None
+        self._docking_pose_restore_on_end = True
+        self._refresh_docking_pose_snapshot()
+        if self._docking_pose_snapshot is not None:
+            logger.info(
+                'Docking localization snapshot: x=%.3f y=%.3f yaw=%.3f',
+                *self._docking_pose_snapshot)
+        return True
+
+
+    def _refresh_docking_pose_snapshot(self):
+        if not self._docking_pose_restore_on_end:
+            return
+        pose = self._current_map_pose_or_none()
+        if pose is None:
+            return
+        self._docking_pose_snapshot = pose
+
+
+    def _set_docking_pose_restore(self, enabled):
+        self._docking_pose_restore_on_end = bool(enabled)
+
+
+    def _end_docking_localization(self):
+        restore = self._docking_pose_restore_on_end
+        self._docking_pose_snapshot = None
+        self._docking_pose_restore_on_end = False
+        if not restore:
+            return
+        # 车体已经移动，倒车前快照不能再作为当前位置重新发布。
+        reason = 'Docking ended without confirmed charge; localization requires verification.'
+        self._set_manual_relocalization_required(True, reason)
+        self._mark_pose_untrusted(reason)
+        logger.warning(reason)
+
+
+    def _on_docking_charge_confirmed(self, home_pose=None):
+        """Best-effort AMCL re-anchor after physical charge contact.
+
+        Final close-range docking intentionally runs in a frozen odom frame so
+        live map->odom corrections cannot disturb contact acquisition.  Once
+        charge contact is confirmed, however, the robot has acquired a strong
+        absolute landmark: it is mechanically seated at the calibrated dock
+        pose.  Feed that fact back into AMCL so the map pose and laser overlay
+        are consistent again before the next navigation task.
+
+        Charging success must never be revoked because AMCL re-anchoring fails;
+        failure only leaves localization untrusted until it recovers.
+        """
+        self._set_docking_pose_restore(False)
+        try:
+            dock_pose = None
+            if isinstance(home_pose, dict):
+                dock_pose = self._dock_startup_pose_from_home_pose(home_pose)
+            if dock_pose is None:
+                dock_pose = self._resolve_startup_pose()
+            if not dock_pose:
+                logger.warning(
+                    'Post-dock AMCL re-anchor skipped: calibrated dock pose unavailable')
+                return False
+
+            expected = (
+                float(dock_pose['x']),
+                float(dock_pose['y']),
+                self._normalize_angle(float(dock_pose.get('theta', 0.0))),
+            )
+            logger.info(
+                'Post-dock AMCL re-anchor started from confirmed charge contact: '
+                'x=%.3f y=%.3f yaw=%.3f', *expected)
+
+            self._navigation_localization_ready.clear()
+            ok, reason, start_seq = self._publish_amcl_prior(
+                expected[0], expected[1], expected[2],
+                self.amcl_post_dock_xy_std, self.amcl_post_dock_yaw_std)
+            if not ok:
+                self._mark_pose_untrusted(
+                    f'post-dock AMCL re-anchor publish failed: {reason}')
+                logger.warning(
+                    'Post-dock AMCL re-anchor could not publish dock prior: %s', reason)
+                return False
+
+            stable = self._wait_amcl_convergence(
+                start_seq, self.amcl_post_dock_timeout_sec,
+                expected_pose=expected,
+                max_seed_distance=self.amcl_post_dock_max_seed_distance,
+                max_seed_yaw=0.08)
+            if stable is None:
+                self._mark_pose_untrusted(
+                    'post-dock AMCL did not converge around confirmed dock pose')
+                logger.warning(
+                    'Post-dock AMCL re-anchor did not converge within %.1fs; '
+                    'charging remains valid but navigation localization stays untrusted.',
+                    self.amcl_post_dock_timeout_sec)
+                return False
+
+            self._startup_dock_prior = expected
+            self._startup_dock_guard_active = True
+            self._startup_dock_drift_reported = False
+            self._mark_pose_trusted(
+                'AMCL re-anchored from confirmed charging dock contact')
+            self._navigation_localization_ready.set()
+            logger.info(
+                'Post-dock AMCL re-anchor READY: pose=(%.3f, %.3f, %.3f)',
+                stable[0], stable[1], stable[2])
+            return True
+        except Exception as error:
+            self._mark_pose_untrusted(
+                f'post-dock AMCL re-anchor exception: {error}')
+            logger.exception('Post-dock AMCL re-anchor failed')
+            return False
+
+
+    def _startup_dock_prior_still_safe(self):
+        task_active = bool(self.task_manager and self.task_manager.active.is_set())
+        return self._dock_departure_pending and not task_active and self._get_state() in (
+            RobotState.IDLE, RobotState.CHARGING)
+
+
+    def _schedule_amcl_bootstrap(self, generation):
+        if generation != self._current_localization_generation():
+            return False
+        executor_ok, reason = self._executor_health()
+        if not executor_ok:
+            self._mark_pose_untrusted(reason, generation)
+            self._amcl_bootstrap_state = 'executor_failed'
+            return False
+        if not self._startup_dock_prior_still_safe():
+            self._mark_pose_untrusted(
+                'AMCL startup dock prior is no longer safe after robot movement',
+                generation)
+            self._amcl_bootstrap_state = 'manual_pose_required'
+            return False
+        with self._amcl_bootstrap_lock:
+            if self._amcl_bootstrap_thread is not None and self._amcl_bootstrap_thread.is_alive():
+                return False
+            self._amcl_bootstrap_generation = generation
+            self._amcl_bootstrap_thread = threading.Thread(
+                target=self._restore_initial_pose_when_ready,
+                args=(generation,),
+                name='AmclDockBootstrap',
+                daemon=True)
+            self._amcl_bootstrap_thread.start()
+            return True
+
+
+    def _on_static_map_ready(self, generation):
+        if self._amcl_bootstrap_state == 'waiting_map':
+            self._schedule_amcl_bootstrap(generation)
+
+
+    def _amcl_bootstrap_recovery_loop(self):
+        """只在明确依赖就绪时恢复，不重复已失败的收敛流程。"""
+        while not self._shutdown_requested.wait(0.5):
+            if self._executor_failed.is_set():
+                return
+            if self._navigation_localization_ready.is_set():
+                continue
+            dependency_ready = False
+            if self._amcl_bootstrap_state == 'waiting_map':
+                with self._static_map_lock:
+                    dependency_ready = (
+                        self._static_map_received
+                        and self._static_map_received_generation ==
+                        self._static_map_expected_generation)
+            elif self._amcl_bootstrap_state == 'waiting_initialpose':
+                try:
+                    dependency_ready = self.navigator.count_subscribers('initialpose') > 0
+                except Exception:
+                    dependency_ready = False
+            if dependency_ready:
+                self._schedule_amcl_bootstrap(
+                    self._current_localization_generation())
+
+
+    def _apply_manual_amcl_initial_pose(
+            self, x, y, theta, generation, previous_pose):
+        self._startup_dock_guard_active = False
+        self._startup_dock_prior = None
+        self._navigation_localization_ready.clear()
+        self._localization_switching.set()
+        self._set_localization_mode(
+            'manual_initial_pose_pending', 'amcl_params.yaml', generation)
+        try:
+            ok, reason, start_seq = self._publish_amcl_prior(
+                x, y, theta,
+                self.amcl_manual_xy_std, self.amcl_manual_yaw_std)
+            if not ok:
+                raise RuntimeError(reason)
+            converged = self._wait_amcl_convergence(
+                start_seq,
+                self.amcl_manual_timeout_sec,
+                expected_pose=(x, y, theta),
+                max_seed_distance=max(1.5, 3.0 * self.amcl_manual_xy_std))
+            if converged is None:
+                raise RuntimeError('AMCL did not converge from manual prior')
+            if generation != self._current_localization_generation():
+                return
+            self._set_localization_mode(
+                'amcl_localization', 'amcl_params.yaml', generation)
+            self._mark_pose_trusted('manual AMCL relocalization converged')
+            self._navigation_localization_ready.set()
+            logger.info(
+                'Manual AMCL relocalization READY: requested=(%.3f, %.3f, %.3f) '
+                'converged=(%.3f, %.3f, %.3f)',
+                x, y, theta, converged[0], converged[1], converged[2])
+            return
+        except Exception as error:
+            logger.error('Manual AMCL relocalization failed: %s', error)
+            if previous_pose is not None:
+                logger.warning(
+                    'Rolling AMCL back to previously trusted pose '
+                    '(%.3f, %.3f, %.3f)', *previous_pose)
+                ok, _, start_seq = self._publish_amcl_prior(
+                    previous_pose[0], previous_pose[1], previous_pose[2],
+                    0.18, 0.18)
+                if ok:
+                    restored = self._wait_amcl_convergence(
+                        start_seq, 8.0,
+                        expected_pose=previous_pose,
+                        max_seed_distance=0.8)
+                    if restored is not None:
+                        self._set_localization_mode(
+                            'amcl_localization', 'amcl_params.yaml', generation)
+                        self._mark_pose_trusted(
+                            'manual AMCL relocalization rolled back safely')
+                        self._navigation_localization_ready.set()
+                        return
+            self._mark_pose_untrusted(
+                f'manual AMCL relocalization failed: {error}', generation)
+        finally:
+            if generation == self._current_localization_generation():
+                self._localization_switching.clear()
+
 
 if __name__ == '__main__':
     raise SystemExit('Use the open_server entry point so the map manager is bound first.')

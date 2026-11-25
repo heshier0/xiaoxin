@@ -481,6 +481,12 @@ ModbusFrame ModbusBuilder::build_stm32_reset_frame(int id) {
     build_modbus_rtu_write_single(0x01, 0x0010, 0x005, &frame);
     return frame;
 }
+ModbusFrame ModbusBuilder::build_mcu_restart_frame(int id) {
+    ModbusFrame frame;
+    // 01 06 00 87 00 01 + CRC：设备 0x01 向 0x0087 写 1
+    build_modbus_rtu_write_single(static_cast<uint8_t>(id), MCU_RESTART, 0x0001, &frame);
+    return frame;
+}
 ModbusFrame ModbusBuilder::build_stm32_ultrasonic_enable_frame(int id, uint16_t enable) {
     ModbusFrame frame;
     build_modbus_rtu_write_single(0x01, 0x003F, enable, &frame);

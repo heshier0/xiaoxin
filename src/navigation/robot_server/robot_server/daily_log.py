@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""按本地日期追加服务输出，保留三天文本日志和当天导航录包。"""
+"""按本地日期追加服务输出，汇总周期提示并按期限清理日志和录包。"""
 
 import json
 import os
@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from time import monotonic
+from robot_server.bag_recorder import recording_expired
 
 
 DATED_LOG = re.compile(
@@ -62,7 +63,7 @@ def cleanup(directory: Path, day):
                     or manifest.get("owner") != "xiaoxin-nav-bag-v1"
                     or manifest.get("state") not in ("closed", "interrupted")):
                 continue
-            if datetime.fromtimestamp(manifest["started_at"]).date() >= day:
+            if not recording_expired(manifest, day):
                 continue
             # 跨午夜的活动录制以及仍被进程打开的文件都不删除。
             if any((info.st_dev, info.st_ino) in active
@@ -94,26 +95,49 @@ def copy_logs(source, directory: Path, today=lambda: datetime.now().date()):
     directory.mkdir(parents=True, exist_ok=True)
     current_day = None
     output = None
-    last_nomotion_log = None
+    repeats = {}
+
+    def flush_repeats():
+        for key, record in repeats.items():
+            if record['suppressed']:
+                output.write(('[LOG_REPEAT] source=%s suppressed=%d\n' % (
+                    key, record['suppressed'])).encode())
+                record['suppressed'] = 0
     try:
         for line in source:
             day = today()
             if day != current_day:
                 if output is not None:
+                    flush_repeats()
                     output.close()
                 current_day = day
                 output = (directory / f"xiaoxin_{day:%Y%m%d}.log").open("ab", buffering=0)
                 cleanup(directory, day)
-                last_nomotion_log = None
-            if b'[INFO' in line and b'[amcl]: Requesting no-motion update' in line:
-                # 仅减少常规请求提示，不改变定位更新或丢弃警告、错误。
+                repeats = {}
+            routine = None
+            if b'[INFO' in line:
+                if b'[amcl]: Requesting no-motion update' in line:
+                    routine = 'amcl_nomotion'
+                elif b'[smoother_server]: Received a path to smooth.' in line:
+                    routine = 'smoother_path_received'
+            if (b'ENCODER_SCALE_DIAGNOSTIC diagnostic_only=true' in line and
+                    b'[ERROR' not in line and b'[FATAL' not in line):
+                routine = 'encoder_scale_diagnostic'
+            if routine is not None:
+                # 仅对白名单周期提示汇总；编码器真实异常、其它警告和错误完整保留。
                 now = monotonic()
-                if last_nomotion_log is not None and now - last_nomotion_log < 60.0:
+                record = repeats.get(routine)
+                if record is not None and now - record['time'] < 60.0:
+                    record['suppressed'] += 1
                     continue
-                last_nomotion_log = now
+                if record is not None and record['suppressed']:
+                    output.write(('[LOG_REPEAT] source=%s suppressed=%d\n' % (
+                        routine, record['suppressed'])).encode())
+                repeats[routine] = {'time': now, 'suppressed': 0}
             output.write(line)
     finally:
         if output is not None:
+            flush_repeats()
             output.close()
 
 

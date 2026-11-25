@@ -22,7 +22,7 @@
 3. 启动 D435i、Yesense IMU、两个 rosbridge 与激光。
 4. 启动 `robot_5dof_planner`（包含底盘控制）和 `wheel_odometry_ekf.launch.py`；后者产生 `/wheel_odom`、滤波 IMU `/imu/data_nav` 和 EKF `/odom`。
 5. 对 `/imu/data_raw`、`/scan`、`/odom` 各等待最多 12 秒有样本；IMU 首次超时会重启驱动并再等一次。这些超时只记警告，脚本继续启动。
-6. 启动 `robot_server open_server`。当前入口实例化 `NavigationServerV2`，由 `SlamProcessManager` 启动 `amcl_localization.launch.py`（`launch_wheel_odometry_ekf:=false`），加载地图 YAML、`map_server` 和 AMCL。`/map` 与 `map→odom` 就绪仍需由定位健康检查确认。
+6. 启动 `robot_server open_server`。当前入口实例化 `NavigationServer`，由 `SlamProcessManager` 启动 `amcl_localization.launch.py`（`launch_wheel_odometry_ekf:=false`），加载地图 YAML、`map_server` 和 AMCL。`/map` 与 `map→odom` 就绪仍需由定位健康检查确认。
 7. 启动 `navigation.launch.py`，进入保活循环。Nav2 的生命周期管理器负责激活导航节点，`map_server` 由定位侧管理。
 
 `ROBOT_USE_DEPTH_OBSTACLES` 默认 `false`；设为 `true` 才选用深度参数文件。`ROBOT_REQUIRE_DEPTH_OBSTACLES` 默认 `false`，若设为 `true`，必须同时启用前者。相机进程启动不表示导航必须依赖深度。
@@ -58,6 +58,10 @@ curl -s http://127.0.0.1:2333/nav_state
 
 检查 ROS 话题前，先按目标机的 unit 环境设置 `ROS_DOMAIN_ID` 并加载其 `setup.bash`。再检查 `/foot_state`、`/odom`、`/scan`、`/map`、`/amcl_pose` 和 `map→base_link`。`systemctl active` 只代表服务进程在运行；能否导航以 `/nav_state`、定位健康状态和 Nav2 lifecycle 为准。两种部署的主服务输出按本地日期追加到 `/home/user/robot_log/xiaoxin_YYYYMMDD.log`，跨午夜自动换文件。定位输出并入这份每日日志；ROS 节点文件日志已关闭，`ros2 launch` 自身的临时日志写入 `/tmp`。同目录的任务服务和 UDP 调试日志按最近三个自然日清理；仍被进程打开的旧文件会在关闭后清理。
 
-日志管理还会在启动、跨日换日志时清理昨日及更早的已结束导航 bag，只保留当天开始的录制；活动录制和仍被进程打开的文件跳过。bag 使用 `ROBOT_BAG_DIR`，未设置时与文本日志同目录；录包后台会继续清理跨午夜后才结束的旧录制。详细规则见 [`navigation_bag_recording.md`](navigation_bag_recording.md)。
+导航诊断使用 `NAV_EVENT` 加单行 JSON，直接进入同一份 `xiaoxin_YYYYMMDD.log`，不另建事件文件。事件包含版本、服务运行编号、任务编号、attempt_id 和动作编号；无业务编号的手动任务用 log_task_id 关联。启动时写入 service_started 事件；状态变化、硬件输入变化、离桩依据、安全停车、脱困候选及任务终态即时记录。直接运动每秒记录一次请求与反馈，任务活动时每两秒记录一次各级速度及新鲜度、地图位置和里程计位置/速度；动作结束给出实际里程计端点位移和净转角，两者不是累计路程或累计旋转圈数。安全检查会给出具体拒绝分支、命中回波/缺失观测、足迹及触发阈值。充电话题是无硬件时间戳的 String 消息，因此日志记录的是接收时刻，不将其冒充为硬件采样时刻。
+
+相同安全提示每 30 秒最多重复一次，停车原因变化即时记录；AMCL 静止刷新、平滑器接收路径和诊断用途的编码器比例提示每分钟保留一个样本，另用 `LOG_REPEAT` 记录省略数量。真实编码器异常、其它警告、错误及结构化事件不经过上述文本过滤。业务服务取消整份 nav_state 的周期打印，摘要变化时立即记录，不变时每分钟一条；该摘要继续进入原 tauri_ros_service 日志，机器人端的关键状态变化直接写入 xiaoxin 日志。
+
+日志管理在启动、跨日换日志时按录制开始日期清理已结束导航 bag：成功包保留三个自然日，失败/中断包保留七个自然日；活动录制和仍被进程打开的文件跳过。bag 使用 `ROBOT_BAG_DIR`，未设置时与文本日志同目录；录包后台采用相同期限，磁盘压力下仍先清理成功包再清理失败包。原始录包默认开关不变；每次任务会在 xiaoxin 日志中明确记录开关、路径及启动错误，避免把没有录包误认为证据完整。详细规则见 [`navigation_bag_recording.md`](navigation_bag_recording.md)。
 
 部署步骤与目录布局见 [`../packaging/README.md`](../packaging/README.md)；导航配置见 [`nav.md`](nav.md)。

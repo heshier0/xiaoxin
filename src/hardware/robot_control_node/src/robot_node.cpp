@@ -315,6 +315,11 @@ RobotNode::RobotNode() : Node("robot_controller") {
         rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
         std::bind(&RobotNode::chest_cmd_cb, this, std::placeholders::_1),
         subscription_options_for(system_command_callback_group_));
+    mcu_restart_sub_ = this->create_subscription<std_msgs::msg::String>(
+        "mcu_restart",
+        rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
+        std::bind(&RobotNode::mcu_restart_cb, this, std::placeholders::_1),
+        subscription_options_for(system_command_callback_group_));
     
     // 订阅 planner 发送的目标关节值（用于替代单片机反馈）
     planner_target_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
@@ -1362,6 +1367,20 @@ void RobotNode::publish_upgrade_status_(const std::string& state, const std::str
     RCLCPP_INFO(this->get_logger(), "MCU upgrade state=%s step=%s", state.c_str(), step.c_str());
 }
 
+void RobotNode::mcu_restart_cb(const std_msgs::msg::String::SharedPtr msg) {
+    if (!msg || msg->data != "restart_mcu") {
+        RCLCPP_WARN(this->get_logger(), "Unknown MCU restart command: '%s'",
+                    msg ? msg->data.c_str() : "");
+        return;
+    }
+    if (!battery_) {
+        RCLCPP_ERROR(this->get_logger(), "MCU restart ignored: battery module not ready");
+        return;
+    }
+    RCLCPP_INFO(this->get_logger(), "restart mcu from topic");
+    battery_->restart_mcu();
+}
+
 void RobotNode::chest_cmd_cb(const std_msgs::msg::String::SharedPtr msg) {
     const auto& cmd = msg->data;
     if (cmd == "open") {
@@ -2340,6 +2359,11 @@ void RobotNode::on_unix_socket_data(const std::vector<uint8_t>& data, const sock
             if (battery_) {
                 RCLCPP_INFO(this->get_logger(), "reset system\n");
                 battery_->reset_system();
+            }
+        } else if (strcmp(msg.c_str(), "restart_mcu") == 0) {
+            if (battery_) {
+                RCLCPP_INFO(this->get_logger(), "restart mcu\n");
+                battery_->restart_mcu();
             }
         } else if (strcmp(msg.c_str(), "welcome") == 0) 
         {

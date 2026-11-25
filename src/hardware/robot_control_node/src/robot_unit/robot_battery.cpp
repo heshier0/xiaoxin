@@ -105,7 +105,18 @@ void RobotBattery::query_battery_voltage() {
         udp::UdpTransport::pack_udp_frame(Normal, modbus_frame.buf.get(), modbus_frame.len, udp_frame);
         udp_transport_->send_udp_frame(udp_frame, 1);
         //print_hex(udp_frame.buf.get(), udp_frame.len);
-    }   
+    }
+    void RobotBattery::restart_mcu() {
+        if (!udp_transport_->is_valid()) {
+            std::perror("udp_transport is not valid when restart mcu\n");
+            return;
+        }
+        udp::frame_t udp_frame;
+        // 设备地址 0x01，寄存器 0x0087 写 1：01 06 00 87 00 01 f8 23
+        auto modbus_frame = ModbusBuilder::build_mcu_restart_frame(0x01);
+        udp::UdpTransport::pack_udp_frame(Normal, modbus_frame.buf.get(), modbus_frame.len, udp_frame);
+        udp_transport_->send_udp_frame(udp_frame, 1);
+    }
     void RobotBattery::switch_ultrasonic(uint16_t enable) {
         if (!udp_transport_->is_valid()) {
             std::perror("udp_transport is not valid when switch ultrasonic\n");

@@ -142,7 +142,7 @@ controller_server:
     position_goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"  # 仅位置目标检查器
       stateful: True                       # 是否记忆已满足的轴
-      xy_goal_tolerance: 0.14              # 位置容差（米），Nav2 只负责到目标点附近
+      xy_goal_tolerance: 0.25              # 与单点及队列最终位置容差一致（米）
       yaw_goal_tolerance: 3.14             # 航向容差（弧度）
 
     precise_goal_checker:
@@ -196,7 +196,7 @@ controller_server:
       rotate_to_heading_min_angle: 0.60      # 仅在明显偏离路径时原地对准，避免普通转弯反复停车
       rotate_to_heading_exit_angle: 0.22     # 对准后保持退出状态，避免在阈值附近来回切换
       rotate_to_heading_angular_vel: 0.33
-      max_angular_accel: 2.50               # 与巡航速度同比提高，保持起步转向响应
+      max_angular_accel: 0.30               # 与实机底盘角加速度一致
       #goal_rotation_mode_exit_tolerance_multiplier: 1.8  # 退出终点旋转模式的容差倍数
 
 local_costmap:
@@ -216,7 +216,7 @@ local_costmap:
       resolution: 0.05                     # 栅格分辨率（米/格）
       
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint 多边形（米）
-      footprint_padding: 0.055             # 每侧外扩 5.5cm，覆盖手臂尺寸、测量和定位误差
+      footprint_padding: 0.025             # 按用户要求每侧外扩 2.5cm，与恢复和最终安全出口一致
       
       plugins: ["obstacle_layer", "inflation_layer", "data_health_layer"]
       # 最后一层报告所有输入图层的真实更新状态，不修改地图。
@@ -289,7 +289,7 @@ global_costmap:
      
       # 与局部 footprint 一致，避免全局规划在门框处过度贴边
       footprint: "[[0.37007, 0.297805], [0.37007, -0.297805], [-0.24223, -0.297805], [-0.24223, 0.297805]]"  # 机器人 footprint
-      footprint_padding: 0.055             # 与局部及旋转安全外廓一致
+      footprint_padding: 0.025             # 与局部及旋转安全外廓一致
  
       plugins: ["static_layer", "obstacle_layer", "inflation_layer", "data_health_layer"]  # 图层插件列表
       # 最后一层报告所有输入图层的真实更新状态，不修改地图。
@@ -427,17 +427,27 @@ collision_monitor:
     base_shift_correction: True              # 是否根据 base 位移修正多边形
     stop_pub_timeout: 0.5                  # 停车指令发布超时（秒）
     # 停车区覆盖含 padding 的完整车宽，侧前方障碍不能只减速。
-    polygons: ["StopFront", "SlowdownFront"]
+    polygons: ["StopFront", "ApproachFootprint", "SlowdownFront"]
     StopFront:
       type: "polygon"
-      points: [0.75, 0.353, 0.75, -0.353, 0.38, -0.353, 0.38, 0.353]
+      points: [0.39507, 0.322805, 0.39507, -0.322805, 0.38, -0.322805, 0.38, 0.322805]
       action_type: "stop"
+      max_points: 3
+      visualize: False
+      enabled: True
+    # 外层按速度和实际足迹预测碰撞，低速短步仍保留近身硬停车与最终扫掠。
+    ApproachFootprint:
+      type: "polygon"
+      action_type: "approach"
+      footprint_topic: "/navigation/collision_body_footprint"
+      time_before_collision: 1.0
+      simulation_time_step: 0.02
       max_points: 3
       visualize: False
       enabled: True
     SlowdownFront:
       type: "polygon"
-      points: [1.10, 0.353, 1.10, -0.353, 0.75, -0.353, 0.75, 0.353]
+      points: [1.10, 0.322805, 1.10, -0.322805, 0.75, -0.322805, 0.75, 0.322805]
       action_type: "slowdown"
       slowdown_ratio: 0.55
       max_points: 3
@@ -446,7 +456,7 @@ collision_monitor:
     observation_sources: ["scan"]
     scan:
       type: "scan"
-      topic: "/scan"
+      topic: "/navigation/scan_external"
       enabled: True
 
 # 监听 /cmd_vel_nav，平滑后发布到 /cmd_vel
@@ -458,7 +468,7 @@ velocity_smoother:
   ros__parameters:
     use_sim_time: False                    # 是否使用仿真时钟
     smoothing_frequency: 20.0              # 平滑输出频率（Hz）
-    scale_velocities: False                # 是否按比例缩放速度向量以满足加速度约束
+    scale_velocities: True                 # 成对缩放速度变化，保持转弯方向
     feedback: "OPEN_LOOP"                  # 反馈模式：OPEN_LOOP 或 CLOSED_LOOP
     
     # 历史上限：max_velocity: [0.2, 0.0, 0.3]
@@ -467,9 +477,9 @@ velocity_smoother:
     # 历史：min_velocity: [0.0, 0.0, -0.3]
     min_velocity: [-0.08, 0.0, -0.83]      # 允许同比提高后的倒车恢复与反向旋转
     # 历史：max_accel: [0.5, 0.0, 0.5]
-    max_accel: [0.75, 0.0, 1.50]           # 最大加速度
+    max_accel: [0.50, 0.0, 0.30]           # 与实机底盘线、角加速度一致
     # 历史：max_decel: [-0.5, 0.0, -0.5]
-    max_decel: [-1.17, 0.0, -1.67]         # 最大减速度（负值）
+    max_decel: [-0.60, 0.0, -0.60]         # 与实机底盘减速度一致
    
     odom_topic: "/odom"                      # 闭环模式使用的里程计话题
     odom_duration: 0.1                       # 里程计数据有效窗口（秒）

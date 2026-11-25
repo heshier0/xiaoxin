@@ -31,7 +31,7 @@ NAVIGATION_TOPICS = (
     '/plan', '/task_goal', '/alarm_state', '/ultrasonic_ranges', '/battery_state', '/head_position',
     '/auto_dock/state', '/docking/marker_pose', '/docking/aruco_reprojection_error',
     '/docking/perception_status', '/docking_collision_bypass',
-    '/depth_obstacle_filter/status',
+    '/depth_obstacle_filter/status', '/navigation/motion_safety',
     '/bypass_events', '/parameter_events', '/diagnostics',
 )
 RAW_DEPTH_TOPICS = (
@@ -39,6 +39,12 @@ RAW_DEPTH_TOPICS = (
     '/camera_lower/camera_lower/depth/points', '/camera_lower/camera_lower/points',
 )
 OWNER = 'xiaoxin-nav-bag-v1'
+
+
+def recording_expired(manifest, day):
+    """失败包保留七个自然日，成功包保留三个自然日，另受磁盘配额约束。"""
+    age = (day - datetime.fromtimestamp(manifest['started_at']).date()).days
+    return age >= (7 if manifest.get('failed') or manifest.get('state') == 'interrupted' else 3)
 
 
 @dataclass(frozen=True)
@@ -190,7 +196,7 @@ class BagRecorder:
         candidates.sort(key=lambda item: (
             bool(item[1].get('failed')), item[1].get('started_at', 0)))
         for path, manifest in candidates:
-            expired = datetime.fromtimestamp(manifest['started_at']).date() < today
+            expired = recording_expired(manifest, today)
             low_disk = shutil.disk_usage(self.directory).free < self.config.min_free_bytes
             if not expired and total < self.config.max_bytes and not low_disk:
                 continue

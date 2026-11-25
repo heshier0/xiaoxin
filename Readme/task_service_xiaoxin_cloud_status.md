@@ -1,13 +1,46 @@
 # task_service、xiaoxin 与云端的状态交互
 
-运行范围：本页按 `tools/task_service/yanglao2025_task_20260129.py`、`robot_server/open_server.py` 和 `http_server_v2.py` 的当前代码描述。默认 HTTP 端口为 2333；实际端口和状态以目标机服务环境及 `/nav_state` 为准。日常导航定位当前由 AMCL 提供；任务结果协议与定位算法相互独立。
+运行范围：本页按 `tools/task_service/yanglao2025_task_20260129.py`、`robot_server/open_server.py` 和 `http_server.py` 的当前代码描述。默认 HTTP 端口为 2333；实际端口和状态以目标机服务环境及 `/nav_state` 为准。日常导航定位当前由 AMCL 提供；任务结果协议与定位算法相互独立。
 
 本文描述仓库代码中的任务与状态契约，覆盖 task_service（HTTP 4333）、xiaoxin `robot_server`（HTTP 2333）、状态落盘以及云端任务状态上报。
+
+## 需求来源与实现默认值
+
+本文必须区分三类内容，旧代码和历史文档本身不产生新的业务授权。
+
+| 类型 | 已确认内容或来源 |
+|---|---|
+| 用户确认的业务约定 | 云端 0 未执行、1 执行中、2 全部巡检完成且成功回桩充电、3 未成功回桩的停驶/超时、4 巡检未完成但成功回桩充电、5 人工取消或急停；进程中断不报4 |
+| 用户确认的功能选择 | 取消补访；保留找码失败后的激光回退；保留接触失败后的前移重新找码。相关确认与变更记录见 `analysis/restore_laser_20261120/恢复范围.md` |
+| 用户确认的拒收处理 | Nav2 明确拒收普通可选巡检目标时，记录未完成并继续后续点；拒收不等于无路。通信超时、空响应和服务不可用仍走原数据故障处理；保留关键点、取消及既有失败上限 |
+| 用户确认的到达容差 | 2026-11-21：云端单点与手动队列统一采用最终位置误差不超过0.25米、最终朝向误差不超过0.12rad；原有是否要求朝向的规则保持，实际生效以部署版本及环境覆盖为准 |
+| 用户确认的外扩与预测统一 | 2026-11-23：外扩从0.055m减少0.03m至0.025m，规划、碰撞和恢复同步；转向出口与恢复共用预测公式，完整转弧与速度预测取并集，不再重复加固定转角。原速度、预算、实体轮廓和硬件保护保留；Nav2普通位置到达同步已确认的0.25m |
+| 用户确认的后退与搜索 | 2026-11-23最新要求覆盖R16：受困后先后退0.10m并左右探寻，无出路再后退0.10m并左右探寻；两轮均无出路后按原约定尝试下一点或返航，不追加第三轮。移除历史直行轨迹限距和同位置一次后退锁；两轮保持原始零位、左探→归零→右探。硬件、数据、实时实测障碍和取消保护保留，归零失败不强转。下一目标或新任务重建两轮预算，地图修正不重置当前轮次。R17已在真实返桩充电后部署，部署不代替脱困运动验收 |
+| 用户确认的脱离优先 | 2026-11-21：允许本点未完成时安全脱离，末端脱困成功且已离开本点位置范围时，记录未完成并继续，不主动驱回原点精修；末端位置/朝向验收失败不应单凭偏离目标升级为整机无法运动；可选点按原allowSkip规则继续后续点或返航，失败点不执行动作。动作未结束、数据故障与急停保留保护；行进方向受阻的后续调度以2026-11-23确认规则为准 |
+| 用户再次确认的跳点策略 | 2026-11-23：tag4到不了应尝试下一点；普通巡检的LOCAL_MOTION_BLOCKED只说明当前方向的恢复未成功，不能直接停止剩余巡检。确认旧动作结束与数据健康后按allowSkip尝试下一目标；安全出口、急停、系统/数据故障、关键点及队列连续失败上限保留。返航本身受阻的等待规则不变 |
+| 用户确认的修改边界 | 关闭、替换其它流程或改变既有接口/策略而产生冲突时，须先说明具体影响并征得同意；只保留 V2 导航，可移除旧恢复分支，但保留建图、地图编辑、充电和对外接口 |
+| 现场证据 | 各版本、任务入口、扫描/里程计及充电记录；只证明对应场景，不把一次成功或软件通过数视为所有场景通过 |
+| 实现默认值 | 下表记录当前代码选值，不能说成用户提出的业务要求；本次整理保持这些值不变 |
+
+| 当前实现默认 | 生效范围 | 来源 |
+|---|---|---|
+| 600秒 | 独立返航默认总预算，可由请求 `max_duration_sec` 指定；队列巡检结束后新建自动返航预算，不是巡检队列总时限 | `navigation_task_manager.DEFAULT_RETURN_HOME_DURATION_SEC`；HTTP/业务调度入口保留现有请求处理 |
+| 最多六步、45秒 | 增量脱困的局部上限，同时受父期限、取消及每步安全检查约束；不是必然执行六步或保证脱困 | `INCREMENTAL_EXIT_MAX_STEPS`、`INCREMENTAL_EXIT_DURATION_SEC` |
+| 左右各最多90度、单步0.18rad | 2026-11-23：受阻进入位置后先左转探路、回到进入朝向、再右转探路，结束后仍回到进入朝向。单步取在线预测下限，扫掠不安全则停在该侧；归零失败不再探另一侧。不是保证一定能转满或驶离 | `SIDE_PROBE_LIMIT`、`SIDE_PROBE_STEP` |
+| 每段0.10米、最多两轮 | 固定距离受控后退，速度0.04m/s，不按历史走廊扣距离；每轮后左右探寻，只有真实距离达标才报完成，保护触发可中止 | `recent_retrace.MAX_BACKUP_DISTANCE`、`BACKUP_SPEED`、`_backup_then_side_probe`及最终出口独立保护 |
+| 队列继续策略与上限 | `queue_continue_on_segment_failure` 缺省 true、连续失败上限缺省2，仍受关键点与执行/数据故障保护；这是当前界面队列的实现默认，与业务层逐点策略区分，本轮不擅自改上限 | `ROBOT_QUEUE_CONTINUE_ON_SEGMENT_FAILURE`、`ROBOT_QUEUE_MAX_CONSECUTIVE_FAILURES` |
+| `allowSkip` 缺省为 true | 业务调度中已分类的目标级失败可跳过；执行/数据链故障不能据此连跳后续点 | `should_skip_failed_point` |
+| 无点位动作时默认只要求 XY | 有动作默认要求朝向，可用原 `requireGoalYaw` 字段覆盖 | `point_requires_goal_yaw` |
+| 正常启动按已知桩位处理 | 桩外维护必须显式使用现有维护流程并核验定位；未知实物位置向用户核对 | `ROBOT_STARTUP_AT_DOCK` 与启动文档 |
+| V2 不强制要求深度链就绪 | 当前 `require_depth_obstacles=False`；不能据此推断所有深度输入都已关闭，仍需核对具体启动配置 | `NavigationServer.__init__`，本轮未变动 |
+| V2 不做点后主动重定位/点位锚定/轮速修正地图 | 持续 AMCL 仍工作；`post_goal_self_localization_enabled`、`queue_segment_anchor_enabled`、`queue_odom_map_fusion_enabled` 当前为 false | `NavigationServer.__init__`，现有实现选择，不是本轮新增业务约定 |
+
+需要改变实现默认值或恢复顺序时，先给出触发场景、拟改行为和影响范围；与上述业务约定或其它流程冲突时先取得用户同意，不用文档给自己的假设背书。
 
 ## 组件职责
 
 - `task_service` 接收客户端任务、从 Java 接口获取任务点、按点调用 xiaoxin 导航，并把业务任务结果上报到云端。
-- xiaoxin `robot_server` 是机器人运行与导航状态的权威来源，负责执行导航/返航、判定导航终态，并在 `ROBOT_STATE_DIR/navigation_task_result.json` 保存最近一次关联任务的结果。
+- `robot_server` 的 HTTP 层负责校验请求并交给 `NavigationTaskManager`；任务管理器拥有线程、预算、失败原因与终态，服务器提供 ROS 对象、配置及定位服务，并在 `ROBOT_STATE_DIR/navigation_task_result.json` 保存最近一次关联任务的结果。
 - 云端任务状态由 `POST /system/updateTaskState` 更新。当前代码没有把 `/nav_state` 的完整快照持续上报到云端。
 
 ```mermaid
@@ -108,21 +141,25 @@ sequenceDiagram
 
 - `SUCCEEDED`：记录点位进度、确认结果，再执行点位动作。云端上报和 ACK 暂时失败不会结束巡检；待处理状态保存在 `/home/user/navigation_dispatch.sqlite3`。
 - 点位没有 `exeAction` 时默认只要求到达 XY；有动作时要求目标朝向。`requireGoalYaw: true/false` 可显式覆盖。
-- `PERSISTENT_OBSTACLE`、`GOAL_UNREACHABLE` 两种有效数据下的持续受阻终态允许暂缓。`allowSkip: true` 或未配置时，先继续原路线，原路线结束后按原任务索引逆序补访一次；补访仍失败则保留未完成并继续返航。`allowSkip: false` 表示该点持续受阻后提前返航，不进入补访。连续三个暂缓点不会提前终止原路线。
-- `NAV2_DATA_UNAVAILABLE`、`NAV2_SYSTEM_ERROR`、旧 `RECOVERY_EXHAUSTED`、规划/清图超时及精修暂时失败等先重试当前点。调度器确认旧动作结束，等待 `/nav_state.navigation.continuation.ready` 连续两次为 true 后，使用新 `attempt_id` 重试。同一任务同一点最多尝试三次（含首次）；三次仍失败则记录 `POINT_RETRY_EXHAUSTED`。可选点直接跳过并继续后续路线，不再补访；`allowSkip: false` 的必达点停止剩余巡检并进入安全返航等待。每轮健康等待最多 60 秒；取消、急停、低电量返航请求及任务被接管可提前结束等待。未知故障保持保护停车。
+- `PERSISTENT_OBSTACLE`、`GOAL_UNREACHABLE`：`allowSkip: true` 或未配置时，记录未完成并继续后续点；不补访。`allowSkip: false` 表示提前返航。未完成点不执行动作，成功回桩后任务上报 4。
+- `NAV2_DATA_UNAVAILABLE`、`NAV2_SYSTEM_ERROR`、旧 `RECOVERY_EXHAUSTED`、规划/清图超时及精修暂时失败等先重试当前点。调度器确认旧动作结束，等待 `/nav_state.navigation.continuation.ready` 连续两次为 true 后，使用新 `attempt_id` 重试。同一任务同一点最多尝试三次（含首次）；三次仍失败则记录 `POINT_RETRY_EXHAUSTED`。停止剩余巡检并进入安全返航等待，不把系统故障耗尽次数当作目标无路跳点。每轮健康等待最多 60 秒；取消、急停、低电量返航请求及任务被接管可提前结束等待。未知故障保持保护停车。
+- `NAV2_GOAL_REJECTED`：动作服务器已经返回明确拒收；按用户确认记录该普通可选点未完成并继续后续，不声称目标无路、不执行失败点动作。动作服务器不可用、响应超时或空响应不得归入此类，仍保留数据恢复/保护；直接队列沿用既有关键点和连续失败上限。
+- `GOAL_HEADING_BLOCKED`：数据健康、位置已在容差内，但本点最终朝向受阻。按原 `allowSkip` 规则跳过本点并继续后续点，不执行失败点动作、不加入补访；后续点走原有 Nav2 规划与安全链。`allowSkip: false` 仍提前返航；后续普通点的 `LOCAL_MOTION_BLOCKED` 按下条处理，系统/数据故障仍按原规则停止或有限重试。
+- `GOAL_POSE_BLOCKED`：已进入末端复验，旧动作确认结束且导航数据健康，但恢复后位置仍未满足容差；只说明当前点未完成。按原`allowSkip`规则继续后续点，不执行失败点动作、不补访；下一点重新经过原Nav2规划与安全链。末端超时或无进展同样按实际位置归入目标级失败；已有执行/数据故障不改写为此类。
+- `LOCAL_MOTION_BLOCKED`：普通巡检按当前目标方向执行受阻处理；不表示所有目标都无法执行。业务层确认旧动作结束与数据健康后，按allowSkip记录当前点未完成并尝试下一点；手动队列增加同样的交接检查，保留关键点、开关与连续失败上限。每个新目标重新走原Nav2和安全链，不执行失败点动作、不补访；急停、未知故障、系统/数据故障不得据此跳点。返航若同样受阻，仍沿用有限返航与障碍变化等待，不反向恢复巡检。
 - 健康门控同时检查扫描、里程计、定位、命令与实际静止状态，以及控制器自身 TF/地图状态和两张代价地图的实际更新状态；仅原始扫描或地图消息时间戳新鲜不算恢复。旧动作无法确认结束时不能下发新动作。
-- `tag1 → tag2 → tag3 → tag4` 中 tag2、tag3 暂缓时，实际顺序为 `tag1 → tag2尝试 → tag3尝试 → tag4 → tag3补访 → tag2补访 → 回桩`。补访保留原任务索引，导航成功后才执行该点动作；失败尝试不执行动作，已完成点不重复执行。低电量请求、取消和急停优先于补访。
-- 补访请求在原单点接口的 `pose` 中携带 `revisit: true`（必须为布尔值）。机器人占有该次任务后，在离桩或下发运动前等待消费链稳定，并用新扫描和有效地图重新规划。仍无路则直接记录 `GOAL_UNREACHABLE`，不重复清图、旋转和整轮恢复；有新路径才进入正常导航。系统/数据异常仍等待恢复后重试当前补访点，不能以超时代替无路判断。
-- 原路线 tag1、tag2 已完成、tag3、tag4 均持续无路时，逆序只做 tag4、tag3 的路径预检；两者仍无路便保留未完成并返航。每个点独立规划，不因 tag3 无路而直接判定 tag4 无路，也不要求机器人必须先移动才能发现通路恢复。补访不是第二轮完整巡检。
-- 单点和队列的 XY 精修失败先确认旧动作结束并重新测量位置；位置已满足时继续验证目标朝向，否则在原精修剩余时间内复用分级恢复。精修失败不再直接触发跳点，取消结果不能改报普通失败。
+- 单点和队列的末端朝向持续受阻时，先确认旧动作结束，检查两向转弧及受保护的短转、短进；所有动作重新验证扫描、真实里程计和父级预算。XY 精修失败先确认旧动作结束并重新测量位置；位置已满足时继续验证目标朝向，否则在原精修剩余时间内复用分级恢复。精修失败不再直接触发跳点，取消结果不能改报普通失败。
 - 仅在导航数据有效且确认为障碍或无路时，首次恢复尝试受保护的顺时针整圈探测，分四段 90°、逐段等待新扫描并验证实际转角；约 200° 雷达不能证明全向扫掠安全时仍跳过旋转，不启用倒退或碰撞旁路。系统和数据故障先等待恢复，不触发旋转探测。
 - 巡检和返航共用 `TASK_DISPATCH_LOCK`；低电量线程只提出提前返航请求，不再通过全局取消抢占动作。出发前固定并检查本轮地图和桩位，缺失时不出发。
-- 机器人端恢复旧版对桩流程，180 秒从桩前导航和朝向调整完成后开始；单次内部不再重复视觉搜索恢复。task_service 每个任务的返航总共最多三次、总时长最多 15 分钟，计数和起始时间保存在检查点中，服务恢复不会重置预算。预算内的已知暂时失败可进入 `WAITING_HOME`，30 秒后由后台线程再次评估；预算耗尽后进入 `PROTECTED` 并报告 `RETURN_HOME_RETRY_EXHAUSTED`，不再无限重试。持续不健康、急停或未知故障不会获准运动。人工取消优先退出；已确认充电时不再离桩重复返航。
+- 机器人端独立返航与队列自动返航共用本轮预算初始化和退出清理：独立返航沿用调用方预算（包含离桩耗时），队列在巡检结束后新建 600 秒返航预算，不继承旧任务期限或失败原因；队列终态保留本轮具体返航错误。视觉对桩仍在桩前阶段完成后独立计时，并受本轮总期限约束。
+- 机器人端恢复旧版对桩流程，180 秒从桩前导航和朝向调整完成后开始；接触失败按原有 max_retries 预算前移、转回找标后重新对桩；找标失败保留原有激光回退充电流程，整个流程受本轮返航总预算约束；失败退出不回写倒车前旧定位。task_service 每个任务的返航总共最多三次、总时长最多 15 分钟，计数和起始时间保存在检查点中，服务恢复不会重置预算。预算内的已知暂时失败可进入 `WAITING_HOME`，30 秒后由后台线程再次评估；预算耗尽后进入 `PROTECTED` 并报告 `RETURN_HOME_RETRY_EXHAUSTED`，不再无限重试。持续不健康、急停或未知故障不会获准运动。人工取消优先退出；已确认充电时不再离桩重复返航。
 - 对桩超时、对桩运行失败、对桩定位暂不可用、控制服务不可用和取消未确认会保留返航等待；下一次尝试必须重新通过动作结束与健康门控。启动校验拒绝 `DOCKING_START_FAILED`、离桩失败 `LEAVE_CHARGER_FAILED` 保留保护，不通过重试绕过校准或硬件约束。桩前导航交接超时不能再按“已空闲”进入直接对齐。
 - task_service 保存整轮检查点。服务重启后核对遗留动作，健康允许时提前返航，不重放可能已执行过的拍照等点位动作。新任务已接管、人工取消或急停时不自动接管旧任务。机器人服务自身仍将重启前的 `RUNNING` 记为 `INTERRUPTED/PROCESS_RESTARTED`。
 - 升级后重启调度服务时，对旧 `PROTECTED` 检查点仅在任务编号与机器人失败结果匹配、错误码现已明确为可恢复时重新评估返航；未知故障保持保护。恢复前仍经过实时健康门控，不能重放旧点位动作或接管别人的任务。
 
 所有巡检点已处理后，task_service 以相同 `task_id`、新的 `attempt_id` 启动 `RETURN_HOME`。真实充电成功后，有未完成点时上报 `PARTIAL_INSPECTION` / 状态 4，全部完成才上报状态 2。返航等待或失败不能报为充电成功。
+
+2026-11-19 用户确认：巡检途中或返航受阻、失败停驶且尚未成功回桩，云端统一显示状态 3「超时」，即使本地仍保留 `WAITING_HOME` 检查点。后续返航请求实际被接收时再上报状态 1；成功回桩后按巡检是否完整上报状态 2 或 4。人工取消、急停按钮按下，以及前后防撞条触发导致的导航任务终止，均上报状态 5「已删除」；进程中断且未确认回桩成功上报状态 3。状态 4 仅用于巡检未完成但已成功回桩。
 
 SQLite 还保存已经由调度器消费但 ACK 尚未成功的尝试。后台对它们仅重试 ACK，避免旧点位结果覆盖整轮终态。云端上报按任务保存最新待发送状态，终态会替换旧进度；后台持续重试。数据库不保存完整巡检历史。磁盘或数据库不可写时不能保证重启恢复，应检查服务日志。
 
@@ -134,27 +171,116 @@ SQLite 还保存已经由调度器消费但 ACK 尚未成功的尝试。后台�
 
 执行状态通过 `POST /system/updateTaskState` 上报，请求超时设为 5 秒：
 
-| `taskStatus` | 当前代码含义 |
+| `taskStatus` | 云端显示与上报含义 |
 |---:|---|
-| `1` | 任务开始执行，或某个点位导航成功后的进度 |
+| `0` | 未执行；调度器不将已经开始的任务退回此状态 |
+| `1` | 执行中；任务开始、点位进度或实际接收返航请求 |
 | `2` | 所有点位完成且返航充电成功 |
-| `3` | 任务取消或中断 |
-| `4` | 点位导航或返航失败、超时 |
+| `3` | 超时；巡检或返航途中失败停驶且尚未成功回桩，或前置检查等待超时 |
+| `4` | 中断；仅巡检未完成但已成功回桩 |
+| `5` | 已删除；按用户业务约定，人工取消、急停按钮和前后防撞条触发终止任务均上报此值 |
 
 请求体基础字段为 `taskId`、`taskStatus`。到达点位或点位失败时，附带 `taskPointIndex`、`pointName`；失败时附带 `failureCode`、`failureReason`。点位名直接取自收到的 `taskMxList[].pointName`，并存入 xiaoxin 的关联任务结果，以便重启后补报。task_service 同时检查 HTTP 状态和响应体的 `code`/`success`。
 
-**本阶段只确认机器人到 task_service 的 `/nav_state` 字段；云端字段合同留待下一阶段确认。** 仓库里没有云端接口契约。 `taskStatus=4`、`pointName`、`failureCode` 和 `failureReason` 是否被云端持久化并展示，需用云端接口实现或实际记录验证；HTTP 成功响应只能证明请求被接收。
+上述状态码与显示名称以用户于 2026-11-19 明确提供的云端契约为准。`pointName`、`failureCode` 和 `failureReason` 是否被云端持久化并展示，仍需用云端接口实现或实际记录验证；HTTP 成功响应只能证明请求被接收。
 
 机器人实时 `state`、`is_busy`、定位和运动快照目前由 task_service 本地查询并写入日志；此路径没有把每次 `/nav_state` 快照持续推送到云端。云端任务状态不是机器人实时状态的替代品。
 
-MQTT 另订阅 `{robot_id}_task`、`{robot_id}_voice`、`{robot_id}_log`。任务主题消息必须包含 `taskMxList` 才会进入导航调度器。订阅使用 Paho 默认 QoS 0；连接中断期间的消息没有本地持久队列保障。`taskTime` 由客户端请求转给 Java，task_service 本身不解释时间并触发任务。
+MQTT 另订阅 `{robot_id}_task`、`{robot_id}_voice`、`{robot_id}_log`。任务主题消息必须包含 `taskMxList` 才会进入导航调度器。三个主题的订阅 QoS 为 2。云端若仍按 QoS 0 发布，实际投递仍是 QoS 0，连接中断期间的消息没有本地持久队列保障。`taskTime` 由客户端请求转给 Java，task_service 本身不解释时间并触发任务。
 
 其他云端接口（照片、巡检照片、地图、日志、尿湿信息）传输的是对应业务数据，不是机器人运行状态；电池监控在此服务中主要更新本地 `robot.json`。
 
 ## 日志位置与排查
 
+- 电池状态在首次收到数据时及此后每 20 分钟打印一次，包含 SOC、电压、电流、充电状态和采样时间；尚未收到数据时打印提示。原有电压变化日志保留。
+- 充电信号接通/断开、急停按钮按下/解除、前后防撞条触发/恢复按各自状态变化立即打印；重复状态不刷屏，急停和防撞条触发使用 WARNING。
 - task_service 日志：`/home/user/robot_log/tauri_ros_service_YYYYMMDD.log`。每次导航状态查询会写入 `nav_state is {...}`，并分开记录 `current` 与 `latest_task_result`；任务终态 JSON 中包含 `task_id`、`attempt_id`、点位与失败原因。
 - xiaoxin 导航服务日志：systemd journal，以及 `/home/user/ros_log/log_server_*.log`、`log_nav_*.log` 等运行日志。
 - 机器人状态不是固定周期心跳。空闲且没有任务时，日志不会持续刷新状态；有任务查询、启动恢复查询或其他状态请求时才会记录。
 
 排查某次任务时，先按 `task_id`/`attempt_id` 查 task_service 日志，再对照同一时间的 `/nav_state.task_result`、xiaoxin server 日志和云端 `updateTaskState` 返回。`navigation.last_result` 若不带同一 `attempt_id`，不能作为该业务任务的最终结论。
+
+## 2026-11-21 单一服务与统一任务生命周期
+
+当前源码已将 AMCL 的 V2 实现并入 `http_server.NavigationServer`，`open_server` 仅实例化此类，删除 `http_server_v2.py` 及继承覆盖关系。原14个覆盖方法按实际生效的 V2 行为收敛；45个已无生产调用者的旧定位/恢复辅助方法退役。保留 Cartographer 建图与地图操作，HTTP 路由和建图、更新、保存、切图处理函数的 AST 与整理前一致。保留的 AMCL 方法体另行逐个比较；离桩校验只是从继承覆盖改为显式调用。
+
+各导航入口共用以下阶段，不允许接口层直接运行任务线程或下发 Nav2 运动：
+
+| 阶段 | 唯一执行位置 | 入口关系 |
+|---|---|---|
+| 接单、重复尝试和占用校验 | `NavigationTaskManager._claim_task` | 单点、界面队列、独立返航均检查；直接内部调用也不能绕过忙状态 |
+| 工作线程启动 | `_start_task` | 三种入口共用；线程构造/启动失败完成失败记录并释放占用 |
+| 离桩 | `_ensure_undocked` | 三种入口共用；定位服务仅提供桩位校验，管理器执行原有受保护前移 |
+| Nav2 等待与恢复 | `_wait_navigation_with_recovery` | 复用现有健康、取消、旧动作交接及脱困链 |
+| 返航与充电 | `_complete_go_home_docking` | 独立返航与队列自动返航共用，保留各自已有预算起点 |
+| 终态与释放 | `_finish_task` | 三种入口共用，取消优先；录包收尾异常也释放任务标记与本轮预算 |
+
+接口层负责参数、请求关联和 HTTP 响应；业务层负责巡检点动作、未完成点记录及云端状态；管理器负责运动任务阶段和恢复；`BasicNavigator` 负责 ROS Action 句柄与取消确认。定位、扫描和 ROS 服务适配仍由 `NavigationServer` 承载，不将它误称为只含 HTTP 的类。服务类不再直接发起或取消 Nav2 运动，也不反向调用管理器执行点位运动复验。
+
+原附加0.8米离桩函数没有生产调用条件：任务占用已建立时，状态解析优先返回 `NAVIGATING`，之后的 `was_charging` 判断不会成立。本轮删除该遗留函数和分支，保留实际使用的距离确认离桩。未新增补访、恢复层、依赖或配置项；离桩距离、避障、脱困、找码、激光回退和接触重试参数不变。
+
+本轮软件回归854项通过（94.64秒）；删除上述无效分支后，相关任务/离桩测试组218项复验通过（16.63秒）。测试数量变化包含旧定位路径测试退役及当前 AMCL、线程启动、忙状态和异常收尾覆盖补充，不能与上一轮892项直接比较覆盖强弱。保留建图保存、切图、旧地图回调隔离等检查。三项规范检查及实际运动闭环仍未验收。
+
+部署结果：`xiaoxin-nav-20261121-unified-r9` 已切换至机器人实体 `install/`。两个 Python 包通过 `colcon build --merge-install` 构建；3575个安装文件的清单核验通过，运行代码差异限定为服务合并、任务管理器、启动入口和 Nav2 适配器，另同步业务脚本的拒收分类。与实机基线相比，`slam_control` 运行模块、参数和行为树均未变化；地图哈希保持一致。源码、安装与桌面实际业务脚本逐文件对应，旧 V2 文件在运行源码与安装中均不存在。`xiaoxin.service` active、HTTP 2333/4333 就绪、业务调度已恢复；桩位启动定位可信，Nav2 消费链就绪。用户确认机器人在桩上，重启后充电信号尚无新事件时仍使用原桩位离桩锁存，不据此改动充电链。
+
+部署后只读采集5秒实际 `/odom`：85个样本、净位移0米、最大线速度0、最大角速度约0.000149 rad/s。加载路径均位于 `/home/user/robot_xiaoxin_ws/install/`；删除临时构建区后，新进程导入及导航就绪再次通过。未下发运动任务，不能将这些静止检查算作导航、脱困或充电闭环通过。构建、前后清单、部署结果、启动状态和里程计摘要集中在机器人 `releases/navigation_consolidation_20261121_r9/`；该目录保留一份切换前安装与相关源文件用于回退，未删除旧历史发布备份。机器人本轮临时构建、上传包和切换脚本共4,576,150字节已清理。本地另清理81个可再生缓存文件，共1,643,868字节，并删除本轮 `/tmp` 下源码对照、测试日志和一次性脚本。架构边界检查已纳入现有回归，相关11项检查通过，防止重新引入继承版本入口及服务层直接运动调用。
+
+## 2026-11-21 整理边界与归档
+
+本轮按用户确认只保留 V2 导航，删除旧队列轮询恢复及十个专用辅助方法；保留建图、地图编辑、充电、激光回退和对外 HTTP/ROS 接口。HTTP 层不再保留35个同名运动转发，任务管理器不再用 `__getattr__` 读取服务器：ROS/定位/配置依赖显式从 `server` 访问，任务预算和失败原因只属于管理器。共享 V2 等待保留原停滞诊断及原录包总开关。
+
+到达复验失败以前会无记录进入下一点，现按已有单点尝试次数重试当前点；仍失败按原跳点/停止规则记录，防止未完成点漏报。单点与队列的真实容差、稳定时间差异保持，不为了合并代码擅自改值。
+
+用户已同意将十二个本轮排障目录归档。原始日志、调试脚本和源码快照见 `analysis/archives/navigation_diagnostics_20261119_20261120.tar.gz`，逐文件大小及 SHA-256 在同名 `.manifest.json` 中。原路径重放前需先解包，例如在工作区根目录执行：
+
+```bash
+tar -xzf analysis/archives/navigation_diagnostics_20261119_20261120.tar.gz -C . analysis/retrace_priority_20261120/acceptance_queue/navigation.log
+```
+
+报告和结果摘要仍在原位置，`src/navigation/robot_server/test/fixtures/` 中的回归样本保留；历史大型现场目录、驱动SDK、模型、现有 `install/` 和实机发布备份不在本轮删除范围。
+
+本轮归档121个文件，原始总计82,157,971字节，压缩后11,266,454字节；逐文件校验大小及SHA-256通过。另清理 `tools/build/upper_object_locator` 中150,043,728字节的可再生打包产物，保留 `tools/upper_object_locator.py` 源码。未新增生产模块、依赖或配置项，未改动HTTP路由和保留配置项的默认值。大文件中仍有现存复杂逻辑；本轮只整理已核对调用者和行为的范围，不声称消除了整个项目的所有问题。
+
+第一阶段本地验证：在 ROS Humble 环境、隔离的 `ROS_DOMAIN_ID=207` 下，运行 `robot_server/test`、`slam_control/test`、`tools/task_service/test_status_reporting.py` 和 `test_power_safety_logging.py`，结果892项通过（119.63秒）。未运行 `robot_server` 的 copyright、flake8、pep257 三个规范检查；未执行发布构建、部署和实机运动验收。生产Python语法、HTTP路由不变、旧恢复方法无残留引用及归档校验另行通过。检查结束清理106个可再生缓存文件，共2,387,467字节；本轮临时脚本、源码对照副本和测试日志从 `/tmp` 清理，不进入源码目录。现场仍需验证拒收后继续、XY复验失败记录、脱困实际里程计，以及返航充电与云端终态。
+
+<details>
+<summary>随旧恢复分支退役的33个专用环境项</summary>
+
+以下只列本轮已无生产调用者的项，其它同前缀的共享安全/充电配置仍保留，不能按前缀批量删除。
+
+```text
+ROBOT_QUEUE_DOORWAY_CENTERING_DURATION
+ROBOT_QUEUE_DOORWAY_CENTERING_ENABLED
+ROBOT_QUEUE_DOORWAY_CENTERING_MAX_ATTEMPTS
+ROBOT_QUEUE_DOORWAY_CENTERING_MAX_WZ
+ROBOT_QUEUE_DOORWAY_CENTERING_MIN_FRONT
+ROBOT_QUEUE_DOORWAY_CENTERING_MIN_MOVE
+ROBOT_QUEUE_DOORWAY_CENTERING_MIN_SIDE
+ROBOT_QUEUE_DOORWAY_CENTERING_SIDE_GAIN
+ROBOT_QUEUE_DOORWAY_CENTERING_SPEED
+ROBOT_QUEUE_DOORWAY_CENTERING_YAW_GAIN
+ROBOT_QUEUE_NAV2_FAILURE_MAX_RECOVERIES
+ROBOT_QUEUE_NAV2_FAILURE_MIN_ELAPSED
+ROBOT_QUEUE_NAV2_FAILURE_RECOVERY_ENABLED
+ROBOT_QUEUE_OBSTACLE_BLOCKED_REPLAN_PERIOD_SEC
+ROBOT_QUEUE_OBSTACLE_DYNAMIC_WAIT_SEC
+ROBOT_QUEUE_OBSTACLE_FAR_PERSIST_SEC
+ROBOT_QUEUE_OBSTACLE_PROBE_SETTLE_SEC
+ROBOT_QUEUE_OBSTACLE_PROBE_YAW
+ROBOT_QUEUE_OBSTACLE_REPLAN_COOLDOWN_SEC
+ROBOT_QUEUE_OBSTACLE_STATE_MACHINE_ENABLED
+ROBOT_QUEUE_STUCK_BACKUP_DISTANCE
+ROBOT_QUEUE_STUCK_BACKUP_ENABLED
+ROBOT_QUEUE_STUCK_BACKUP_SPEED
+ROBOT_QUEUE_STUCK_DIRECT_BACKUP_ENABLED
+ROBOT_QUEUE_STUCK_GOAL_DISTANCE_SKIP
+ROBOT_QUEUE_STUCK_MAX_RECOVERIES
+ROBOT_QUEUE_STUCK_MIN_MOVE
+ROBOT_QUEUE_STUCK_MIN_YAW
+ROBOT_QUEUE_STUCK_RECOVERY_ENABLED
+ROBOT_QUEUE_STUCK_SIDE_CLEARANCE_DEADBAND
+ROBOT_QUEUE_STUCK_SPIN_DIST
+ROBOT_QUEUE_STUCK_SPIN_TIMEOUT
+ROBOT_QUEUE_STUCK_TIMEOUT
+```
+</details>

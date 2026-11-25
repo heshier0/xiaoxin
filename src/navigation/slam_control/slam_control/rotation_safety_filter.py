@@ -1,18 +1,19 @@
 import json
+import copy
 import math
 import threading
 import time
 
 import rclpy
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import Twist, PolygonStamped, Point32
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, String
-from slam_control.motion_safety import forward_scan_is_safe, rotation_scan_is_safe, scan_pose_sweep_is_safe
+from slam_control.motion_safety import external_scan_ranges, forward_scan_is_safe, rotation_scan_is_safe, scan_pose_sweep_is_safe, rotation_sweep_angle, FOOTPRINT_PADDING, ROTATION_PREDICTION_TIME, ROTATION_MIN_PREDICTION_ANGLE
 from lifecycle_msgs.srv import GetState
-from slam_control.recent_retrace import RecentForwardTrail, retrace_progress
+from slam_control.recent_retrace import odometry_sample, retrace_progress, MAX_BACKUP_DISTANCE, BACKUP_SPEED
 
 
 class RotationSafetyFilter(Node):
@@ -20,7 +21,7 @@ class RotationSafetyFilter(Node):
 
     DOCKING_MOTION_STATES = frozenset({
         'SEARCH_ARUCO', 'VISUAL_APPROACH', 'ODOM_APPROACH', 'TURN_TO_DOCK',
-        'BACK_IN_CONTACT', 'CONTACT_CREEP', 'RETRY_FORWARD', 'TURN_TO_MARKER',
+        'BACK_IN_CONTACT', 'CONTACT_CREEP',
     })
 
     def __init__(self):
@@ -35,14 +36,13 @@ class RotationSafetyFilter(Node):
         self.declare_parameter('linear_epsilon', 0.012)
         self.declare_parameter('angular_epsilon', 0.03)
         self.declare_parameter('blocked_linear_epsilon', 0.01)
-        self.declare_parameter('blocked_angular_ratio', 0.25)
         self.declare_parameter('collision_cmd_timeout', 0.6)
         self.declare_parameter('scan_timeout', 0.35)
         self.declare_parameter('min_valid_range', 0.05)
-        self.declare_parameter('prediction_time', 0.8)
-        self.declare_parameter('min_prediction_angle', 0.18)
+        self.declare_parameter('prediction_time', ROTATION_PREDICTION_TIME)
+        self.declare_parameter('min_prediction_angle', ROTATION_MIN_PREDICTION_ANGLE)
         self.declare_parameter('angle_step', 0.0872665)
-        self.declare_parameter('footprint_padding', 0.055)
+        self.declare_parameter('footprint_padding', FOOTPRINT_PADDING)
         self.declare_parameter('front', 0.37007)
         self.declare_parameter('rear', -0.24223)
         self.declare_parameter('half_width', 0.297805)
@@ -56,7 +56,6 @@ class RotationSafetyFilter(Node):
         self.linear_epsilon = float(self.get_parameter('linear_epsilon').value)
         self.angular_epsilon = float(self.get_parameter('angular_epsilon').value)
         self.blocked_linear_epsilon = float(self.get_parameter('blocked_linear_epsilon').value)
-        self.blocked_angular_ratio = float(self.get_parameter('blocked_angular_ratio').value)
         self.collision_cmd_timeout = max(
             0.05, float(self.get_parameter('collision_cmd_timeout').value))
         self.scan_timeout = float(self.get_parameter('scan_timeout').value)
@@ -98,10 +97,10 @@ class RotationSafetyFilter(Node):
         self.use_depth_obstacles = bool(self.get_parameter('use_depth_obstacles').value)
         self._depth_status = None
         self._depth_status_time = 0.0
-        self._retrace_trail = RecentForwardTrail()
+        self._escape_odom = None
         self._escape_owner = 'idle'
         self._escape_owner_time = 0.0
-        self._escape_corridor = None
+        self._escape_origin = None
         self._escape_started = 0.0
 
         raw_topic = self.get_parameter('raw_cmd_topic').value
@@ -111,6 +110,10 @@ class RotationSafetyFilter(Node):
         docking_bypass_topic = self.get_parameter('docking_bypass_topic').value
 
         self._pub = self.create_publisher(Twist, output_topic, 10)
+        self._external_scan_pub = self.create_publisher(
+            LaserScan, '/navigation/scan_external', qos_profile_sensor_data)
+        self._body_footprint_pub = self.create_publisher(
+            PolygonStamped, '/navigation/collision_body_footprint', 1)
         self._status_pub = self.create_publisher(String, '/navigation/motion_safety', 10)
         self._last_status = None
         self._collision_state_client = self.create_client(GetState, '/collision_monitor/get_state')
@@ -125,6 +128,8 @@ class RotationSafetyFilter(Node):
         self.create_subscription(String, '/navigation/velocity_owner', self._escape_owner_cb, 10)
         self.create_timer(0.05, self._safety_watchdog)
         self.create_timer(0.2, self._check_collision_liveness)
+        self.create_timer(0.2, self._publish_body_footprint)
+        self._publish_body_footprint()
 
         self.get_logger().info(
             'rotation_safety_filter active: raw=%s collision=%s output=%s scan=%s docking_bypass=%s'
@@ -155,22 +160,25 @@ class RotationSafetyFilter(Node):
 
     def _retrace_odom_cb(self, msg):
         with self._lock:
-            previous = self._retrace_trail.samples[-1] if self._retrace_trail.samples else None
+            previous = self._escape_odom
             now = time.monotonic()
-            self._retrace_trail.observe(msg, now, time.time())
-            latest = self._retrace_trail.samples[-1] if self._retrace_trail.samples else None
-            if (previous is None or latest is None or
-                    latest[2] != previous[2] or now - previous[0] > 0.5 or
+            latest = odometry_sample(msg, now, time.time())
+            self._escape_odom = latest
+            if (previous is None or latest is None or latest[2] != previous[2] or
+                    not 0 < now - previous[0] <= 0.5 or
                     math.hypot(latest[1][0] - previous[1][0], latest[1][1] - previous[1][1]) > 0.10):
-                self._escape_corridor = None
+                self._escape_origin = None
 
     def _escape_owner_cb(self, msg):
         with self._lock:
             now = time.monotonic()
             if msg.data != self._escape_owner:
-                self._escape_corridor = None
-                if msg.data == 'escape' and not self._docking_bypass:
-                    self._escape_corridor = self._retrace_trail.corridor(now)
+                self._escape_origin = None
+                sample = self._escape_odom
+                if (msg.data == 'escape' and not self._docking_bypass and sample is not None and
+                        0 <= now - sample[0] <= 0.35):
+                    # 每段后退独立记录起点；不再要求先前直行或离开原地25厘米。
+                    self._escape_origin = sample[1]
                     self._escape_started = now
             self._escape_owner, self._escape_owner_time = msg.data, now
 
@@ -178,12 +186,12 @@ class RotationSafetyFilter(Node):
         return getattr(self, '_escape_owner', 'idle') == 'escape'
 
     def _escape_is_safe(self, cmd, now):
-        corridor = getattr(self, '_escape_corridor', None)
-        if (not self._escape_requested() or self._docking_bypass or corridor is None or
+        origin = getattr(self, '_escape_origin', None)
+        if (not self._escape_requested() or self._docking_bypass or origin is None or
                 not 0 <= now - self._escape_owner_time <= 0.35 or
                 not 0 <= now - self._escape_started <= 12.0 or
                 not 0 <= now - self._last_raw_time <= 0.35 or
-                not -0.055 <= cmd.linear.x < 0 or abs(cmd.linear.y) > 1e-6 or
+                not -BACKUP_SPEED - 1e-6 <= cmd.linear.x < 0 or abs(cmd.linear.y) > 1e-6 or
                 abs(cmd.angular.z) > 0.015):
             return False
         # 调用方已持有锁，直接读取深度快照，避免再次获取同一把锁。
@@ -192,13 +200,13 @@ class RotationSafetyFilter(Node):
                 status and 0 <= now - self._depth_status_time < 1.5 and
                 status.get('healthy') is True and status.get('output_points') == 0):
             return False
-        samples = self._retrace_trail.samples
-        if not samples or not 0 <= now - samples[-1][0] <= 0.35:
+        sample = self._escape_odom
+        if sample is None or not 0 <= now - sample[0] <= 0.35:
             return False
-        progress = retrace_progress(corridor, samples[-1][1])
-        if progress is None or progress >= corridor[1]:
+        progress = retrace_progress((origin, MAX_BACKUP_DISTANCE), sample[1])
+        if progress is None or progress >= MAX_BACKUP_DISTANCE:
             return False
-        # 独立轨迹约束已成立，只免除未知后方覆盖要求；有效回波仍参与扫掠。
+        # 受控后退不要求历史走廊或完整后方覆盖；实测障碍仍参与扫掠。
         return scan_pose_sweep_is_safe(
             self._last_scan, [(0, 0, 0), (cmd.linear.x * self.prediction_time, 0, 0)],
             require_observation=False, retrace_only=True, **self._motion_geometry())
@@ -243,6 +251,21 @@ class RotationSafetyFilter(Node):
             self._last_scan = msg
             self._last_scan_time = time.monotonic()
             self._forward_safety_cache = None
+        geometry = self._motion_geometry()
+        filtered = copy.copy(msg)
+        filtered.ranges = external_scan_ranges(msg, **{key: geometry[key] for key in
+            ('body_bounds', 'laser_x', 'laser_y', 'laser_yaw', 'flip_y')})
+        self._external_scan_pub.publish(filtered)
+
+    def _publish_body_footprint(self):
+        """碰撞时间模型使用实体轮廓，最终扫掠继续保留原有安全边距。"""
+        front, rear, width = self._motion_geometry()['body_bounds']
+        msg = PolygonStamped()
+        msg.header.frame_id = 'base_link'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.polygon.points = [Point32(x=float(x), y=float(y), z=0.0) for x, y in
+                              ((front, width), (front, -width), (rear, -width), (rear, width))]
+        self._body_footprint_pub.publish(msg)
 
     def _alarm_cb(self, msg):
         try:
@@ -302,12 +325,13 @@ class RotationSafetyFilter(Node):
             return 'collision monitor unavailable or stale'
         if cmd.linear.x < 0.0:
             if self._escape_requested():
-                return '' if self._escape_is_safe(cmd, now) else 'retrace corridor invalid or occupied'
+                return '' if self._escape_is_safe(cmd, now) else 'backup limit, odometry invalid or obstacle occupied'
             # 普通倒退必须有后方扫掠观测；对桩仍使用上面限定的独立流程。
+            self._sweep_diagnostics = {}
             if not scan_pose_sweep_is_safe(
                     self._last_scan, [(0.0, 0.0, 0.0),
                     (cmd.linear.x * self.prediction_time, 0.0, cmd.angular.z * self.prediction_time)],
-                    **self._motion_geometry()):
+                    diagnostics=self._sweep_diagnostics, **self._motion_geometry()):
                 return 'reverse sweep occupied or unobserved'
         elif cmd.linear.x > 0.0 and not self._forward_sweep_is_safe(cmd):
             return 'forward sweep occupied or unobserved'
@@ -318,8 +342,9 @@ class RotationSafetyFilter(Node):
         with self._lock:
             self._last_requested_cmd = cmd
             reason = self._hardware_stop_reason(cmd, time.monotonic())
-        self._pub.publish(Twist() if reason else cmd)
-        self._report_motion_safety(reason or status_reason, requested_cmd or cmd)
+        output = Twist() if reason else cmd
+        self._pub.publish(output)
+        self._report_motion_safety(reason or status_reason, requested_cmd or cmd, output)
         if reason:
             self._log_throttled('_last_block_log', 'Final motion stop: %s' % reason)
 
@@ -329,9 +354,9 @@ class RotationSafetyFilter(Node):
         if reason:
             # 传感器更新或超时立即停车，不等待上游再发速度，也不经过平滑器。
             self._pub.publish(Twist())
-            self._report_motion_safety(reason, self._last_requested_cmd)
+            self._report_motion_safety(reason, self._last_requested_cmd, Twist())
 
-    def _report_motion_safety(self, reason, cmd):
+    def _report_motion_safety(self, reason, cmd, output=None):
         """仅报告状态变化及低频心跳，不在安全回调中规划或调整定位。"""
         publisher = getattr(self, '_status_pub', None)
         if publisher is None:
@@ -343,8 +368,16 @@ class RotationSafetyFilter(Node):
             return
         self._last_status, self._status_time = state, now
         msg = String()
+        output = cmd if output is None else output
         msg.data = json.dumps({'stamp': time.time(), 'blocked': blocked, 'reason': reason,
-                               'requested_vx': cmd.linear.x, 'requested_wz': cmd.angular.z})
+                               'requested_vx': cmd.linear.x, 'requested_wz': cmd.angular.z,
+                               'output_vx': output.linear.x, 'output_wz': output.angular.z,
+                               'scan_age_sec': now - self._last_scan_time,
+                               'scan_timeout_sec': self.scan_timeout,
+                               'collision_age_sec': now - self._last_collision_time,
+                               'alarm_values': dict(self._alarm_values),
+                               'check': dict(getattr(self, '_sweep_diagnostics', {}))
+                               if 'sweep' in reason else {}})
         publisher.publish(msg)
 
     def _docking_bypass_cb(self, msg):
@@ -390,7 +423,7 @@ class RotationSafetyFilter(Node):
             return
 
         if raw_cmd.linear.x < 0 and self._escape_requested():
-            # 前方停车区不能阻止已授权的离障回退，最终出口仍逐次检查轨迹和硬件。
+            # 前方停车区不能阻止已授权的离障回退，最终出口仍逐次检查限距、障碍和硬件。
             self._publish_safe(raw_cmd)
             return
 
@@ -411,7 +444,8 @@ class RotationSafetyFilter(Node):
         if not self._should_consider_release(raw_cmd, collision_cmd):
             stopped = (abs(raw_cmd.linear.x) > self.linear_epsilon and
                        abs(collision_cmd.linear.x) <= self.blocked_linear_epsilon)
-            self._publish_safe(collision_cmd, 'collision_stop' if stopped else '')
+            # 上报被拦截前的意图，不能把停车后的零速度当成原请求。
+            self._publish_safe(collision_cmd, 'collision_stop' if stopped else '', requested_cmd=raw_cmd)
             return
 
         if not self._depth_allows_override():
@@ -458,8 +492,8 @@ class RotationSafetyFilter(Node):
 
         collision_linear = abs(collision_cmd.linear.x)
         collision_angular = abs(collision_cmd.angular.z)
-        angular_was_blocked = collision_angular < max(
-            self.angular_epsilon, raw_angular * self.blocked_angular_ratio)
+        # 纯转向已通过完整扫掠，比例减速也须处理，避免反馈限加速锁在低速。
+        angular_was_blocked = collision_angular < raw_angular - 1e-6
         return collision_linear <= self.blocked_linear_epsilon and angular_was_blocked
 
     def _scan_is_usable(self, scan):
@@ -484,22 +518,27 @@ class RotationSafetyFilter(Node):
         key = (id(scan), cmd.linear.x, cmd.angular.z)
         cached = getattr(self, '_forward_safety_cache', None)
         if cached is not None and cached[0] == key:
+            self._sweep_diagnostics = cached[2]
             return cached[1]
+        diagnostics = {}
         safe = forward_scan_is_safe(
             scan, cmd.linear.x, cmd.angular.z, self.prediction_time,
-            **self._motion_geometry())
-        self._forward_safety_cache = (key, safe)
+            diagnostics=diagnostics, **self._motion_geometry())
+        self._sweep_diagnostics = diagnostics
+        self._forward_safety_cache = (key, safe, diagnostics)
         return safe
 
     def _rotation_sweep_is_safe(self, scan, angular_z):
         if not self._scan_is_usable(scan):
+            self._sweep_diagnostics = {'code': 'scan_unusable'}
             return False
-        total_angle = max(self.min_prediction_angle, abs(angular_z) * self.prediction_time)
-        direction = 1.0 if angular_z >= 0.0 else -1.0
+        total_angle = rotation_sweep_angle(angular_z, prediction_time=self.prediction_time,
+                                           min_prediction_angle=self.min_prediction_angle)
         # 日常转向恢复发布前的实测障碍策略；主动整圈探测仍单独要求完整观测。
+        self._sweep_diagnostics = {}
         return rotation_scan_is_safe(
-            scan, direction * total_angle, require_observation=False,
-            **self._motion_geometry())
+            scan, total_angle, require_observation=False,
+            diagnostics=self._sweep_diagnostics, **self._motion_geometry())
 
     def _publish_blocked(self, requested_cmd, reason):
         self._publish_safe(Twist(), reason, requested_cmd=requested_cmd)
@@ -508,8 +547,12 @@ class RotationSafetyFilter(Node):
     def _log_throttled(self, attr, text):
         now = time.monotonic()
         last = getattr(self, attr)
-        if now - last >= self.log_period_sec:
+        text_attr = attr + '_text'
+        previous = getattr(self, text_attr, None)
+        if (previous is None or (attr == '_last_block_log' and text != previous) or
+                now - last >= max(30.0, self.log_period_sec)):
             setattr(self, attr, now)
+            setattr(self, text_attr, text)
             self.get_logger().info(text)
 
     @staticmethod

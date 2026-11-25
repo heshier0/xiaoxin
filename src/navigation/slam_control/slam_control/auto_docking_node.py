@@ -913,15 +913,14 @@ class AutoDockingNode(Node):
             self._transition(DockingState.FAILED)
             return
         self.retry_count += 1
-        extra = max(float(self.retry_clearance_m), 0.05)
-        self.reverse_limit_m = min(
-            float(self.max_reverse_distance_m),
-            float(self.reverse_limit_m) + extra)
+        # 先回到倒车前区域并留出转身余量，再转回摄像头找标。
+        self.retry_target_distance = max(0.0, float(self.reverse_travel)) + max(
+            float(self.retry_clearance_m), 0.05)
         self.get_logger().warning(
-            '%s; retry %d/%d, keep reversing to %.3f m (already traveled %.3f m)'
+            '%s; retry %d/%d, move forward %.3f m before reacquiring marker'
             % (reason, self.retry_count, int(self.max_retries),
-               self.reverse_limit_m, self.reverse_travel))
-        self._transition(DockingState.CONTACT_CREEP)
+               self.retry_target_distance))
+        self._transition(DockingState.RETRY_FORWARD)
 
     def _handle_retry_forward(self):
         distance = self._distance_from_motion_start()
@@ -933,7 +932,9 @@ class AutoDockingNode(Node):
             self._stop()
             self._begin_turn(DockingState.TURN_TO_MARKER)
             return
-        if time.monotonic() - self.state_started >= float(self.retry_timeout_sec):
+        timeout = max(float(self.retry_timeout_sec), self.retry_target_distance / max(
+            0.01, abs(float(self.retry_forward_speed))) + 1.5)
+        if time.monotonic() - self.state_started >= timeout:
             self._stop()
             self._transition(DockingState.FAILED)
             return

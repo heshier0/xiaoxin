@@ -159,7 +159,9 @@ class BasicNavigator(Node):
             future.add_done_callback(self._cancel_late_goal)
             raise TimeoutError(action_name + ' goal response timed out')
         handle = future.result()
-        return handle if handle is not None and handle.accepted else None
+        if handle is None:
+            raise TimeoutError(action_name + ' goal response was empty')
+        return handle if handle.accepted else None
 
     def _start_motion(self, client, goal, action_name, timeout_sec=8.0):
         """每个动作保留自己的句柄；旧动作未终止时禁止覆盖控制权。"""
@@ -167,7 +169,7 @@ class BasicNavigator(Node):
             if not self.isTaskComplete():
                 raise RuntimeError('Previous motion has not reached a terminal state')
             if not self._wait_for_action_server(client, action_name, timeout_sec):
-                return False
+                raise TimeoutError(action_name + ' action server unavailable')
             handle = self._goal_response(client, goal, action_name, timeout_sec, feedback=True)
             if handle is None:
                 return False
@@ -185,7 +187,7 @@ class BasicNavigator(Node):
             raise TimeoutError(action_name + ' server unavailable')
         handle = self._goal_response(client, goal, action_name, timeout_sec=2.0)
         if handle is None:
-            return None
+            raise TimeoutError(action_name + ' computation request was rejected')
         result = handle.get_result_async()
         if not self._wait_for_future(result, timeout_sec=timeout_sec):
             # 即使规划响应超时，也先确认旧目标结束再允许下一次运动。

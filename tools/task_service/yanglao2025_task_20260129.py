@@ -125,11 +125,21 @@ DISPATCH_DB_PATH = ROBOT_JSON_PATH.with_name('navigation_dispatch.sqlite3')
 TASK_REPORT_LOCK = threading.RLock()
 
 UPDATE_TASK_STATE_URL = "https://yanglao2025.woosiyuan.com/system/updateTaskState"
-TASK_STATUS_FAILED = 4
+# 云端导航执行状态；人工取消和急停按业务约定归入已删除。
+TASK_STATUS_NOT_STARTED = 0
+TASK_STATUS_RUNNING = 1
+TASK_STATUS_COMPLETED = 2
+TASK_STATUS_TIMED_OUT = 3
+TASK_STATUS_INTERRUPTED = 4
+TASK_STATUS_DELETED = 5
+TASK_STATUS_NAMES = {0: '未执行', 1: '执行中', 2: '执行完毕',
+                     3: '超时', 4: '中断', 5: '已删除'}
 BED_WETTING_URL = "https://yanglao2025.woosiyuan.com/robot/clientBedWetInfo"
 
 # ===================== 日志上传配置 =====================
 LOG_UPLOAD_URL = "https://yanglao2025.woosiyuan.com/robot/uploadRobotLog"
+ROBOT_SERVICE_HEARTBEAT_URL = "https://yanglao2025.woosiyuan.com/robot/robotServiceHeartBeat"
+ROBOT_SERVICE_HEARTBEAT_INTERVAL = 60
 LOG_DIR = Path("/home/user/robot_log")
 
 current_task_event = threading.Event()
@@ -142,6 +152,7 @@ MQTT_PORT = 1884
 MQTT_USER = 'wsy'
 MQTT_PASSWORD = 'wsy20!('
 MQTT_CLIENT_ID = 'robot_client_' + str(int(time.time()))
+MQTT_SUBSCRIBE_QOS = 2
 
 # ===================== 头部运动配置常量 =====================
 HEAD_MOVE_DELAY = 6
@@ -404,7 +415,7 @@ def execute_eye_window_script():
 
 def update_robot_json_charge_status(charge_value):
     try:
-        logger.info(f"🔌 检测到充电状态信号，更新robot.json的charge_status为{charge_value}")
+        logger.debug("写入充电状态：%s", charge_value)
         safe_update_robot_json({
             "charge_status": charge_value
         })
@@ -432,7 +443,21 @@ class AlarmStateSubscriber(Node):
                 return
 
             alarm_data = json.loads(payload)
-            logger.info(f"📥 收到报警状态数据: {json.dumps(alarm_data, ensure_ascii=False, indent=2)}")
+            previous_alarm = getattr(self, '_last_logged_alarm', {})
+            for key, label, active, normal in (
+                ("charge_state", "充电信号", "已接通，正在充电", "已断开，未充电"),
+                ("urgent_stop", "急停", "已按下", "已解除"),
+                ("front_collision", "前碰撞条", "已触发", "正常，未触发"),
+                ("back_collision", "后碰撞条", "已触发", "正常，未触发"),
+            ):
+                if key not in alarm_data:
+                    continue
+                value = alarm_data[key].get("value")
+                if key not in previous_alarm or value != previous_alarm[key].get("value"):
+                    state = {0: active, 1: normal}.get(value, "未知")
+                    log = logger.warning if key != "charge_state" and value == 0 else logger.info
+                    log("%s状态：%s（value=%s）", label, state, value)
+            self._last_logged_alarm = alarm_data
 
             urgent_stop = alarm_data.get("urgent_stop", {})
             if urgent_stop.get("value") == 1:
@@ -441,12 +466,9 @@ class AlarmStateSubscriber(Node):
             charge_state = alarm_data.get("charge_state", {})
             charge_value = charge_state.get("value")
 
-            logger.info(f"📥 充电状态值 :{charge_value} ")
             GlobalConfig.global_charge_state = charge_value
-            logger.info(f"📥 充电状态值 :{GlobalConfig.global_charge_state} ")
 
             if charge_value == 0 or charge_value == 1 or charge_value == -1:
-                logger.info(f"📥 执行充电状态值写入")
                 threading.Thread(target=update_robot_json_charge_status, args=(charge_value,), daemon=True).start()
 
         except json.JSONDecodeError as e:
@@ -587,7 +609,7 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
         home_pose = home_pose or get_home_pose_from_json(json_file_name)
         if not home_pose:
             if task_id:
-                update_task_state(task_id, TASK_STATUS_FAILED, {
+                update_task_state(task_id, TASK_STATUS_TIMED_OUT, {
                     'reason_code': 'RETURN_HOME_POSE_MISSING',
                     'reason': 'Charging dock pose is missing.'})
             return False
@@ -615,7 +637,7 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
         current = query_robot_nav_state() or {}
         if current.get('state') == 'CHARGING' and current.get('charge_signal_active') is True:
             if task_id:
-                update_task_state(task_id, TASK_STATUS_FAILED if partial else 2, partial)
+                update_task_state(task_id, TASK_STATUS_INTERRUPTED if partial else TASK_STATUS_COMPLETED, partial)
             dispatch_mission(clear=True)
             return True
         while home_attempts < RETURN_HOME_MAX_ATTEMPTS and time.monotonic() < deadline:
@@ -625,7 +647,7 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
             current = query_robot_nav_state() or {}
             if current.get('state') == 'CHARGING' and current.get('charge_signal_active') is True:
                 if task_id:
-                    update_task_state(task_id, TASK_STATUS_FAILED if partial else 2, partial)
+                    update_task_state(task_id, TASK_STATUS_INTERRUPTED if partial else TASK_STATUS_COMPLETED, partial)
                 dispatch_mission(clear=True)
                 return True
             attempt_id = uuid.uuid4().hex
@@ -646,6 +668,8 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                                'reason_code': response.get('error_code', 'RETURN_HOME_REQUEST_FAILED'),
                                'reason': response.get('error', 'Return-home request rejected.')}
             else:
+                if task_id:
+                    update_task_state(task_id, TASK_STATUS_RUNNING)
                 task_result = wait_robot_arrive(
                     attempt_id, max_wait_time=min(
                         payload['max_duration_sec'] + 3.0, max(1, deadline - time.monotonic())))
@@ -658,14 +682,15 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                     task_result = {'status': 'FAILED', 'reason_code': 'RETURN_HOME_TIMEOUT',
                                    'reason': 'Timed out waiting for return-home result.'}
             if task_result.get('status') == 'SUCCEEDED':
-                state = TASK_STATUS_FAILED if partial else 2
+                state = TASK_STATUS_INTERRUPTED if partial else TASK_STATUS_COMPLETED
                 if task_id:
                     update_task_state(task_id, state, partial)
                 acknowledge_navigation_result(attempt_id)
                 dispatch_mission(clear=True)
                 return True
             acknowledge_navigation_result(attempt_id)
-            if not navigation_failure_recoverable(task_result):
+            if (not navigation_failure_recoverable(task_result) or
+                    task_result.get('reason_code') == 'LOCAL_MOTION_BLOCKED'):
                 break
             logger.warning('返航暂时失败，等待健康恢复后重新接近: %d/%d',
                            home_attempts, RETURN_HOME_MAX_ATTEMPTS)
@@ -676,7 +701,7 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
         retryable = (not cancel_event.is_set() and navigation_failure_recoverable(
             {**task_result, 'status': task_result.get('status', 'FAILED')}))
         exhausted = home_attempts >= RETURN_HOME_MAX_ATTEMPTS or time.monotonic() >= deadline
-        if retryable and exhausted:
+        if retryable and (exhausted or task_result.get('reason_code') == 'LOCAL_MOTION_BLOCKED'):
             # 不原地无限重发；保留任务，必须有稳定的环境变化才重新获得一轮预算。
             mission['home_wait_signature'] = return_home_environment(query_robot_nav_state() or {})
             mission['home_last_failure'] = task_result.get('reason_code')
@@ -692,8 +717,12 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
         logger.warning('返航等待状态=%s，原因=%s；下一次运动仍须通过实时门控',
                        'WAITING_HOME' if retryable else 'PROTECTED', task_result.get('reason_code'))
         if task_id:
-            update_task_state(task_id, 3 if cancel_event.is_set() else
-                              1 if retryable else TASK_STATUS_FAILED, task_result)
+            report = {**task_result, 'status': 'CANCELED' if cancel_event.is_set() else
+                      task_result.get('status', 'FAILED')}
+            if time.monotonic() >= deadline and not cancel_event.is_set():
+                report = {**report, 'status': 'FAILED', 'reason_code': 'RETURN_HOME_BUDGET_TIMEOUT',
+                          'reason': 'Return-home total duration was exhausted.'}
+            update_task_state(task_id, navigation_cloud_status(report), report)
         return False
     finally:
         try:
@@ -1135,7 +1164,7 @@ def navigation_failure_recoverable(result):
         return code == 'PROCESS_RESTARTED'
     return result.get('status') == 'FAILED' and code in {
         'NAVIGATION_FAILED', 'RECOVERY_EXHAUSTED', 'PLANNER_TIMEOUT',
-        'NAV2_DATA_UNAVAILABLE', 'NAV2_SYSTEM_ERROR', 'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE',
+        'NAV2_DATA_UNAVAILABLE', 'NAV2_SYSTEM_ERROR', 'LOCAL_MOTION_BLOCKED', 'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE', 'GOAL_HEADING_BLOCKED', 'GOAL_POSE_BLOCKED', 'NAV2_GOAL_REJECTED',
         'FINALIZE_NO_PROGRESS', 'FINALIZE_NAVIGATION_FAILED', 'FINALIZE_ERROR',
         'NAVIGATION_TIMEOUT', 'NAVIGATION_SERVICE_UNAVAILABLE',
         'NAVIGATION_HEALTH_UNAVAILABLE', 'HEALTH_RECOVERY_EXHAUSTED',
@@ -1151,15 +1180,10 @@ def navigation_failure_recoverable(result):
 
 
 def navigation_failure_skippable(result):
-    """可选巡检点的确定性失败允许跳过并继续后续路线。"""
+    """当前目标受阻或明确拒收时可跳过可选点；下一目标仍经健康交接与安全链。"""
     return result.get('status') == 'FAILED' and result.get('reason_code') in {
-        'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE', 'POINT_RETRY_EXHAUSTED'}
-
-
-def navigation_failure_revisitable(result):
-    """只有有效数据证明的持续障碍或无路才安排一次补访。"""
-    return result.get('status') == 'FAILED' and result.get('reason_code') in {
-        'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE'}
+        'PERSISTENT_OBSTACLE', 'GOAL_UNREACHABLE', 'GOAL_HEADING_BLOCKED', 'GOAL_POSE_BLOCKED',
+        'LOCAL_MOTION_BLOCKED', 'NAV2_GOAL_REJECTED'}
 
 
 def navigation_failure_waits_for_data(result):
@@ -1170,7 +1194,7 @@ def navigation_failure_waits_for_data(result):
         'NAVIGATION_SERVICE_UNAVAILABLE', 'NAVIGATION_HEALTH_UNAVAILABLE',
         'HEALTH_RECOVERY_EXHAUSTED', 'FINALIZE_LOCALIZATION_UNAVAILABLE',
         'NAV2_CANCEL_TIMEOUT', 'RECOVERY_ERROR', 'NAVIGATION_FAILED',
-        'RECOVERY_EXHAUSTED', 'FINALIZE_NAVIGATION_FAILED', 'FINALIZE_NO_PROGRESS',
+        'RECOVERY_EXHAUSTED', 'FINALIZE_NAVIGATION_FAILED',
         'FINALIZE_ERROR', 'NAVIGATION_REQUEST_REJECTED', 'robot_busy',
         'localization_not_ready', 'startup_localization_pending', 'relocalization_pending'}
 
@@ -1240,10 +1264,10 @@ def return_home_environment(state):
             not isinstance(age, (int, float)) or not 0 <= age <= 1.0 or
             not isinstance(message_age, (int, float)) or not -0.05 <= message_age <= 1.0):
         return None
-    safety = health.get('motion_safety') or {}
+    # 停发指令会改变安全提示，只有障碍观测或数据健康变化才能重开运动预算。
     return {'obstacles': list(signature),
             'data_ready': (health.get('nav2_data') or {}).get('ready') is True,
-            'safety_reason': safety.get('reason', '')}
+            'blocked_motion_clear': health.get('blocked_motion_clear')}
 
 
 def resume_interrupted_dispatch():
@@ -1294,8 +1318,16 @@ def resume_interrupted_dispatch():
             state = query_robot_nav_state() or {}
             continuation = (state.get('navigation') or {}).get('continuation') or {}
             changed = return_home_environment(state)
+            unchanged = changed == mission['home_wait_signature']
+            if (mission.get('home_last_failure') == 'LOCAL_MOTION_BLOCKED' and
+                    changed is not None and mission['home_wait_signature'] is not None):
+                # 局部运动受阻时，数据链短暂抖动不能代替障碍变化。
+                unchanged = changed.get('blocked_motion_clear') is not True
+                # 只确认原受阻动作已安全，远处距离桶波动不能重开返航预算。
+                changed = {'data_ready': changed['data_ready'],
+                           'blocked_motion_clear': changed.get('blocked_motion_clear')}
             if (continuation.get('ready') is not True or changed is None or
-                    changed == mission['home_wait_signature']):
+                    changed.get('data_ready') is not True or unchanged):
                 RETURN_HOME_CHANGE_CONFIRMATION = None
                 mission['retry_after'] = time.time() + 30.0
                 dispatch_mission(mission)
@@ -1523,6 +1555,8 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             # 检查是否被取消
             if current_task_event.is_set():
                 logger.info("🛑 前置检查期间任务被取消，退出")
+                if taskId:
+                    update_task_state(taskId, TASK_STATUS_DELETED)
                 return
 
             # 并行请求两个接口
@@ -1579,13 +1613,15 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 for _ in range(check_interval):
                     if current_task_event.is_set():
                         logger.info("🛑 前置检查等待期间任务被取消，退出")
+                        if taskId:
+                            update_task_state(taskId, TASK_STATUS_DELETED)
                         return
                     time.sleep(1)
         else:
             # 达到最大尝试次数仍未满足条件
             logger.error(f"❌ 前置检查失败：已请求 {max_attempts} 次，机器人仍未就绪，清除本次任务")
             if taskId:
-                update_task_state(taskId, TASK_STATUS_FAILED, {"reason_code": "ROBOT_NOT_READY", "reason": "Robot did not enter an executable state before the readiness timeout."})
+                update_task_state(taskId, TASK_STATUS_TIMED_OUT, {"reason_code": "ROBOT_NOT_READY", "reason": "Robot did not enter an executable state before the readiness timeout."})
             return
 
         # ==================== 前置检查结束，继续正常任务流程 ====================
@@ -1595,7 +1631,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
         mission_home = get_home_pose_from_json(mission_map) if mission_map else None
         if not mission_home:
             if taskId:
-                update_task_state(taskId, TASK_STATUS_FAILED, {
+                update_task_state(taskId, TASK_STATUS_TIMED_OUT, {
                     'reason_code': 'RETURN_HOME_POSE_MISSING',
                     'reason': 'Charging dock must be configured before departure.'})
             return
@@ -1603,12 +1639,15 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
         robot_id = get_robot_id()
         if not robot_id:
             logger.error("❌ 无法获取 robot_id，无法执行任务")
+            if taskId:
+                update_task_state(taskId, TASK_STATUS_TIMED_OUT, {
+                    'reason_code': 'ROBOT_ID_MISSING', 'reason': 'Robot ID is not configured.'})
             return
 
         logger.info(f"🚀 开始调度 {len(task_points)} 个任务点")
 
         if taskId:
-            update_task_state(taskId, 1)
+            update_task_state(taskId, TASK_STATUS_RUNNING)
         else:
             logger.warning("⚠️ 未找到 taskId，无法更新任务状态")
 
@@ -1620,34 +1659,23 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
         #--------------随机拍照 end---------------
 
         skipped_points = []
-        pending_revisits = []
         work = list(enumerate(task_points, start=1))
-        revisiting = False
-        while work or (pending_revisits and not revisiting):
+        while work:
             if current_task_event.is_set():
                 if taskId:
-                    update_task_state(taskId, 3)
+                    update_task_state(taskId, TASK_STATUS_DELETED)
                 return
-            if not work:
-                if return_home_requested.is_set():
-                    break
-                work = list(reversed(pending_revisits))
-                pending_revisits = []
-                revisiting = True
-                logger.info('原路线处理完毕，按原任务索引逆序补访: %s',
-                            [i for i, _ in work])
             idx, point = work.pop(0)
             # 🔴 检查是否被取消
             if current_task_event.is_set():
                 logger.info("🛑 任务已被用户取消，停止执行后续点位")
                 if taskId:
-                    update_task_state(taskId, 3)  # 假设 3 表示“已取消”
+                    update_task_state(taskId, TASK_STATUS_DELETED)
                 return
 
             if return_home_requested.is_set():
-                if not revisiting:
-                    skipped_points.append(point.get('pointName') or f'point_{idx}')
-                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                skipped_points.append(point.get('pointName') or f'point_{idx}')
+                skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             logger.info(
@@ -1658,8 +1686,6 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 "theta": point.get("theta"),
                 "require_goal_yaw": point_requires_goal_yaw(point),
             }
-            if revisiting:
-                pose['revisit'] = True
             point_name = point.get("pointName") or f"point_{idx}"
             attempt_id = uuid.uuid4().hex
             nav_data = {
@@ -1674,7 +1700,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             dispatch_mission({'map': mission_map, 'home': mission_home, 'task_id': taskId,
                               'remaining': skipped_points + [p.get('pointName') or f'point_{i}'
                                   for i, p in [(idx, point)] + work],
-                              'phase': 'REVISIT' if revisiting else 'INSPECTION'})
+                              'phase': 'INSPECTION'})
             logger.info(f"📡 下发导航指令: {json.dumps(pose, indent=2)}")
 
             task_result = execute_navigation_point(nav_data, current_task_event)
@@ -1683,7 +1709,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             task_result['task_point_name'] = point_name
             if current_task_event.is_set() or task_result.get('status') == 'CANCELED':
                 if taskId:
-                    update_task_state(taskId, 3, task_result)
+                    update_task_state(taskId, TASK_STATUS_DELETED, task_result)
                 acknowledge_navigation_result(attempt_id)
                 return
             if task_result.get('status') != 'SUCCEEDED':
@@ -1691,25 +1717,19 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                      task_result.get('reason_code') == 'RETURN_HOME_REQUESTED') and
                         wait_navigation_ready(current_task_event)):
                     acknowledge_navigation_result(attempt_id)
-                    if not revisiting:
-                        skipped_points.append(point_name)
+                    skipped_points.append(point_name)
                     if (should_skip_failed_point(point, task_result) and
                             not return_home_requested.is_set()):
-                        if not revisiting and navigation_failure_revisitable(task_result):
-                            pending_revisits.append((idx, point))
-                        if revisiting:
-                            action = '保留未完成并继续补访'
-                        elif navigation_failure_revisitable(task_result):
-                            action = '先继续原路线，结束后逆序补访'
-                        else:
-                            action = '尝试次数已达上限，跳过该点并继续后续路线'
-                        logger.warning('点位 %s 持续受阻，%s', point_name, action)
+                        logger.warning('点位 %s 持续受阻，跳过该点并继续后续路线', point_name)
                         continue
-                    if not revisiting:
-                        skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
-                    pending_revisits = []
+                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                     logger.warning('停止剩余巡检并提前返航: %s', point_name)
                     break
+                if current_task_event.is_set():
+                    if taskId:
+                        update_task_state(taskId, TASK_STATUS_DELETED, task_result)
+                    acknowledge_navigation_result(attempt_id)
+                    return
                 mission = dispatch_mission()
                 if mission:
                     mission['phase'] = 'WAITING_HOME' if navigation_failure_recoverable(task_result) else 'PROTECTED'
@@ -1721,21 +1741,17 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                     logger.warning('点位 %s 停止后续调度：原因=%s，检查点=%s',
                                    point_name, task_result.get('reason_code'), mission['phase'])
                 if taskId:
-                    update_task_state(taskId, 1 if navigation_failure_recoverable(task_result) else
-                                      TASK_STATUS_FAILED, task_result)
+                    update_task_state(taskId, navigation_cloud_status(task_result), task_result)
                 acknowledge_navigation_result(attempt_id)
                 return
 
-            if revisiting:
-                skipped_points.remove(point_name)
-            if taskId and not update_task_state(taskId, 1, point=task_result):
+            if taskId and not update_task_state(taskId, TASK_STATUS_RUNNING, point=task_result):
                 logger.warning('点位 %s 云端进度上报失败，继续本地任务', point_name)
             acknowledge_navigation_result(attempt_id)
             if return_home_requested.is_set():
                 if point.get('exeAction'):
                     skipped_points.append(point_name)
-                if not revisiting:
-                    skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
+                skipped_points.extend(p.get('pointName') or f'point_{i}' for i, p in work)
                 break
 
             exe_actions = point.get("exeAction", [])
@@ -1744,7 +1760,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                 if current_task_event.is_set():
                     logger.info("🛑 任务在动作执行前被取消")
                     if taskId:
-                        update_task_state(taskId, 3)
+                        update_task_state(taskId, TASK_STATUS_DELETED)
                     return
 
                 action = action_item.get("action")
@@ -1816,6 +1832,10 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                                  cancel_event=current_task_event, home_pose=mission_home)
     except Exception as error:
         logger.exception('任务调度异常，核对运动状态后尝试返航')
+        if taskId:
+            update_task_state(taskId, TASK_STATUS_DELETED if current_task_event.is_set()
+                              else TASK_STATUS_TIMED_OUT, {
+                'reason_code': 'DISPATCH_ERROR', 'reason': str(error)})
         mission = dispatch_mission()
         if mission and mission.get('phase') != 'PROTECTED':
             mission['phase'] = 'WAITING_HOME'
@@ -1849,12 +1869,37 @@ def cloud_response_success(response):
     return str(result.get("code")) in ("0", "200") and result.get("success") is True
 
 
+def navigation_cloud_status(result):
+    """将关联动作结果转换为云端状态，保留整轮完成与单点进度的区别。"""
+    status = result.get('status')
+    if status == 'CANCELED' or result.get('reason_code') in {'EMERGENCY_STOP', 'TASK_CANCELED'}:
+        return TASK_STATUS_DELETED
+    if status == 'INTERRUPTED' or result.get('reason_code') in {
+            'TASK_OWNERSHIP_CHANGED', 'PROCESS_RESTARTED'}:
+        return TASK_STATUS_TIMED_OUT
+    if status == 'FAILED':
+        # 业务约定：途中失败停驶且未确认返航成功，统一显示超时。
+        return TASK_STATUS_TIMED_OUT
+    if status == 'SUCCEEDED':
+        if result.get('task_kind') == 'RETURN_HOME':
+            return TASK_STATUS_INTERRUPTED if result.get('partial_failure') else TASK_STATUS_COMPLETED
+        return TASK_STATUS_RUNNING if result.get('task_kind') == 'NAVIGATION' else None
+    if status == 'RUNNING':
+        return TASK_STATUS_RUNNING
+    return None
+
+
 def update_task_state(task_id: str, state: int, failure=None, point=None):
     if not task_id:
         logger.warning("⚠️ task_id 为空，跳过状态更新")
         return False
 
+    if type(state) is not int or state not in TASK_STATUS_NAMES:
+        logger.error('拒绝未知云端任务状态: taskId=%s state=%s', task_id, state)
+        return False
     try:
+        logger.info('云端任务状态: taskId=%s taskStatus=%s (%s)',
+                    task_id, state, TASK_STATUS_NAMES[state])
         payload = {"taskId": task_id, "taskStatus": state}
         point = point or failure or {}
         if point.get("task_point_index") is not None:
@@ -1881,7 +1926,6 @@ def query_robot_nav_state(attempt_id=None):
                                 **({'params': {'attempt_id': attempt_id}} if attempt_id else {}))
         if response.status_code == 200:
             nav_state = response.json()
-            logger.info(f"nav_state is {nav_state}")
             result = nav_state.get("task_result") or {}
             summary = {
                 "current": {
@@ -1890,6 +1934,7 @@ def query_robot_nav_state(attempt_id=None):
                     "nav_task_active": nav_state.get("nav_task_active"),
                     "docking_status": nav_state.get("docking_status"),
                     "charge_signal_active": nav_state.get("charge_signal_active"),
+                    "dock_departure_pending": nav_state.get("dock_departure_pending"),
                     "navigation_phase": (nav_state.get("navigation") or {}).get("phase"),
                 },
                 "latest_task_result": {
@@ -1899,7 +1944,13 @@ def query_robot_nav_state(attempt_id=None):
                         "reason", "acknowledged")
                 } if result else None,
             }
-            logger.info("📊 机器人状态摘要：%s", json.dumps(summary, ensure_ascii=False))
+            now = time.monotonic()
+            previous = getattr(query_robot_nav_state, '_last_summary', None)
+            if (summary != previous or
+                    now - getattr(query_robot_nav_state, '_last_summary_time', 0.0) >= 60.0):
+                query_robot_nav_state._last_summary = summary
+                query_robot_nav_state._last_summary_time = now
+                logger.info("📊 机器人状态摘要：%s", json.dumps(summary, ensure_ascii=False))
             return nav_state
         else:
             logger.error(f"❌ 机器人状态查询失败，状态码：{response.status_code}")
@@ -1952,14 +2003,8 @@ def report_pending_task_result(nav_state=None):
     if navigation_result_consumed(result.get('attempt_id')):
         return acknowledge_navigation_result(result['attempt_id'])
 
-    status_map = {"SUCCEEDED": 2, "CANCELED": 3, "FAILED": TASK_STATUS_FAILED,
-                  "INTERRUPTED": 3}
-    status = status_map.get(result.get("status"))
-    if status == 2 and result.get("task_kind") == "NAVIGATION":
-        status = 1
+    status = navigation_cloud_status(result)
     partial_failure = result.get("partial_failure")
-    if status == 2 and partial_failure:
-        status = TASK_STATUS_FAILED
     if status is None:
         return False
     task_id = result.get("task_id")
@@ -2010,6 +2055,38 @@ def retry_pending_task_results(continuous=False):
         attempts += 1
         time.sleep(5)
     logger.warning("仍有机器人任务结果未能向服务端补报")
+
+
+def send_robot_service_heartbeat():
+    """向云端上报本服务仍在运行。robotId 取自 robot.json 的 robot_id。"""
+    robot_id = get_robot_id()
+    if not robot_id:
+        logger.error("无法获取 robot_id，跳过服务心跳")
+        return False
+    try:
+        response = requests.post(
+            ROBOT_SERVICE_HEARTBEAT_URL,
+            json={"robotId": robot_id},
+            timeout=10)
+        if cloud_response_success(response):
+            logger.info("服务心跳已上报 robotId=%s", robot_id)
+            return True
+        logger.error("服务心跳失败，HTTP %s，响应: %s",
+                     response.status_code, response.text[:500])
+        return False
+    except requests.RequestException as error:
+        logger.error("服务心跳异常: %s", error)
+        return False
+
+
+def robot_service_heartbeat_worker():
+    logger.info("服务心跳已启动，间隔 %s 秒", ROBOT_SERVICE_HEARTBEAT_INTERVAL)
+    while True:
+        try:
+            send_robot_service_heartbeat()
+        except Exception as error:
+            logger.error("服务心跳线程异常: %s", error)
+        time.sleep(ROBOT_SERVICE_HEARTBEAT_INTERVAL)
 
 
 def send_client_task(client_data):
@@ -2207,12 +2284,76 @@ STM32_UPGRADE_REQUEST_LOCK = threading.Lock()
 upgrade_bridge = None
 
 
+MCU_RESTART_TOPIC = "/mcu_restart"
+MCU_RESTART_COMMAND = "restart_mcu"
+MCU_RESTART_RETRY_SEC = 60
+
+
+def next_mcu_restart_time(now):
+    """返回 now 之后的下一个本地时间 00:10。"""
+    scheduled = now.replace(hour=0, minute=10, second=0, microsecond=0)
+    if now >= scheduled:
+        scheduled += timedelta(days=1)
+    return scheduled
+
+
+def mcu_restart_blocked(nav_state):
+    """不在充电时不重启 MCU。充电信号缺失同样推迟。"""
+    if not isinstance(nav_state, dict):
+        return True
+    return nav_state.get("charge_signal_active") is not True
+
+
+def mcu_daily_restart_worker():
+    """每天本地时间 00:10 发一次 MCU 重启；当时未充电则每分钟再查。"""
+    pending_date = None
+    sent_date = None
+    announced_at = None
+    while True:
+        try:
+            now = datetime.now()
+            if pending_date is None:
+                target = next_mcu_restart_time(now)
+                if announced_at != target:
+                    logger.info("MCU 每日重启计划在 %s", target.isoformat(timespec="seconds"))
+                    announced_at = target
+                remaining = (target - now).total_seconds()
+                if remaining > 30:
+                    time.sleep(min(remaining - 5, 60))
+                    continue
+                if remaining > 0:
+                    time.sleep(remaining)
+                pending_date = target.date()
+                continue
+            if sent_date == pending_date:
+                pending_date = None
+                continue
+            if upgrade_bridge is None:
+                raise RuntimeError("MCU 重启 ROS 桥接未就绪")
+            nav_state = query_robot_nav_state()
+            if mcu_restart_blocked(nav_state):
+                logger.warning(
+                    "MCU 每日重启推迟到充电: charge_signal_active=%s",
+                    None if not isinstance(nav_state, dict)
+                    else nav_state.get("charge_signal_active"))
+                time.sleep(MCU_RESTART_RETRY_SEC)
+                continue
+            upgrade_bridge.publish_mcu_restart()
+            sent_date = pending_date
+            pending_date = None
+            logger.info("已发送每日 MCU 重启命令: %s", sent_date.isoformat())
+        except Exception as error:
+            logger.error("MCU 每日重启调度异常: %s", error)
+            time.sleep(MCU_RESTART_RETRY_SEC)
+
+
 class UpgradeBridge(Node):
     """常驻转发升级请求并缓存 robot_control_node 返回的最新状态。"""
 
     def __init__(self):
         super().__init__('task_service_upgrade_bridge')
         self.publisher = self.create_publisher(String, '/upgrade_request', 10)
+        self.restart_publisher = self.create_publisher(String, MCU_RESTART_TOPIC, 10)
         self.subscription = self.create_subscription(
             String, '/upgrade_status', self.status_callback, 10)
         self._lock = threading.Lock()
@@ -2249,6 +2390,18 @@ class UpgradeBridge(Node):
             raise
         logger.info("📤 已发布 MCU 升级请求: %s", message.data)
         return self.get_status(request_id)
+
+    def publish_mcu_restart(self):
+        deadline = time.monotonic() + 5.0
+        while (self.restart_publisher.get_subscription_count() < 1
+                and time.monotonic() < deadline):
+            time.sleep(0.2)
+        if self.restart_publisher.get_subscription_count() < 1:
+            raise RuntimeError("mcu_restart 没有订阅者")
+        message = String()
+        message.data = MCU_RESTART_COMMAND
+        self.restart_publisher.publish(message)
+        logger.info("📤 已发布 MCU 重启命令到 %s", MCU_RESTART_TOPIC)
 
     def status_callback(self, message):
         try:
@@ -2479,7 +2632,9 @@ def cancel_navigation():
     # 先阻止后续下发，再请求底层取消；即使 HTTP 超时也不能继续新点位。
     current_task_event.set()
     return_home_requested.clear()
+    mission = None
     try:
+        mission = dispatch_mission()
         dispatch_mission(clear=True)
     except Exception:
         logger.exception('取消时检查点清理失败，继续请求底层停车')
@@ -2489,6 +2644,9 @@ def cancel_navigation():
     except (requests.RequestException, ValueError) as error:
         logger.error('底层取消暂未确认: %s', error)
         confirmed = False
+    if mission and mission.get('task_id'):
+        update_task_state(mission['task_id'], TASK_STATUS_DELETED, {
+            'reason_code': 'TASK_CANCELED', 'reason': 'Task canceled by the operator.'})
     return jsonify({'code': 0, 'msg': '后续任务已取消，底层停车已确认' if confirmed else
                     '后续任务已取消，底层停车尚待确认'})
 
@@ -2504,6 +2662,8 @@ class BatteryMonitor(Node):
         super().__init__('battery_monitor_node')
         self.json_path = JSON_FILE_PATH
         self.last_percentage = -1.0
+        self.latest_battery = None
+        self.battery_log_timer = self.create_timer(20 * 60, self.log_battery_status)
 
         self.subscriber = self.create_subscription(
             BatteryState,
@@ -2527,6 +2687,19 @@ class BatteryMonitor(Node):
 
     def _save_battery_only(self, battery_data):
         safe_update_robot_json(battery_data)
+
+    def log_battery_status(self):
+        if self.latest_battery is None:
+            logger.warning("🔋 电池状态：尚未收到 /battery_state 数据")
+            return
+        battery = self.latest_battery
+        charge_value = GlobalConfig.global_charge_state
+        charge_status = {0: "正在充电", 1: "未充电"}.get(charge_value, "未知")
+        logger.info(
+            "🔋 电池状态：SOC=%s%%，电压=%sV，电流=%sA，充电状态=%s（value=%s），采样时间=%s",
+            battery["percentage"], battery["voltage"], battery["battery"],
+            charge_status, charge_value, battery["update_time"],
+        )
 
     def battery_callback(self, msg):
         try:
@@ -2564,6 +2737,10 @@ class BatteryMonitor(Node):
                 "battery": str(current),
                 "update_time": self._now_str(),
             }
+            first_sample = self.latest_battery is None
+            self.latest_battery = battery_data
+            if first_sample:
+                self.log_battery_status()
             self._save_battery_only(battery_data)
 
             # logger.info(f"⚠️ 当前电量 ({percentage}%)！")
@@ -2714,17 +2891,17 @@ def on_mqtt_connect(client, userdata, flags, rc):
         robot_id = get_robot_id()
         if robot_id:
             topic = f"{robot_id}_task"
-            client.subscribe(topic)
-            logger.info(f"🔌 MQTT 连接成功，订阅主题: {topic}")
+            client.subscribe(topic, qos=MQTT_SUBSCRIBE_QOS)
+            logger.info(f"MQTT 连接成功，订阅主题: {topic} qos={MQTT_SUBSCRIBE_QOS}")
 
             voice_topic = f"{robot_id}_voice"
-            client.subscribe(voice_topic)
-            logger.info(f"🔊 MQTT 连接成功，订阅语音主题: {voice_topic}")
+            client.subscribe(voice_topic, qos=MQTT_SUBSCRIBE_QOS)
+            logger.info(f"MQTT 连接成功，订阅语音主题: {voice_topic} qos={MQTT_SUBSCRIBE_QOS}")
 
             # 新增：订阅日志上传主题
             log_topic = f"{robot_id}_log"
-            client.subscribe(log_topic)
-            logger.info(f"📤 MQTT 连接成功，订阅日志上传主题: {log_topic}")
+            client.subscribe(log_topic, qos=MQTT_SUBSCRIBE_QOS)
+            logger.info(f"MQTT 连接成功，订阅日志上传主题: {log_topic} qos={MQTT_SUBSCRIBE_QOS}")
 
         else:
             logger.error("❌ 无法获取 robot_id，MQTT 无法订阅任务主题")
@@ -3061,6 +3238,11 @@ if __name__ == "__main__":
                 name="mcu-upgrade-bridge")
             upgrade_bridge_thread.start()
             logger.info("✅ MCU 升级 ROS 桥接服务已启动")
+            threading.Thread(
+                target=mcu_daily_restart_worker,
+                daemon=True,
+                name="mcu-daily-restart").start()
+            logger.info("MCU 每日 00:10 重启调度已启动")
         except Exception as error:
             upgrade_bridge = None
             logger.error("❌ MCU 升级 ROS 桥接服务启动失败: %s", error)
@@ -3145,6 +3327,10 @@ if __name__ == "__main__":
 
     if restore_dispatch:
         threading.Thread(target=resume_interrupted_dispatch, daemon=True).start()
+
+    heartbeat_thread = threading.Thread(
+        target=robot_service_heartbeat_worker, daemon=True, name="robot-service-heartbeat")
+    heartbeat_thread.start()
 
     # 启动 MQTT
     mqtt_thread = start_mqtt_client_with_reconnect()

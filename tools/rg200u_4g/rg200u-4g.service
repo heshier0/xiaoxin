@@ -1,0 +1,32 @@
+# Keep Quectel RG200U usb0 online.
+#
+# Replaces my-usb-network-script.service. Do not enable both: the old unit
+# still runs at_order.sh, whose udhcpc deconfig flushes the usb0 address.
+#
+# Install on the robot, after this tree is present at the path below:
+#   sudo systemctl disable --now my-usb-network-script.service
+#   sudo cp tools/rg200u_4g/rg200u-4g.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rg200u-4g.service
+#
+# Logs: journalctl -u rg200u-4g.service -t rg200u-4g
+# State: /run/rg200u-4g.state
+
+[Unit]
+Description=Keep Quectel RG200U usb0 online
+After=NetworkManager.service
+Wants=NetworkManager.service
+Conflicts=my-usb-network-script.service
+
+[Service]
+Type=simple
+ExecStart=/home/user/robot_xiaoxin_ws/tools/rg200u_4g/rg200u_keepalive.sh
+Restart=always
+RestartSec=5
+User=root
+Group=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

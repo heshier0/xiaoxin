@@ -77,6 +77,7 @@ public:
     static ModbusFrame build_battery_SOH_get_frame(int id);
     static ModbusFrame build_battery_SOC_get_frame(int id);
     static ModbusFrame build_stm32_reset_frame(int id);
+    static ModbusFrame build_mcu_restart_frame(int id);
 
     //超声波
     static ModbusFrame build_stm32_ultrasonic_enable_frame(int id, uint16_t enable);
