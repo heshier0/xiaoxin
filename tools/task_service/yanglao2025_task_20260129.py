@@ -138,7 +138,7 @@ BED_WETTING_URL = "https://yanglao2025.woosiyuan.com/robot/clientBedWetInfo"
 
 # ===================== 日志上传配置 =====================
 LOG_UPLOAD_URL = "https://yanglao2025.woosiyuan.com/robot/uploadRobotLog"
-ROBOT_SERVICE_HEARTBEAT_URL = "https://yanglao2025.woosiyuan.com/robot/robotServiceHeartBeat"
+ROBOT_SERVICE_HEARTBEAT_URL = "https://yanglao2025.woosiyuan.com/robot/robotServiceHeartbeat"
 ROBOT_SERVICE_HEARTBEAT_INTERVAL = 60
 LOG_DIR = Path("/home/user/robot_log")
 
