@@ -915,6 +915,7 @@ class NavigationServer:
         self._trusted_pose_file_lock = threading.Lock()
         self._trusted_pose_persistence_started = False
         self._pose_restore_done = threading.Event()
+        self._pose_trust_revoked = False
         self._leaving_charger_display_until = 0.0
         # Navigation health uses this; /current_pose always reports TF pose when available.
         self._pose_trusted = threading.Event()
@@ -1070,15 +1071,22 @@ class NavigationServer:
             ):
                 return False
             self._pose_trusted.clear()
+            self._pose_trust_revoked = True
             self._last_localization_failure_reason = str(reason)
         logger.warning("Pose marked untrusted: %s", reason)
         return True
+
+    def _pose_navigation_locked(self):
+        """定位被明确撤销后，协方差变小也不能恢复导航准入。"""
+        return bool(self._pose_trust_revoked or self._manual_relocalization_required)
 
     def _mark_pose_trusted(self, reason):
         with self._localization_generation_lock:
             self._pose_trusted.set()
             self._pose_restore_done.set()
+            self._pose_trust_revoked = False
             self._last_localization_failure_reason = None
+        self._set_manual_relocalization_required(False, reason)
         logger.info("Pose trusted for navigation: %s", reason)
 
 
@@ -1119,8 +1127,10 @@ class NavigationServer:
             'config': 'amcl_params.yaml',
             'switching': self._localization_switching.is_set(),
             'navigation_ready': (
-                False if mapping_transition else self._navigation_localization_ready.is_set()),
-            'pose_trusted': self._pose_trusted.is_set(),
+                False if mapping_transition or self._pose_navigation_locked()
+                else self._navigation_localization_ready.is_set()),
+            'pose_trusted': (
+                self._pose_trusted.is_set() and not self._pose_navigation_locked()),
             'process_state': process_state,
             'startup_state': self._amcl_bootstrap_state,
         }
@@ -2333,8 +2343,10 @@ class NavigationServer:
         if not executor_ok:
             self._mark_pose_untrusted(reason)
             return False
+        if self._pose_navigation_locked():
+            return False
         if self._navigation_localization_ready.is_set():
-            return True
+            return self._pose_trusted.is_set()
         ok, reason = self._amcl_runtime_health(
             require_converged=True, refresh_stale=True)
         if ok:
@@ -2350,7 +2362,10 @@ class NavigationServer:
     def _enforce_pose_health_or_lock(self, context):
         if self._localization_switching.is_set():
             return False
-        if not self._navigation_localization_ready.is_set():
+        if self._pose_navigation_locked():
+            return False
+        if (not self._navigation_localization_ready.is_set()
+                or not self._pose_trusted.is_set()):
             if not self._try_recover_startup_localization_ready(context):
                 return False
         ok, reason = self._amcl_runtime_health(
@@ -2358,9 +2373,7 @@ class NavigationServer:
         if not ok:
             self._mark_pose_untrusted(f'{context}: {reason}')
             return False
-        if not self._pose_trusted.is_set():
-            self._mark_pose_trusted(f'{context}: AMCL health recovered')
-        return True
+        return self._pose_trusted.is_set() and not self._pose_navigation_locked()
 
     def _relocalization_diagnostic_snapshot(self):
         sample = self._amcl_snapshot()
@@ -2385,6 +2398,8 @@ class NavigationServer:
         localization = self._get_localization_status()
         process_state = str(localization.get('process_state', ''))
         executor_ok, executor_reason = self._executor_health()
+        retryable = True
+        error = 'Robot localization is not ready'
         if not executor_ok:
             code = 'ros_executor_failed'
             message = 'The ROS executor is unavailable.'
@@ -2397,6 +2412,14 @@ class NavigationServer:
             code = 'relocalization_pending'
             message = 'AMCL is applying an initial-pose prior.'
             reason = 'AMCL localization transition in progress'
+        elif self._pose_navigation_locked():
+            code = 'localization_not_trusted'
+            message = 'Navigation is refused because localization is not trusted.'
+            reason = (
+                self._last_localization_failure_reason
+                or 'Localization is not trusted')
+            error = reason
+            retryable = False
         else:
             ok, health_reason = self._amcl_runtime_health(require_converged=True)
             code = 'startup_localization_pending' if not self._pose_restore_done.is_set() else 'localization_not_ready'
@@ -2404,8 +2427,8 @@ class NavigationServer:
             reason = health_reason if not ok else 'AMCL readiness has not been committed'
         return {
             'accepted': False,
-            'retryable': True,
-            'error': 'Robot localization is not ready',
+            'retryable': retryable,
+            'error': error,
             'error_code': code,
             'message': message,
             'reason': reason,
@@ -3961,7 +3984,7 @@ class NavigationServer:
                         start_seq, 8.0,
                         expected_pose=previous_pose,
                         max_seed_distance=0.8)
-                    if restored is not None:
+                    if restored is not None and not self._pose_navigation_locked():
                         self._set_localization_mode(
                             'amcl_localization', 'amcl_params.yaml', generation)
                         self._mark_pose_trusted(

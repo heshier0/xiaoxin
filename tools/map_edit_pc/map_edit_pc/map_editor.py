@@ -42,6 +42,7 @@ _LOCALIZATION_ERROR_MESSAGES = {
     'relocalization_safety_gate': '匹配修正量超出安全阈值',
     'relocalization_pending': '重定位正在验证',
     'localization_not_ready': '定位尚未就绪',
+    'localization_not_trusted': '定位不可信，已拒绝导航',
 }
 _LOCALIZATION_ERROR_CODES = frozenset(_LOCALIZATION_ERROR_MESSAGES)
 

@@ -82,6 +82,18 @@ class DailyFileHandler(logging.FileHandler):
             self.stream = self._open()
         super().emit(record)
 
+    def fsync(self):
+        """把已写入的日志从页缓存刷到磁盘。失败时抛出，调用方不得继续发重启命令。"""
+        self.acquire()
+        try:
+            stream = self.stream
+            if stream is None or stream.closed:
+                raise RuntimeError("任务日志没有打开，无法 fsync")
+            stream.flush()
+            os.fsync(stream.fileno())
+        finally:
+            self.release()
+
 LOG_DIR = Path("/home/user/robot_log")
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -94,6 +106,18 @@ logging.basicConfig(
     handlers=[handler]
 )
 logger = logging.getLogger("robot_pgm_service")
+
+
+def durable_info(message, *args):
+    """写日志并 fsync。日志模块会吞掉 emit 异常，所以这里直接写 handler。"""
+    record = logger.makeRecord(
+        logger.name, logging.INFO, "(task_service)", 0, message, args, None)
+    handler.acquire()
+    try:
+        handler.emit(record)
+        handler.fsync()
+    finally:
+        handler.release()
 
 # ===================== 配置常量 =====================
 UPGRADED_DIR = Path("/home/user/upgraded")
@@ -1872,7 +1896,9 @@ def cloud_response_success(response):
 def navigation_cloud_status(result):
     """将关联动作结果转换为云端状态，保留整轮完成与单点进度的区别。"""
     status = result.get('status')
-    if status == 'CANCELED' or result.get('reason_code') in {'EMERGENCY_STOP', 'TASK_CANCELED'}:
+    reason_code = result.get('reason_code')
+    if status == 'CANCELED' or reason_code in {
+            'EMERGENCY_STOP', 'TASK_CANCELED', 'localization_not_trusted'}:
         return TASK_STATUS_DELETED
     if status == 'INTERRUPTED' or result.get('reason_code') in {
             'TASK_OWNERSHIP_CHANGED', 'PROCESS_RESTARTED'}:
@@ -2341,7 +2367,7 @@ def mcu_daily_restart_worker():
             upgrade_bridge.publish_mcu_restart()
             sent_date = pending_date
             pending_date = None
-            logger.info("已发送每日 MCU 重启命令: %s", sent_date.isoformat())
+            durable_info("已发送每日 MCU 重启命令: %s", sent_date.isoformat())
         except Exception as error:
             logger.error("MCU 每日重启调度异常: %s", error)
             time.sleep(MCU_RESTART_RETRY_SEC)
@@ -2400,8 +2426,11 @@ class UpgradeBridge(Node):
             raise RuntimeError("mcu_restart 没有订阅者")
         message = String()
         message.data = MCU_RESTART_COMMAND
+        durable_info(
+            "即将发送每日 MCU 重启命令: %s",
+            datetime.now().isoformat(timespec="seconds"))
         self.restart_publisher.publish(message)
-        logger.info("📤 已发布 MCU 重启命令到 %s", MCU_RESTART_TOPIC)
+        durable_info("已发布 MCU 重启命令到 %s", MCU_RESTART_TOPIC)
 
     def status_callback(self, message):
         try:
