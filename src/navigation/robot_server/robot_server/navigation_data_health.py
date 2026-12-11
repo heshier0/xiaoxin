@@ -108,3 +108,8 @@ class NavigationDataHealth:
             return 'system'
         specific = [value for value in recent if value['kind'] != 'system']
         return max(specific or recent, key=lambda value: value['received'])['kind']
+
+    def latest_collision_time(self):
+        """读取控制器碰撞原始时间，后续的通用超时不覆盖它。"""
+        with self._lock:
+            return self._faults.get('obstacle', {}).get('received', -math.inf)

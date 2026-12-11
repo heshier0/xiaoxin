@@ -168,7 +168,6 @@ LOG_DIR = Path("/home/user/robot_log")
 
 current_task_event = threading.Event()
 return_home_requested = threading.Event()
-upload_photo_event = threading.Event()
 
 # ===================== MQTT 配置 =====================
 MQTT_BROKER = '47.96.115.201'
@@ -620,7 +619,7 @@ def get_home_pose_from_json(json_file_name: str):
 
 # ===================== 回航充电 =====================
 def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
-                         cancel_event=None, home_pose=None):
+                         cancel_event=None, home_pose=None, photo_stop_event=None):
     """巡检与返航共用调度权；独立低电量请求不得取消其它线程的动作。"""
     owns_lock = cancel_event is None
     if owns_lock:
@@ -660,6 +659,8 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
         canceled_attempt = None
         current = query_robot_nav_state() or {}
         if current.get('state') == 'CHARGING' and current.get('charge_signal_active') is True:
+            if photo_stop_event is not None:
+                photo_stop_event.set()
             if task_id:
                 update_task_state(task_id, TASK_STATUS_INTERRUPTED if partial else TASK_STATUS_COMPLETED, partial)
             dispatch_mission(clear=True)
@@ -670,6 +671,8 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                 break
             current = query_robot_nav_state() or {}
             if current.get('state') == 'CHARGING' and current.get('charge_signal_active') is True:
+                if photo_stop_event is not None:
+                    photo_stop_event.set()
                 if task_id:
                     update_task_state(task_id, TASK_STATUS_INTERRUPTED if partial else TASK_STATUS_COMPLETED, partial)
                 dispatch_mission(clear=True)
@@ -706,12 +709,23 @@ def go_home_for_charging(json_file_name: str, task_id=None, skipped_points=None,
                     task_result = {'status': 'FAILED', 'reason_code': 'RETURN_HOME_TIMEOUT',
                                    'reason': 'Timed out waiting for return-home result.'}
             if task_result.get('status') == 'SUCCEEDED':
+                if photo_stop_event is not None:
+                    photo_stop_event.set()
                 state = TASK_STATUS_INTERRUPTED if partial else TASK_STATUS_COMPLETED
                 if task_id:
                     update_task_state(task_id, state, partial)
                 acknowledge_navigation_result(attempt_id)
                 dispatch_mission(clear=True)
                 return True
+            if (photo_stop_event is not None and task_result.get('status') == 'FAILED' and
+                    task_result.get('reason_code') == 'LOCAL_MOTION_BLOCKED'):
+                current = query_robot_nav_state(attempt_id) or {}
+                continuation = (current.get('navigation') or {}).get('continuation') or {}
+                result = current.get('task_result') or {}
+                if (continuation.get('ready') is True and result.get('attempt_id') == attempt_id and
+                        result.get('status') == 'FAILED'):
+                    logger.info('返航恢复失败且已确认停稳，停止本轮周期抓拍')
+                    photo_stop_event.set()
             acknowledge_navigation_result(attempt_id)
             if (not navigation_failure_recoverable(task_result) or
                     task_result.get('reason_code') == 'LOCAL_MOTION_BLOCKED'):
@@ -925,10 +939,12 @@ class ImageSubscriber:
                 self._request_camera_recovery()
             time.sleep(self.RECOVERY_WATCHDOG_POLL_SEC)
 
-    def get_latest_image(self, timeout_sec=15):
+    def get_latest_image(self, timeout_sec=15, stop_event=None):
         request_started = time.monotonic()
         recovery_requested = False
         while time.monotonic() - request_started < timeout_sec:
+            if stop_event is not None and stop_event.is_set():
+                return None
             with self.lock:
                 if (
                     self.latest_image_data is not None and
@@ -942,7 +958,10 @@ class ImageSubscriber:
             ):
                 recovery_requested = True
                 self._request_camera_recovery()
-            time.sleep(0.2)
+            if stop_event is None:
+                time.sleep(0.2)
+            elif stop_event.wait(0.2):
+                return None
         return None
 
     def stop(self):
@@ -1011,11 +1030,14 @@ def take_and_upload_photo(action_id: int, robot_id: str):
 
 # 巡检过程中随机拍照 start
 # ===================== 巡检过程中随机拍照并上传 =====================
-def take_inspection_photo(task_id: int, robot_id: str):
+def take_inspection_photo(task_id: int, robot_id: str, stop_event):
     try:
+        if stop_event.is_set():
+            return False
         photo_dir = Path("/tmp/robot_photos")
         photo_dir.mkdir(exist_ok=True)
-        photo_path = photo_dir / f"photo_{int(time.time())}.jpg"
+        photo_name = f"photo_{int(time.time())}.jpg"
+        photo_path = photo_dir / f"{uuid.uuid4().hex}_{photo_name}"
 
         logger.info(f"📸 开始抓取最新 ROS2 图像 (actionId={task_id})")
 
@@ -1023,8 +1045,10 @@ def take_inspection_photo(task_id: int, robot_id: str):
             logger.error("❌ ROS2 图像订阅器未运行")
             return False
 
-        image_data = ros_image_subscriber.get_latest_image(timeout_sec=15)
+        image_data = ros_image_subscriber.get_latest_image(timeout_sec=15, stop_event=stop_event)
 
+        if stop_event.is_set():
+            return False
         if image_data is None:
             logger.error(f"❌ 抓图超时或无图像数据 (actionId={task_id})")
             return False
@@ -1032,7 +1056,9 @@ def take_inspection_photo(task_id: int, robot_id: str):
         with open(photo_path, 'wb') as f:
             f.write(image_data)
 
-        time.sleep(2)
+        if stop_event.wait(2):
+            photo_path.unlink(missing_ok=True)
+            return False
 
         if not photo_path.exists() or photo_path.stat().st_size == 0:
             logger.error(f"❌ 生成的照片为空 (actionId={task_id})")
@@ -1048,13 +1074,19 @@ def take_inspection_photo(task_id: int, robot_id: str):
         else:
             logger.warning(f"⚠️ 底层取消导航返回非200: {resp.status_code} - {resp.text}")
 
+        if stop_event.is_set():
+            photo_path.unlink(missing_ok=True)
+            return False
         with open(photo_path, "rb") as f:
-            files = {"files": (photo_path.name, f, "image/jpeg")}
+            files = {"files": (photo_name, f, "image/jpeg")}
             data = {
                 "robotId": robot_id,
                 "taskId": str(task_id),
                 "location": json.dumps(resp.json().get("pose"))
             }
+            if stop_event.is_set():
+                photo_path.unlink(missing_ok=True)
+                return False
             response = requests.post(JAVA_INSPECTION_PHOTO_URL, files=files, data=data, timeout=30)
             if cloud_response_success(response):
                 logger.info(f"✅ 照片上传成功 (actionId={task_id}), response={response.text[:500]}")
@@ -1082,13 +1114,15 @@ def normalize_photo_interval(value):
     return 5
 
 
-def periodic_upload_worker(task_id: str, robot_id: str, interval_time=5):
+def periodic_upload_worker(task_id: str, robot_id: str, interval_time, stop_event):
     logger.info(f"📸 [后台线程] 启动周期性抓图上传 (Task ID: {task_id})")
 
-    # 只要事件是 set 状态，就一直循环
-    while upload_photo_event.is_set():
+    while not stop_event.is_set():
         try:
-            success = take_inspection_photo(task_id=task_id, robot_id=robot_id)
+            success = take_inspection_photo(task_id=task_id, robot_id=robot_id,
+                                            stop_event=stop_event)
+            if stop_event.is_set():
+                break
 
             if success:
                 logger.info(f"✅ [后台线程] 周期性抓图上传成功 (Task ID: {task_id})")
@@ -1098,11 +1132,8 @@ def periodic_upload_worker(task_id: str, robot_id: str, interval_time=5):
         except Exception as e:
             logger.error(f"❌ [后台线程] 抓图上传发生异常: {e}")
 
-        # 每秒检查停止标志，间隔属于当前任务，避免后续请求覆盖。
-        for _ in range(interval_time):
-            if not upload_photo_event.is_set():
-                break
-            time.sleep(1)
+        if stop_event.wait(interval_time):
+            break
 
     logger.info(f"🛑 [后台线程] 停止周期性抓图上传 (Task ID: {task_id})")
 
@@ -1560,6 +1591,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
 
     current_task_event.clear()  # 重置取消标志
     return_home_requested.clear()
+    photo_stop_event = threading.Event()
 
     logger.info(f"🚀 任务来了:--------> {task_points} ")
 
@@ -1677,9 +1709,9 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
 
         #---------随机拍照------------
         logger.info("🚀 任务开始，启动后台周期性抓图...")
-        upload_photo_event.set()  # 设置标志位
-        photo_thread = threading.Thread(target=periodic_upload_worker, args=(taskId, robot_id, interval_time), daemon=True)
-        photo_thread.start()
+        threading.Thread(target=periodic_upload_worker,
+                         args=(taskId, robot_id, interval_time, photo_stop_event),
+                         daemon=True).start()
         #--------------随机拍照 end---------------
 
         skipped_points = []
@@ -1732,6 +1764,7 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             task_result['task_point_index'] = idx
             task_result['task_point_name'] = point_name
             if current_task_event.is_set() or task_result.get('status') == 'CANCELED':
+                photo_stop_event.set()
                 if taskId:
                     update_task_state(taskId, TASK_STATUS_DELETED, task_result)
                 acknowledge_navigation_result(attempt_id)
@@ -1750,10 +1783,13 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
                     logger.warning('停止剩余巡检并提前返航: %s', point_name)
                     break
                 if current_task_event.is_set():
+                    photo_stop_event.set()
                     if taskId:
                         update_task_state(taskId, TASK_STATUS_DELETED, task_result)
                     acknowledge_navigation_result(attempt_id)
                     return
+                # 原巡检结束，后续检查点只负责核对并尝试返航。
+                photo_stop_event.set()
                 mission = dispatch_mission()
                 if mission:
                     mission['phase'] = 'WAITING_HOME' if navigation_failure_recoverable(task_result) else 'PROTECTED'
@@ -1853,7 +1889,8 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
         if not current_task_event.is_set():
             go_home_for_charging(mission_map, task_id=taskId,
                                  skipped_points=skipped_points,
-                                 cancel_event=current_task_event, home_pose=mission_home)
+                                 cancel_event=current_task_event, home_pose=mission_home,
+                                 photo_stop_event=photo_stop_event)
     except Exception as error:
         logger.exception('任务调度异常，核对运动状态后尝试返航')
         if taskId:
@@ -1869,9 +1906,10 @@ def dispatch_robot_tasks(task_points, taskId, interval_time=5):
             if 'mission_home' in locals() and mission_home:
                 go_home_for_charging(mission_map, task_id=taskId,
                                      skipped_points=['DISPATCH_ERROR'],
-                                     cancel_event=current_task_event, home_pose=mission_home)
+                                     cancel_event=current_task_event, home_pose=mission_home,
+                                     photo_stop_event=photo_stop_event)
     finally:
-        upload_photo_event.clear()
+        photo_stop_event.set()
         try:
             if current_task_event.is_set():
                 dispatch_mission(clear=True)
@@ -1953,6 +1991,14 @@ def query_robot_nav_state(attempt_id=None):
         if response.status_code == 200:
             nav_state = response.json()
             result = nav_state.get("task_result") or {}
+            recovery = (nav_state.get("navigation") or {}).get("recovery") or {}
+            charge_age = nav_state.get("charge_signal_age_sec")
+            charge_note = None
+            if nav_state.get("charge_signal_active") is True:
+                if charge_age is None:
+                    charge_note = '充电事件时间未知，不能单凭CHARGING确认本次回桩'
+                elif charge_age > 2.0:
+                    charge_note = '历史充电事件，不能单凭CHARGING确认本次回桩'
             summary = {
                 "current": {
                     "state": nav_state.get("state"),
@@ -1960,6 +2006,8 @@ def query_robot_nav_state(attempt_id=None):
                     "nav_task_active": nav_state.get("nav_task_active"),
                     "docking_status": nav_state.get("docking_status"),
                     "charge_signal_active": nav_state.get("charge_signal_active"),
+                    "charge_note": charge_note,
+                    "recovery": {key: recovery.get(key) for key in ("state", "reason")},
                     "dock_departure_pending": nav_state.get("dock_departure_pending"),
                     "navigation_phase": (nav_state.get("navigation") or {}).get("phase"),
                 },
@@ -1967,7 +2015,8 @@ def query_robot_nav_state(attempt_id=None):
                     key: result.get(key) for key in (
                         "task_id", "attempt_id", "task_kind", "status",
                         "task_point_index", "task_point_name", "reason_code",
-                        "reason", "acknowledged")
+                        "reason", "acknowledged", "departure", "last_motion_failure",
+                        "failure_summary", "motion_feedback_warnings")
                 } if result else None,
             }
             now = time.monotonic()
@@ -1976,6 +2025,28 @@ def query_robot_nav_state(attempt_id=None):
                     now - getattr(query_robot_nav_state, '_last_summary_time', 0.0) >= 60.0):
                 query_robot_nav_state._last_summary = summary
                 query_robot_nav_state._last_summary_time = now
+                feedback_warnings = result.get("motion_feedback_warnings") or {}
+                previous_warnings = ((previous or {}).get("latest_task_result") or {}).get(
+                    "motion_feedback_warnings") or {}
+                for axis, warning in feedback_warnings.items():
+                    if warning != previous_warnings.get(axis):
+                        logger.warning("速度反馈异常 task=%s point=%s attempt=%s：%s",
+                                       result.get("task_id"), result.get("task_point_name"),
+                                       result.get("attempt_id"), warning.get("summary"))
+                departure = result.get("departure") or {}
+                motion_failure = result.get("last_motion_failure") or {}
+                logger.info(
+                    "导航说明 task=%s point=%s attempt=%s：当前=%s；阶段=%s；%s；"
+                    "恢复=%s %s；结果=%s；%s%s",
+                    result.get("task_id"), result.get("task_point_name"),
+                    result.get("attempt_id"), nav_state.get("state"),
+                    (nav_state.get("navigation") or {}).get("phase"),
+                    departure.get("summary") or "本次离桩结果尚无记录",
+                    recovery.get("state"), recovery.get("reason") or "",
+                    result.get("status"), result.get("failure_summary") or
+                    ('此前动作异常：' + motion_failure['summary'] if motion_failure.get("summary")
+                     else result.get("reason") or ""),
+                    ('；' + charge_note) if charge_note else '')
                 logger.info("📊 机器人状态摘要：%s", json.dumps(summary, ensure_ascii=False))
             return nav_state
         else:

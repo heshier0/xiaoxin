@@ -12,6 +12,7 @@ from rclpy.utilities import remove_ros_args
 from slam_control.site_paths import default_map_prefix
 
 from robot_server.http_server import NavigationServer
+from robot_server.navigation_process import NavigationProcess
 from robot_server.slam_process_manager import SlamProcessManager
 
 
@@ -71,9 +72,15 @@ def main():
     server._executor_failure_callback = (
         lambda: os.kill(os.getpid(), signal.SIGTERM))
     server.set_nav_handle(navigation_manager)
+    core = NavigationProcess() if os.environ.get('ROBOT_MANAGED_NAV_CORE') == 'true' else None
+    server.navigation_core = core
     try:
+        if core is not None:
+            core.start()
         server.start(use_thread=False)
     finally:
+        if core is not None:
+            core.close()
         server._bag_recorder.close()
         navigation_manager.carto.stop()
         server.shutdown()

@@ -26,6 +26,7 @@ from geometry_msgs.msg import Point
 from geometry_msgs.msg import PoseStamped
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
+from lifecycle_msgs.msg import State
 from nav2_msgs.action import AssistedTeleop, BackUp, Spin
 from nav2_msgs.action import ComputePathThroughPoses, ComputePathToPose
 from nav2_msgs.action import FollowPath, FollowWaypoints, NavigateThroughPoses, NavigateToPose
@@ -94,6 +95,7 @@ class BasicNavigator(Node):
         self.get_costmap_global_srv = self.create_client(GetCostmap, 'global_costmap/get_costmap')
         self.get_costmap_local_srv = self.create_client(GetCostmap, 'local_costmap/get_costmap')
 
+        self._collision_state_client = self.create_client(GetState, '/collision_monitor/get_state')
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.goal_pub = self.create_publisher(PoseStamped, '/task_goal', 10)
@@ -402,6 +404,29 @@ class BasicNavigator(Node):
                 if not future.done():
                     self.warn('Timed out waiting for task cancellation response.')
 
+    def forget_stopped_navigation_goals(self):
+        """仅在旧导航核心进程组已退出后丢弃它的动作句柄。"""
+        with self._motion_goal_lock, self._pending_goal_lock:
+            self._pending_goal_responses.clear()
+            self._motion_tasks.clear()
+            self.goal_handle = self.result_future = self.feedback = None
+            self.status = TaskResult.IDLE
+
+    def collision_monitor_active(self):
+        client = self._collision_state_client
+        if not client.service_is_ready():
+            return False
+        try:
+            future = client.call_async(GetState.Request())
+            if not self._wait_for_future(future, timeout_sec=0.3):
+                client.remove_pending_request(future)
+                return False
+            response = future.result()
+        except Exception as error:
+            self.warn(f'查询碰撞监控状态失败：{error}')
+            return False
+        return response is not None and response.current_state.id == State.PRIMARY_STATE_ACTIVE
+
     def isTaskComplete(self):
         """Check if the task request of any type is complete yet."""
         # 响应超时不代表动作不存在；迟到目标必须确认拒绝或终止后才能交接。
@@ -414,15 +439,16 @@ class BasicNavigator(Node):
                 except Exception:
                     return False
                 self._pending_goal_responses.remove(pending)
-        for _, result in getattr(self, '_motion_tasks', {}).values():
+        for _, result in list(getattr(self, '_motion_tasks', {}).values()):
             if not result.done() or result.result() is None:
                 return False
-        if not self.result_future:
+        result = self.result_future
+        if not result:
             # task was cancelled or completed
             return True
-        self._wait_for_future(self.result_future, timeout_sec=0.10)
-        if self.result_future.done() and self.result_future.result():
-            self.status = self.result_future.result().status
+        self._wait_for_future(result, timeout_sec=0.10)
+        if result.done() and result.result():
+            self.status = result.result().status
             if self.status != GoalStatus.STATUS_SUCCEEDED:
                 self.debug(f'Task with failed with status code: {self.status}')
                 return True

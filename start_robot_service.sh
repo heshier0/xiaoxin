@@ -88,7 +88,8 @@ echo "Starting IMU node..."
 launch_ros yesense_std_ros2 yesense_node.launch.py &
 
 echo "Starting rosbridge servers..."
-ros2 run rosbridge_server rosbridge_websocket --port 9091 --ros-args -r __node:=rosbridge_websocket_9091 --disable-external-lib-logs &
+export ROBOT_ROSBRIDGE_PORT="${ROBOT_ROSBRIDGE_PORT:-9091}"
+ros2 run rosbridge_server rosbridge_websocket --port "${ROBOT_ROSBRIDGE_PORT}" --ros-args -r __node:=rosbridge_websocket_9091 --disable-external-lib-logs &
 #ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=9191 &
 
 echo "Starting laser node..."
@@ -116,12 +117,12 @@ echo "Starting robot_servers..."
 pkill -f "/opt/ros/humble/bin/ros2 run robot_server open_server" 2>/dev/null || true
 pkill -f "robot_server/open_server" 2>/dev/null || true
 sleep 0.5
-ros2 run robot_server open_server --ros-args --disable-external-lib-logs &
+ROBOT_MANAGED_NAV_CORE=true ros2 run robot_server open_server --ros-args --disable-external-lib-logs &
 OPEN_SERVER_PID=$!
 sleep 3
 
 echo "Starting navigation..."
-launch_ros slam_control navigation.launch.py &
+launch_ros slam_control navigation.launch.py launch_core:=false &
 
 
 

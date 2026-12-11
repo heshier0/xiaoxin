@@ -71,7 +71,8 @@ sequenceDiagram
 | 字段 | task_service 中的解释 |
 |---|---|
 | `state`、`is_busy`、`nav_task_active` | 当前是否处于导航、对桩、充电或空闲；`is_busy=false` 只表示当前不忙 |
-| `docking_status`、`charge_signal_active` | 当前对桩阶段和实时充电信号；确认正在充电应同时核对充电信号 |
+| `docking_status`、`charge_signal_active` | 当前对桩阶段和最近保存的充电信号值；本次回桩成功还需关联对桩与充电接触证据 |
+| `charge_signal_age_sec` | 最近有效充电事件距今的秒数；尚未收到事件时为空。历史锁存值不能单独证明本次已回桩 |
 | `navigation.phase` | 当前导航执行阶段；`navigation.last_result` 是导航摘要，不是业务任务终态 |
 | `task_result.task_kind`、`status` | 最近一次关联尝试的类型和结果，`NAVIGATION` 为点位，`RETURN_HOME` 为返航 |
 | `task_result.task_point_index`、`task_point_name` | 点位序号和任务请求中的 `pointName`；返航时为空，旧记录可能缺少名称 |
@@ -107,6 +108,9 @@ sequenceDiagram
 | `task_kind` | `NAVIGATION` 或 `RETURN_HOME` |
 | `status` | `RUNNING`、`SUCCEEDED`、`FAILED`、`CANCELED`、`INTERRUPTED` |
 | `reason_code` / `reason` | 终态原因；成功时为 `null` |
+| `departure` | 本次离桩记录：执行中、完成、未完成、拒绝或无需执行；包含中文说明及已采集的里程计位移。无需执行不等于本次实测完成离桩 |
+| `last_motion_failure` / `failure_summary` | 本次此前最近动作异常及终态中文说明，保留实测位移、转角和本次安全采样输出；用于解释现象，不代替失败码或认定硬件根因 |
+| `motion_feedback_warnings` | 本次按 `vx`、`wz` 分别保留最近的持续速度偏差告警，包含输出、实测值、单位、持续时间、反馈年龄和采样时间；task_service 会打印新增或更新的告警 |
 | `started_at` / `finished_at` | Unix 时间戳 |
 | `acknowledged` | task_service 是否已处理并确认这条终态 |
 
@@ -140,6 +144,7 @@ sequenceDiagram
 任务点导航请求携带 `task_id`、`task_point_index`、请求中的 `task_point_name`、`attempt_id` 和 `task_kind=NAVIGATION`。task_service 每 5 秒查询 `/nav_state`，等待与本次 `attempt_id` 相同的终态，最长 600 秒；到达必须以匹配到的 `SUCCEEDED` 为准。
 
 - `SUCCEEDED`：记录点位进度、确认结果，再执行点位动作。云端上报和 ACK 暂时失败不会结束巡检；待处理状态保存在 `/home/user/navigation_dispatch.sqlite3`。
+- 周期抓拍用于记录整轮导航，短暂停车、数据等待、避障恢复、跳至下一点和原任务内的返航继续抓拍。返航恢复确认失败、匹配本次尝试且已确认停稳后可提前停拍，本轮调度正式收尾时停止其余周期抓拍。点位动作仍由该点的 `SUCCEEDED` 触发。
 - 点位没有 `exeAction` 时默认只要求到达 XY；有动作时要求目标朝向。`requireGoalYaw: true/false` 可显式覆盖。
 - `PERSISTENT_OBSTACLE`、`GOAL_UNREACHABLE`：`allowSkip: true` 或未配置时，记录未完成并继续后续点；不补访。`allowSkip: false` 表示提前返航。未完成点不执行动作，成功回桩后任务上报 4。
 - `NAV2_DATA_UNAVAILABLE`、`NAV2_SYSTEM_ERROR`、旧 `RECOVERY_EXHAUSTED`、规划/清图超时及精修暂时失败等先重试当前点。调度器确认旧动作结束，等待 `/nav_state.navigation.continuation.ready` 连续两次为 true 后，使用新 `attempt_id` 重试。同一任务同一点最多尝试三次（含首次）；三次仍失败则记录 `POINT_RETRY_EXHAUSTED`。停止剩余巡检并进入安全返航等待，不把系统故障耗尽次数当作目标无路跳点。每轮健康等待最多 60 秒；取消、急停、低电量返航请求及任务被接管可提前结束等待。未知故障保持保护停车。
@@ -192,10 +197,16 @@ MQTT 另订阅 `{robot_id}_task`、`{robot_id}_voice`、`{robot_id}_log`。任�
 
 ## 日志位置与排查
 
+2026-11-28 日志增强（已随2026-11-30 R18部署）：xiaoxin 日志在关键事件前新增 `导航说明 task=... point=... attempt=...`，直接写明离桩结果、实测运动和失败上下文；原 `NAV_EVENT` JSON 保留。task_service 在原状态摘要前输出同一任务的中文说明，并保留 `departure`、`last_motion_failure` 和 `failure_summary`，按变化或60秒输出。充电事件年龄只用于展示，不改变充电判定或调度策略。历史日志不会补写；11月27日23:46一轮的还原及证据见 `analysis/navigation_status_20261127_2346/README.md`。
+
+2026-11-30 补充速度反馈告警：最终 `/cmd_vel` 有输出、同一分量 `/odom` 实测接近0并持续2秒时，在 xiaoxin 日志以 WARNING 输出中文说明及 `NAV_EVENT motion_feedback_mismatch`。当前日志实现默认：线速度输出绝对值至少0.01m/s、实测不超过0.003m/s；角速度输出绝对值至少0.03rad/s、实测不超过0.01rad/s。里程计接收年龄不超过0.5秒，连续命令间隔不超过0.5秒；反馈缺失、过期、非有限值、输出停止或恢复运动时重新计时。同分量每10秒重复一次，正反向均按绝对值判断。未关联任务的运动也会写机器人日志；活动任务按分量保留告警，task_service 打印新增或更新项，终态仍保留证据。以上均为日志判据，不改变导航、充电、停车、重试和任务失败分类；已随 R18 部署。
+
+R18 部署核验：`xiaoxin-nav-20261130-feedback-logging-r18` 已通过 `colcon build --merge-install` 实体构建和完整安装切换，2800个安装文件核对、无符号链接或egg-link；实际task_service脚本同步重启，HTTP 2333/4333与导航数据链就绪。等待本轮真实返航充电后才切换；重启后尚无新的充电事件（`charge_signal_active=null`），维持原桩位启动保护。部署后被动采集5秒里程计101个样本，位移和最大线/角速度均为0；未主动发起运动验收。记录见 `analysis/navigation_feedback_deploy_20261130/README.md`。
+
 - 电池状态在首次收到数据时及此后每 20 分钟打印一次，包含 SOC、电压、电流、充电状态和采样时间；尚未收到数据时打印提示。原有电压变化日志保留。
 - 充电信号接通/断开、急停按钮按下/解除、前后防撞条触发/恢复按各自状态变化立即打印；重复状态不刷屏，急停和防撞条触发使用 WARNING。
-- task_service 日志：`/home/user/robot_log/tauri_ros_service_YYYYMMDD.log`。每次导航状态查询会写入 `nav_state is {...}`，并分开记录 `current` 与 `latest_task_result`；任务终态 JSON 中包含 `task_id`、`attempt_id`、点位与失败原因。
-- xiaoxin 导航服务日志：systemd journal，以及 `/home/user/ros_log/log_server_*.log`、`log_nav_*.log` 等运行日志。
+- task_service 日志：`/home/user/robot_log/tauri_ros_service_YYYYMMDD.log`。状态摘要按变化或60秒输出，分开记录 `current` 与 `latest_task_result`；任务终态 JSON 中包含 `task_id`、`attempt_id`、点位与失败原因。
+- xiaoxin 导航服务日志：`/home/user/robot_log/xiaoxin_YYYYMMDD.log`，必要时补查 systemd journal。
 - 机器人状态不是固定周期心跳。空闲且没有任务时，日志不会持续刷新状态；有任务查询、启动恢复查询或其他状态请求时才会记录。
 
 排查某次任务时，先按 `task_id`/`attempt_id` 查 task_service 日志，再对照同一时间的 `/nav_state.task_result`、xiaoxin server 日志和云端 `updateTaskState` 返回。`navigation.last_result` 若不带同一 `attempt_id`，不能作为该业务任务的最终结论。

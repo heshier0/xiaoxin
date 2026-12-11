@@ -32,7 +32,7 @@ source /opt/robot-xiaoxin/install/setup.bash
 : "${ROBOT_ROSBRIDGE_PORT:=9091}"
 : "${ROBOT_ROSBRIDGE_PORT_SECONDARY:=9092}"
 : "${ROBOT_LASER_SERIAL_NO:=_143422072589}"
-export ROBOT_XIAOXIN_WS ROBOT_MAP_DIR ROBOT_STATE_DIR ROBOT_LOG_DIR
+export ROBOT_XIAOXIN_WS ROBOT_MAP_DIR ROBOT_STATE_DIR ROBOT_LOG_DIR ROBOT_ROSBRIDGE_PORT
 mkdir -p "${ROBOT_MAP_DIR}" "${ROBOT_STATE_DIR}" "${ROBOT_LOG_DIR}"
 export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
@@ -96,11 +96,11 @@ wait_for_topic_sample /odom 12 || true
 echo 'Starting robot_server...'
 pkill -f '/opt/ros/humble/bin/ros2 run robot_server open_server|robot_server/open_server' 2>/dev/null || true
 sleep 0.5
-ros2 run robot_server open_server --port "${ROBOT_HTTP_PORT}" --ros-args --disable-external-lib-logs &
+ROBOT_MANAGED_NAV_CORE=true ros2 run robot_server open_server --port "${ROBOT_HTTP_PORT}" --ros-args --disable-external-lib-logs &
 OPEN_SERVER_PID=$!
 sleep 3
 echo 'Starting navigation...'
-launch_ros slam_control navigation.launch.py &
+launch_ros slam_control navigation.launch.py launch_core:=false &
 
 if wait "${OPEN_SERVER_PID}"; then
   echo 'open_server exited unexpectedly'

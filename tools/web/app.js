@@ -13,7 +13,15 @@
   };
   let dpr = 1, workspaceDbPromise, workspaceSaveTimer;
 
-  els['robot-host'].value = localStorage.getItem('map-editor-host') || '192.168.42.1';
+  const installedRosPort = document.querySelector('meta[name="robot-rosbridge-port"]')?.content;
+  const hostedByRobot = /^\d+$/.test(installedRosPort || '');
+  if (hostedByRobot) {
+    els['robot-host'].value = location.hostname;
+    els['api-port'].value = location.port || (location.protocol === 'https:' ? '443' : '80');
+    els['ros-port'].value = installedRosPort;
+  } else {
+    els['robot-host'].value = localStorage.getItem('map-editor-host') || '192.168.42.1';
+  }
   const host = () => els['robot-host'].value.trim();
   const apiBase = () => `http://${host()}:${els['api-port'].value.trim() || '2333'}`;
   const rosUrl = () => `ws://${host()}:${els['ros-port'].value.trim() || '9091'}`;
@@ -54,9 +62,9 @@
     for (let i = 0; i < state.raster.length; i++) { const p = i * 4; const g = state.raster[i]; image.data[p] = image.data[p + 1] = image.data[p + 2] = g; image.data[p + 3] = 255; }
     baseCtx.putImageData(image, 0, 0);
   }
-  function setRaster(width, height, raster, fit = true) {
+  function setRaster(width, height, raster, fitView = true) {
     if (!width || !height || raster.length !== width * height) throw new Error('无效的地图图像');
-    state.width = width; state.height = height; state.raster = raster; syncBase(); if (fit) fit(); render();
+    state.width = width; state.height = height; state.raster = raster; syncBase(); if (fitView) fit(); render();
   }
   function fit() {
     if (!state.raster) return;
@@ -168,7 +176,7 @@
   async function robotApi(path, payload) { try { const response = await fetch(`${apiBase()}${path}`, { method: payload === undefined ? 'GET' : 'POST', headers: payload === undefined ? {} : { 'Content-Type': 'application/json' }, body: payload === undefined ? undefined : JSON.stringify(payload) }); const result = await response.json().catch(() => ({})); if (!response.ok || result.error) throw new Error(result.error || `HTTP ${response.status}`); setStatus(`${path}：${result.status || '成功'}`); return result; } catch (error) { setStatus(`${path} 失败：${error.message}`); throw error; } }
   function sendRos(message) { if (state.socket?.readyState === WebSocket.OPEN) state.socket.send(JSON.stringify(message)); }
   function subscribe(topic) { if (state.topic !== topic) sendRos({ op: 'unsubscribe', topic: state.topic }); state.topic = topic; sendRos({ op: 'subscribe', topic, type: 'nav_msgs/OccupancyGrid', throttle_rate: 1000, queue_length: 1, fragment_size: 100000000 }); }
-  function connectRos() { localStorage.setItem('map-editor-host', host()); globalThis.sessionStorage?.setItem('map-editor-connected', '1'); state.socket?.close(); els['connection-status'].textContent = `连接 ${rosUrl()}…`; const socket = state.socket = new WebSocket(rosUrl()); socket.onopen = () => { els['connection-status'].textContent = '实时地图已连接'; sendRos({ op: 'advertise', topic: '/cmd_vel', type: 'geometry_msgs/Twist' }); subscribe(state.topic); sendRos({ op: 'subscribe', topic: '/battery_state', type: 'sensor_msgs/BatteryState', throttle_rate: 1000, queue_length: 1 }); }; socket.onerror = () => { els['connection-status'].textContent = '实时地图连接失败'; }; socket.onclose = () => { if (state.socket === socket) els['connection-status'].textContent = '实时地图已断开'; }; socket.onmessage = (event) => { try { const message = JSON.parse(event.data); if (message.op === 'fragment') { const id = message.id; const parts = state.fragments.get(id) || Array(message.total); parts[message.num] = message.data; state.fragments.set(id, parts); if (parts.every(Boolean)) { state.fragments.delete(id); handleRos(JSON.parse(parts.join(''))); } } else handleRos(message); } catch (_) { /* 忽略格式错误的 rosbridge 消息。 */ } }; }
+  function connectRos() { localStorage.setItem('map-editor-host', host()); globalThis.sessionStorage?.setItem('map-editor-connected', '1'); state.socket?.close(); els['connection-status'].textContent = `连接 ${rosUrl()}…`; const socket = state.socket = new WebSocket(rosUrl()); socket.onopen = () => { els['connection-status'].textContent = '实时地图已连接'; sendRos({ op: 'advertise', topic: '/cmd_vel', type: 'geometry_msgs/Twist' }); subscribe(state.topic); sendRos({ op: 'subscribe', topic: '/battery_state', type: 'sensor_msgs/BatteryState', throttle_rate: 1000, queue_length: 1 }); }; socket.onerror = () => { els['connection-status'].textContent = '实时地图连接失败'; }; socket.onclose = () => { if (state.socket === socket) els['connection-status'].textContent = '实时地图已断开'; }; socket.onmessage = (event) => { try { const message = JSON.parse(event.data); if (message.op === 'fragment') { const id = message.id; const parts = state.fragments.get(id) || Array(message.total).fill(''); parts[message.num] = message.data; state.fragments.set(id, parts); if (parts.every(Boolean)) { state.fragments.delete(id); handleRos(JSON.parse(parts.join(''))); } } else handleRos(message); } catch (_) { /* 忽略格式错误的 rosbridge 消息。 */ } }; }
   function handleRos(message) { if (message.op !== 'publish' || !message.msg) return; if (message.topic === '/battery_state') return applyBattery(message.msg); if (message.topic !== state.topic) return; const { info, data } = message.msg; if (!info || !Array.isArray(data) || !info.width || !info.height) return; state.resolution = finite(info.resolution, .05); const pos = info.origin?.position || {}; state.origin = [finite(pos.x), finite(pos.y), finite(pos.z)]; const raster = new Uint8ClampedArray(info.width * info.height); for (let y = 0; y < info.height; y++) for (let x = 0; x < info.width; x++) { const occupied = data[y * info.width + x]; raster[(info.height - 1 - y) * info.width + x] = occupied === -1 ? 128 : occupied === 0 ? 255 : Math.max(0, Math.round(255 * (100 - occupied) / 100)); } setRaster(info.width, info.height, raster, !state.raster); setStatus(`实时 ${state.topic}：${info.width} × ${info.height}`); }
   let scanPolling = false;
   async function pollLaser() { if (scanPolling || !host()) return; scanPolling = true; try { const response = await fetch(`${apiBase()}/current_scan`, {cache: 'no-store'}); if (!response.ok) throw new Error(`HTTP ${response.status}`); state.laserPoints = scanToMap(await response.json(), state.robotPose); els['laser-status'].textContent = state.robotPose ? `激光: ${state.laserPoints.length} 点` : '激光: 等待机器人位姿'; render(); } catch (error) { state.laserPoints = []; els['laser-status'].textContent = `激光: ${error.message}`; render(); } finally { scanPolling = false; } }
@@ -198,5 +206,5 @@
 
   // ponytail: browser self-test only covers portable PGM parsing; add integration tests only with a stable robot simulator.
   if (new URLSearchParams(location.search).has('self-test')) { const p2 = parsePgm(new TextEncoder().encode('P2\n2 1\n255\n0 255\n')); const header = new TextEncoder().encode('P5\n2 1\n255\n'), p5 = parsePgm(Uint8Array.from([...header, 10, 255])), scan = scanToMap({age: 0, angle_min: 0, angle_increment: 0, ranges: [null, 1]}, {x: 0, y: 0, theta: 0}), depth = formatDepthStatus({state: 'ready', status_age: .5}), battery = formatBattery({percentage: 42, voltage: 25.6}); if (!(p2.width === 2 && p2.data[0] === 0 && p2.data[1] === 255 && p5.data[0] === 10 && p5.data[1] === 255 && scan.length === 1 && Math.abs(scan[0].x - 1.29374) < 1e-6 && depth.text === 'Depth: Ready (0.5s)' && battery.text === '电量: 42% · 25.60V')) throw new Error('web editor self-test failed'); setStatus('PGM、激光、Depth 与电量自检通过'); }
-  setInterval(pollRobot, 1000); setInterval(pollLaser, 200); (async () => { resize(); await restoreWorkspace(); if (globalThis.sessionStorage?.getItem('map-editor-connected') === '1') connectRos(); })();
+  setInterval(pollRobot, 1000); setInterval(pollLaser, 200); (async () => { resize(); await restoreWorkspace(); if (hostedByRobot || globalThis.sessionStorage?.getItem('map-editor-connected') === '1') connectRos(); })();
 })();

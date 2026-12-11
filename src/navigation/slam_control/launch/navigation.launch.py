@@ -342,15 +342,16 @@ def generate_launch_description():
     ld.add_action(declare_auto_docking_cpu_affinity_cmd)
     ld.add_action(declare_sim_cmd)
 
-    ld.add_action(auto_docking_node)
-    ld.add_action(aruco_detector_node)
-    ld.add_action(velocity_command_mux_node)
-    ld.add_action(simple_odom_node)
-    ld.add_action(collision_monitor_node)
-    ld.add_action(safety_lifecycle_node)
-    ld.add_action(rotation_safety_filter_node)
-
-    ld.add_action(load_nav2_container)
-    ld.add_action(load_composable_nodes)
+    ld.add_action(DeclareLaunchArgument('launch_core', default_value='true'))
+    ld.add_action(DeclareLaunchArgument('launch_peripherals', default_value='true'))
+    # 重启导航核心期间保持速度仲裁和最终安全出口在线。
+    ld.add_action(GroupAction(
+        condition=IfCondition(LaunchConfiguration('launch_peripherals')), scoped=False,
+        actions=[auto_docking_node, aruco_detector_node, velocity_command_mux_node,
+                 simple_odom_node, rotation_safety_filter_node]))
+    ld.add_action(GroupAction(
+        condition=IfCondition(LaunchConfiguration('launch_core')), scoped=False,
+        actions=[collision_monitor_node, safety_lifecycle_node,
+                 load_nav2_container, load_composable_nodes]))
 
     return ld
