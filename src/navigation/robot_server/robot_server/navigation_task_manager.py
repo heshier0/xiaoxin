@@ -52,6 +52,10 @@ INCREMENTAL_EXIT_MAX_STEPS = 6
 SIDE_PROBE_LIMIT = math.pi / 2
 SIDE_PROBE_STEP = 0.18
 SIDE_PROBE_SPEED = 0.16
+STOP_CHECK_SEC = 2.0
+TURN_PRE_STOP_SEC = 4.0
+DOCK_CORRECTION_MAX_RAD = 0.35
+DOCK_CORRECTION_SEC = 5.0
 
 
 def navigation_stall_elapsed(baseline_pose, baseline_time, pose, now):
@@ -134,6 +138,19 @@ def is_near_docked_pose(current_pose, home_pose, max_distance, max_yaw_error):
         math.hypot(current_x - home_x, current_y - home_y) <= float(max_distance) and
         yaw_error <= float(max_yaw_error)
     )
+
+
+class MotionFeedbackError(TimeoutError):
+    """运动交接或转向时无法确认底盘反馈，必须退出当前动作。"""
+
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code = code
+
+
+def stationary_twist(twist):
+    vx, vy, wz = twist
+    return abs(vx) <= 0.02 and abs(vy) <= 0.02 and abs(wz) <= 0.05
 
 
 class NavigationTaskManager:
@@ -678,6 +695,8 @@ class NavigationTaskManager:
                                 server.single_final_yaw_tolerance)
                             nav_result = (self.TaskResult.CANCELED if finalize_result == self.TaskResult.CANCELED
                                           else self.TaskResult.FAILED)
+                except MotionFeedbackError:
+                    raise
                 except Exception as e:
                     logger.warning("Post-success distance validation failed: %s", e)
                     self._set_navigation_failure('FINALIZE_ERROR', str(e))
@@ -746,6 +765,12 @@ class NavigationTaskManager:
                 logger.error("Navigation failed; returning to IDLE because robot is stopped.")
                 server._set_state(self.RobotState.IDLE)
                 return
+        except MotionFeedbackError as error:
+            if self._recovery_canceled():
+                nav_result = self.TaskResult.CANCELED
+            else:
+                nav_result = self.TaskResult.FAILED
+                self._set_navigation_failure(error.code, str(error))
         except PoseUnavailableError as error:
             self._set_navigation_failure('NAV2_DATA_UNAVAILABLE', str(error))
             self._cancel_queue_nav_and_wait('pose_unavailable', timeout_sec=3.0)
@@ -797,6 +822,13 @@ class NavigationTaskManager:
             result = self._complete_go_home_docking(pose, deadline=deadline)
             if result != self.TaskResult.SUCCEEDED and result != self.TaskResult.CANCELED:
                 server._set_state(self.RobotState.IDLE)
+        except MotionFeedbackError as error:
+            if self._recovery_canceled():
+                result = self.TaskResult.CANCELED
+            else:
+                result = self.TaskResult.FAILED
+                self._go_home_failure = (error.code, str(error))
+                self._set_navigation_failure(error.code, str(error))
         except PoseUnavailableError as error:
             self._go_home_failure = ('NAV2_DATA_UNAVAILABLE', str(error))
             self._cancel_queue_nav_and_wait('home_pose_unavailable', timeout_sec=3.0)
@@ -1025,6 +1057,8 @@ class NavigationTaskManager:
             return {'ready': False, 'reason': 'emergency_stop_requires_reset'}
         if not self.request_allowed() or self._recovery_canceled():
             return {'ready': False, 'reason': 'previous_task_active'}
+        if self.server._pose_navigation_locked():
+            return {'ready': False, 'reason': 'localization_not_trusted'}
         docking = getattr(self.server, 'docking_client', None)
         if docking is not None and not docking.can_yield_motion():
             return {'ready': False, 'reason': 'docking_active_or_status_stale'}
@@ -1037,11 +1071,7 @@ class NavigationTaskManager:
             return {'ready': False, 'reason': reason}
         if not self._navigation_core_ready(self._navigation_core_restarted_at):
             return {'ready': False, 'reason': 'navigation_core_recovering'}
-        odom = self.server._latest_odom
-        velocity = odom.twist.twist
-        values = (velocity.linear.x, velocity.linear.y, velocity.angular.z)
-        if (not all(math.isfinite(value) for value in values) or
-                abs(values[0]) > 0.02 or abs(values[1]) > 0.02 or abs(values[2]) > 0.05):
+        if self._stop_sample(time.monotonic()) is None:
             return {'ready': False, 'reason': 'odometry_not_stationary'}
         return {'ready': True, 'reason': ''}
 
@@ -1272,7 +1302,7 @@ class NavigationTaskManager:
             aligned = self._direct_align_yaw(
                 target, 0.03, min(6.0, max(0.0, deadline - time.monotonic() - 2.0)),
                 0.08, SIDE_PROBE_SPEED, f'Recovery {label} probe', use_odom=True,
-                rotation_direction=math.copysign(1.0, step), stop_on_motion_block=True)
+                rotation_direction=math.copysign(1.0, step), stop_on_motion_block=True, hard_deadline=deadline)
             self._stop_direct_cmd()
             if not self._wait_retrace_stop(min(deadline, time.monotonic() + 1.5)):
                 self._recovery_event(1, 'probe_blocked', 'probe_did_not_stop')
@@ -1497,7 +1527,7 @@ class NavigationTaskManager:
             aligned = self._direct_align_yaw(
                 self.server._normalize_angle(anchor[2] + delta), 0.06,
                 min(12.0, deadline - time.monotonic() - 3.0),
-                0.08, 0.20, 'Recovery path heading', use_odom=True, stop_on_motion_block=True)
+                0.08, 0.20, 'Recovery path heading', use_odom=True, stop_on_motion_block=True, hard_deadline=deadline)
         finally:
             self._stop_direct_cmd()
         actual = self.server._get_latest_odom_pose(max_age=0.35)
@@ -1654,22 +1684,77 @@ class NavigationTaskManager:
         with self.navigator.operation_budget(deadline, self._recovery_canceled):
             return self._run_navigation_recovery(x, y, theta, result, cause, deadline, behavior_tree)
 
+    def _stop_sample(self, now, *, observe_window=False):
+        # 轮速非零或底盘报错时禁止放行。只有双轮反馈完整时才允许小幅纵向滤波残差。
+        sample = self.server._odom_sample(max_age=0.35)
+        if sample is None:
+            return None
+        pose, twist, stamp = sample
+        if stamp <= 0 or not all(math.isfinite(v) for v in pose + twist):
+            return None
+        foot = self.server._foot_state_snapshot(now)
+        if any(w['speed_rpm'] != 0 or w['error_code'] != 0
+               for w in foot.get('wheels', {}).values()):
+            return None
+        if foot['status'] != 'fresh':
+            return (pose, stamp, None, None) if stationary_twist(twist) else None
+        wheels = foot['wheels']
+        vx, vy, wz = twist
+        if not stationary_twist(twist) and not (
+                observe_window and abs(vx) <= 0.04 and stationary_twist((0.0, vy, wz))):
+            return None
+        positions = tuple(wheels[name]['position_mm'] for name in ('left_wheel', 'right_wheel'))
+        return pose, stamp, foot['stamp_ns'], positions
+
     def _wait_retrace_stop(self, deadline):
-        """交接前用新鲜里程计确认车体已经停稳。"""
-        previous, stable_since = None, time.monotonic()
-        while time.monotonic() < deadline:
+        # 观察窗内要求源时间推进、轮位不变和位姿稳定，重复帧不能累计成停稳。
+        anchor = previous = None
+        while time.monotonic() < deadline and not self._recovery_canceled():
             self._publish_direct_cmd()
-            pose = self.server._get_latest_odom_pose(max_age=0.35)
-            if pose is None:
-                return False
             now = time.monotonic()
-            if (previous is None or math.hypot(pose[0] - previous[0], pose[1] - previous[1]) > 0.003 or
-                    abs(self.server._normalize_angle(pose[2] - previous[2])) > 0.01):
-                previous, stable_since = pose, now
-            elif now - stable_since >= 0.3:
-                return True
+            sample = self._stop_sample(now, observe_window=True)
+            if sample is None:
+                anchor = previous = None
+            else:
+                pose, stamp, wheel_stamp, positions = sample
+                if (anchor is None or positions != anchor[3] or stamp < previous[1] or
+                        (wheel_stamp is not None and wheel_stamp < previous[2]) or
+                        math.hypot(pose[0] - anchor[0][0], pose[1] - anchor[0][1]) > 0.003 or
+                        abs(self.server._normalize_angle(pose[2] - anchor[0][2])) > 0.01):
+                    anchor, stable_since = sample, now
+                elif (now - stable_since >= 0.3 and stamp - anchor[1] >= 300_000_000 and
+                      (wheel_stamp is None or wheel_stamp - anchor[2] >= 300_000_000)):
+                    return True
+                previous = sample
             time.sleep(0.05)
         return False
+
+    def _motion_feedback_failure(self, code, reason):
+        self._stop_direct_cmd()
+        foot, _ = self.server._foot_state_evidence(time.monotonic())
+        self._log_event('motion_feedback_failure', reason_code=code, reason=reason,
+                        motion=self._motion_evidence(), foot_state=foot)
+        raise MotionFeedbackError(code, reason)
+
+    def _require_stopped(self, deadline, stage, timeout=STOP_CHECK_SEC):
+        if self._wait_retrace_stop(min(deadline, time.monotonic() + timeout)):
+            return True
+        if self._recovery_canceled():
+            self._stop_direct_cmd()
+            return False
+        self._motion_feedback_failure('STOP_NOT_CONFIRMED', f'{stage}未确认停稳')
+
+    def _rotation_pose(self, origin):
+        pose = self.server._get_latest_odom_pose(max_age=0.35)
+        if pose is None or not all(math.isfinite(v) for v in pose):
+            self._motion_feedback_failure('NAV2_DATA_UNAVAILABLE', '原地转向里程计过期或无效')
+        if origin is not None:
+            distance = math.hypot(pose[0] - origin[0], pose[1] - origin[1])
+            # 与左右探寻的意外平移上限一致，地图修正不参与判断。
+            if distance > 0.03:
+                self._motion_feedback_failure(
+                    'UNEXPECTED_TRANSLATION', f'原地转向期间里程计平移 {distance:.3f} 米')
+        return pose
 
     def _recovery_incremental_exit(self, x, y, theta, deadline, final_heading=False):
         """用有限短转、短进改变受阻姿态，每一步都重新扫描并验证真实位移。"""
@@ -1731,7 +1816,7 @@ class NavigationTaskManager:
             if turn and not self._direct_align_yaw(
                     self.server._normalize_angle(anchor[2] + turn), .04,
                     min(5.0, work_deadline - time.monotonic() - 2.0), .06, .16,
-                    'Incremental exit turn', use_odom=True, stop_on_motion_block=True):
+                    'Incremental exit turn', use_odom=True, stop_on_motion_block=True, hard_deadline=work_deadline):
                 return False
             self._stop_direct_cmd()
             if not self._wait_retrace_stop(min(work_deadline, time.monotonic() + 1.5)):
@@ -1798,8 +1883,8 @@ class NavigationTaskManager:
         if not self._cancel_queue_nav_and_wait('backup_handoff', timeout_sec=3.0):
             raise TimeoutError('Previous action did not stop before backup')
         self._stop_direct_cmd()
-        if not self._wait_retrace_stop(min(deadline, time.monotonic() + 2.0)):
-            raise TimeoutError('Previous motion did not stop before backup')
+        if not self._require_stopped(deadline, '后退前'):
+            return False
         origin = self.server._get_latest_odom_pose(max_age=.35)
         if origin is None:
             return False
@@ -1835,8 +1920,9 @@ class NavigationTaskManager:
                 return False
         finally:
             self._stop_direct_cmd()
-            if not self._wait_retrace_stop(min(deadline, time.monotonic() + 2.0)):
-                raise TimeoutError('Backup did not stop before search')
+            stopped = self._require_stopped(deadline, '后退结束后')
+        if not stopped:
+            return False
         final_pose = self.server._get_latest_odom_pose(max_age=.35)
         moved = retrace_progress((origin, MAX_BACKUP_DISTANCE), final_pose) if final_pose is not None else None
         if (self._recovery_canceled() or moved is None or
@@ -1852,7 +1938,7 @@ class NavigationTaskManager:
                 or getattr(self.server, '_docking_collision_bypass_active', False)):
             return None
         self._velocity_owner = 'idle'
-        if not self._wait_retrace_stop(min(deadline, time.monotonic() + 2.0)) or self._recovery_canceled():
+        if not self._wait_retrace_stop(min(deadline, time.monotonic() + STOP_CHECK_SEC)) or self._recovery_canceled():
             return None
         self._navigation_core_restart_attempted = True
         self._recovery_event(0, 'restarting_navigation_core', 'NAV2_CANCEL_TIMEOUT')
@@ -2054,6 +2140,8 @@ class NavigationTaskManager:
             if result == self.TaskResult.SUCCEEDED:
                 self._recovery_event(blocked_attempts, 'recovered', 'navigation_succeeded')
                 return result
+        except MotionFeedbackError:
+            raise
         except TimeoutError as error:
             if self._navigation_failure is None:
                 self._set_navigation_failure('NAV2_DATA_UNAVAILABLE', str(error))
@@ -2148,9 +2236,6 @@ class NavigationTaskManager:
         optionally use this event as an absolute landmark, but failure is
         deliberately non-fatal because physical charging has already succeeded.
         """
-        keeper = getattr(self.server, '_set_docking_pose_restore', None)
-        if callable(keeper):
-            keeper(False)
         hook = getattr(self.server, '_on_docking_charge_confirmed', None)
         if not callable(hook):
             return
@@ -2168,6 +2253,7 @@ class NavigationTaskManager:
         # 两个入口共用本轮预算；独立返航传入离桩前建立的期限。
         self._home_task_deadline = deadline if deadline is not None else time.monotonic() + DEFAULT_RETURN_HOME_DURATION_SEC
         self._reverse_anchor_taken = False
+        self._reverse_slip_confirmed = False
         self._reverse_slip_watch = None
         self._go_home_failure = None
         self._navigation_failure = None
@@ -2184,6 +2270,11 @@ class NavigationTaskManager:
                         "RETURN_HOME_NAVIGATION_FAILED",
                         "Robot did not reach the docking approach pose.")
                 return nav_result
+            if self._recovery_canceled():
+                return self.TaskResult.CANCELED
+            if server._pose_navigation_locked():
+                self._go_home_failure = ('localization_not_trusted', 'Docking requires trusted localization.')
+                return self.TaskResult.FAILED
             if not server.docking_client:
                 logger.error("Docking client is unavailable after go-home navigation.")
                 self._go_home_failure = (
@@ -2233,13 +2324,6 @@ class NavigationTaskManager:
                 if docking_status in active_states:
                     docking_started = True
                     last_docking_status = docking_status
-                    if docking_status in {
-                            "SEARCH_ARUCO", "VISUAL_APPROACH",
-                            "ODOM_APPROACH", "TURN_TO_DOCK"}:
-                        remember = getattr(
-                            server, '_refresh_docking_pose_snapshot', None)
-                        if callable(remember):
-                            remember()
                 if docking_status in {"BACK_IN_CONTACT", "CONTACT_CREEP"}:
                     if not self._reverse_anchor_taken:
                         capture = getattr(
@@ -2259,6 +2343,9 @@ class NavigationTaskManager:
                             'Reverse stopped because wheel odometry advanced while the body pose did not.')
                         return self.TaskResult.FAILED
                 else:
+                    if self._reverse_anchor_taken and docking_status in active_states and local_frame_held:
+                        # 重新前移找码后，上次倒车起点不再适用于本轮。
+                        server._begin_docking_localization()
                     self._reverse_anchor_taken = False
                     self._reverse_slip_watch = None
                 contact_since = getattr(server, '_charge_contact_since', None)
@@ -2307,10 +2394,6 @@ class NavigationTaskManager:
                                     "DOCK_LASER_FALLBACK_FAILED",
                                     "ArUco search and measured laser docking fallback both failed.")
                         else:
-                            # 只找标失败，尚未倒车；保留当前 AMCL 供上层重新接近。
-                            keeper = getattr(server, '_set_docking_pose_restore', None)
-                            if callable(keeper):
-                                keeper(False)
                             self._go_home_failure = (
                                 "DOCK_ARUCO_SEARCH_TIMEOUT",
                                 "Charging dock marker was not found before the search timeout.")
@@ -2335,7 +2418,7 @@ class NavigationTaskManager:
                         self._go_home_failure = ('DOCKING_CANCEL_FAILED', 'Docking controller did not stop.')
                 self._stop_direct_cmd()
                 if local_frame_held:
-                    server._end_docking_localization()
+                    server._end_docking_localization(reverse_slip=self._reverse_slip_confirmed)
             finally:
                 try:
                     server._set_docking_collision_bypass(False, "go_home_finished")
@@ -2630,7 +2713,7 @@ class NavigationTaskManager:
                         max(0.0, deadline - time.monotonic() - 1.0)),
                     min_speed, max_speed, 'Final heading recovery', gain=gain,
                     use_odom=True, rotation_direction=math.copysign(1.0, turn),
-                    stop_on_motion_block=True)
+                    stop_on_motion_block=True, hard_deadline=deadline)
                 actual = self.server._get_latest_odom_pose(max_age=0.35)
                 if (aligned and actual is not None and not self._recovery_canceled() and
                         self._recovery_health(motion=True)[0] and
@@ -2819,7 +2902,7 @@ class NavigationTaskManager:
                     self.server.single_final_align_min_speed,
                     self.server.single_final_align_max_speed,
                     "Single goal slow yaw",
-                    gain=self.server.single_final_direct_yaw_gain, stop_on_motion_block=True)
+                    gain=self.server.single_final_direct_yaw_gain, stop_on_motion_block=True, hard_deadline=deadline)
                 if not aligned and getattr(self, '_direct_alignment_blocked', None):
                     heading_recoveries += 1
                     if not self._final_heading_blocked(
@@ -3078,6 +3161,7 @@ class NavigationTaskManager:
     def _direct_align_yaw(
         self, target_theta, yaw_tolerance, timeout_sec, min_speed, max_speed, label,
         gain=0.8, use_odom=False, rotation_direction=0.0, stop_on_motion_block=False,
+        hard_deadline=math.inf, dock_turn=False,
     ):
         return self._run_logged_motion(
             'yaw_alignment', {'label': label, 'target_yaw': target_theta,
@@ -3085,7 +3169,7 @@ class NavigationTaskManager:
                               'source': 'odom' if use_odom else 'map'},
             lambda: self._direct_align_yaw_impl(
                 target_theta, yaw_tolerance, timeout_sec, min_speed, max_speed, label,
-                gain, use_odom, rotation_direction, stop_on_motion_block))
+                gain, use_odom, rotation_direction, stop_on_motion_block, hard_deadline, dock_turn))
 
     def _direct_align_yaw_impl(
         self,
@@ -3099,30 +3183,22 @@ class NavigationTaskManager:
         use_odom=False,
         rotation_direction=0.0,
         stop_on_motion_block=False,
+        hard_deadline=math.inf,
+        dock_turn=False,
     ):
-        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        hard_deadline = min(hard_deadline, self._home_task_deadline)
         started_at = time.monotonic()
         blocked_since = None
         self._direct_alignment_blocked = None
-        last_yaw_error = None
+        if timeout_sec <= 0 or started_at >= hard_deadline:
+            self._stop_direct_cmd()
+            return False
 
-        # Close-range steering used to require 3 consecutive samples inside the
-        # exact threshold.  Near the threshold, encoder/IMU quantisation plus
-        # motor dead-band made the controller dither between e.g. 0.048 and
-        # 0.052 rad forever even though the physical heading was already good.
-        #
-        # Use a Schmitt-trigger style settle window instead:
-        #   * enter "aligned" at yaw_tolerance,
-        #   * command zero while inside a slightly wider release band,
-        #   * accept after a short dwell at rest,
-        #   * resume rotation only if the error leaves the release band.
-        #
-        # This prevents a diagnostic/verification rule from blocking the actual
-        # docking motion while still rejecting a genuinely bad heading.
+        # 进入容差后立即停车，再用稳定窗口内的实测朝向复核。
         enter_tolerance = max(0.001, float(yaw_tolerance))
         release_tolerance = enter_tolerance + max(0.02, enter_tolerance * 0.5)
-        settle_sec = 0.25
-        aligned_since = None
+        correction_start_yaw = None
+        restore_docking_channel = False
 
         logger.warning(
             "%s direct yaw alignment started: target=%.3f rad tol=%.3f rad "
@@ -3138,18 +3214,29 @@ class NavigationTaskManager:
             if not self._wait_direct_alignment_pose_health(
                     label, timeout_sec=min(float(getattr(
                         self.server, 'final_alignment_health_timeout_sec', 4.0)),
-                        max(0.0, deadline - time.monotonic()))):
+                        max(0.0, hard_deadline - time.monotonic()))):
                 self._stop_direct_cmd()
                 return False
             next_health_check = time.monotonic()
         else:
             next_health_check = None
 
-        while time.monotonic() < deadline:
+        if not self._require_stopped(hard_deadline, '原地转向前', TURN_PRE_STOP_SEC):
+            return False
+        origin = self._rotation_pose(None)
+        # 转向计时从停稳后开始，留出结束时的停稳时间，不能突破外层期限。
+        turn_limit = hard_deadline - STOP_CHECK_SEC
+        deadline = min(turn_limit, time.monotonic() + float(timeout_sec))
+        initial_error = None
+        while True:
             if self._recovery_canceled():
                 self._stop_direct_cmd()
                 return False
 
+            pose = self._rotation_pose(origin)
+            if dock_turn and self.server._pose_navigation_locked():
+                self._stop_direct_cmd()
+                return False
             if stop_on_motion_block and not getattr(self.server, '_docking_collision_bypass_active', False):
                 now = time.monotonic()
                 with self.server._scan_lock:
@@ -3180,47 +3267,83 @@ class NavigationTaskManager:
                     logger.warning(
                         "%s yaw alignment paused for localization health: %s",
                         label, pose_reason)
-                    if not self._wait_direct_alignment_pose_health(label):
+                    if not self._wait_direct_alignment_pose_health(
+                            label, timeout_sec=min(self.server.final_alignment_health_timeout_sec,
+                                                   max(0.0, deadline - time.monotonic()))):
+                        return False
+                    pose = self._rotation_pose(origin)
+                    if time.monotonic() >= deadline or self._recovery_canceled():
                         return False
                 next_health_check = time.monotonic() + 0.30
 
             if use_odom:
-                pose = self.server._get_latest_odom_pose(max_age=0.5)
-                if pose is None or len(pose) < 3:
-                    self._stop_direct_cmd()
-                    logger.error("%s yaw alignment lost fresh odometry", label)
-                    return False
                 current_theta = float(pose[2])
             else:
                 _, _, current_theta = self.navigator.getCurrentPose()
 
             yaw_delta = self.server._normalize_angle(target_theta - current_theta)
             last_yaw_error = abs(yaw_delta)
-            now_mono = time.monotonic()
-
-            if aligned_since is not None:
-                if last_yaw_error <= release_tolerance:
-                    self._publish_direct_cmd()
-                    if now_mono - aligned_since >= settle_sec:
-                        self._stop_direct_cmd()
-                        logger.info(
-                            "%s direct yaw alignment verified at rest: "
-                            "error=%.3f rad (tol=%.3f, release=%.3f)",
-                            label,
-                            last_yaw_error,
-                            enter_tolerance,
-                            release_tolerance)
-                        return True
-                    time.sleep(0.1)
+            if initial_error is None:
+                initial_error = last_yaw_error
+            if not math.isfinite(last_yaw_error):
+                self._motion_feedback_failure('NAV2_DATA_UNAVAILABLE', '转向航向无效')
+            if correction_start_yaw is not None and last_yaw_error > DOCK_CORRECTION_MAX_RAD:
+                self._stop_direct_cmd()
+                return False
+            if last_yaw_error <= enter_tolerance or time.monotonic() >= deadline:
+                if not self._require_stopped(hard_deadline, '原地转向结束后'):
+                    return False
+                final_pose = self._rotation_pose(origin)
+                heading = final_pose[2] if use_odom else self.navigator.getCurrentPose()[2]
+                residual = self.server._normalize_angle(target_theta - heading)
+                if (self._recovery_canceled() or time.monotonic() >= hard_deadline or
+                        (dock_turn and self.server._pose_navigation_locked())):
+                    return False
+                # 仅已进入容差的动作享有回差，超时后须满足原始精度。
+                tolerance = release_tolerance if last_yaw_error <= enter_tolerance else enter_tolerance
+                start_yaw = origin[2] if correction_start_yaw is None else correction_start_yaw
+                turned = abs(self.server._normalize_angle(final_pose[2] - start_yaw))
+                if initial_error > tolerance + 0.05 and turned < 0.05:
+                    logger.warning('%s 里程计未确认实际转动', label)
+                    return False
+                if abs(residual) <= tolerance:
+                    if restore_docking_channel:
+                        self.server._set_docking_collision_bypass(True, 'dock_correction_complete')
+                    logger.info('%s 停稳后角度复核通过，剩余 %.3f rad', label, residual)
+                    return True
+                if time.monotonic() < deadline:
                     continue
-                aligned_since = None
-
-            if last_yaw_error <= enter_tolerance:
-                aligned_since = now_mono
-                self._publish_direct_cmd()
-                time.sleep(0.1)
+                # 回桩仅对实际转动且接近目标的情况追加一次小角度修正。
+                if (not dock_turn or correction_start_yaw is not None or not math.isfinite(residual) or
+                        abs(residual) > DOCK_CORRECTION_MAX_RAD or turned < 0.05 or
+                        abs(residual) >= initial_error or time.monotonic() >= turn_limit):
+                    logger.warning('%s 转向超时，剩余 %.3f rad，实转 %.3f rad', label, residual, turned)
+                    return False
+                sweep = rotation_sweep_angle(math.copysign(max_speed, residual), residual)
+                healthy, reason = self._recovery_spin_health(sweep)
+                if not healthy:
+                    logger.warning('%s 禁止回桩补转，原因 %s', label, reason)
+                    return False
+                # 补转走正常碰撞检测链。只有复核成功才交还对桩通道，失败由外层退出对桩。
+                restore_docking_channel = self.server._docking_collision_bypass_active
+                if restore_docking_channel:
+                    self.server._set_docking_collision_bypass(False, 'dock_correction')
+                stop_on_motion_block = True
+                initial_error = abs(residual)
+                correction_start_yaw = final_pose[2]
+                started_at = time.monotonic()
+                if started_at >= turn_limit or self._recovery_canceled():
+                    return False
+                deadline = min(turn_limit, started_at + DOCK_CORRECTION_SEC)
+                self._log_event('dock_yaw_retry', label=label, residual_rad=residual,
+                                turned_rad=turned, remaining_sec=deadline - time.monotonic())
                 continue
 
+            if self._recovery_canceled():
+                self._stop_direct_cmd()
+                return False
+            if time.monotonic() >= deadline:
+                continue
             angular = float(gain) * yaw_delta
             if rotation_direction and yaw_delta * rotation_direction < 0:
                 angular = float(gain) * (yaw_delta + math.copysign(2.0 * math.pi, rotation_direction))
@@ -3231,28 +3354,6 @@ class NavigationTaskManager:
                 angular = math.copysign(float(min_speed), yaw_delta)
             self._publish_direct_cmd(0.0, angular)
             time.sleep(0.1)
-
-        # A hard timeout should not turn an already acceptable physical pose
-        # into a failed go-home task.  Stop first, then accept only when the
-        # final measured heading is actually inside the requested tolerance.
-        self._stop_direct_cmd()
-        if last_yaw_error is not None and last_yaw_error <= enter_tolerance:
-            logger.warning(
-                "%s direct yaw alignment reached timeout but final heading is "
-                "inside tolerance: error=%.3f <= %.3f rad; accepting handoff",
-                label,
-                last_yaw_error,
-                enter_tolerance)
-            return True
-
-        logger.error(
-            "%s direct yaw alignment timed out: last_error=%.3f rad "
-            "(tol=%.3f, release=%.3f)",
-            label,
-            last_yaw_error if last_yaw_error is not None else float('nan'),
-            enter_tolerance,
-            release_tolerance)
-        return False
 
     def _direct_align_home_yaw(self, target_theta):
         return self._direct_align_yaw(
@@ -3341,7 +3442,7 @@ class NavigationTaskManager:
             timeout = (
                 max(1.5, distance / max(0.01, abs(speed)) + 1.0)
                 if timeout_sec is None else max(1.5, float(timeout_sec)))
-            deadline = time.monotonic() + timeout
+            deadline = min(self._home_task_deadline, time.monotonic() + timeout)
         else:
             logger.info(
                 "%s direct move has no timeout: complete at %.3f m "
@@ -3503,7 +3604,8 @@ class NavigationTaskManager:
         tag_yaw = self.server._normalize_angle(float(pose.get('theta', 0.0)))
         xy_tolerance = float(self.server.home_dock_laser_tag_xy_tolerance)
         yaw_tolerance = float(self.server.home_dock_laser_tag_yaw_tolerance)
-        deadline = time.monotonic() + float(self.server.home_dock_laser_tag_timeout)
+        deadline = min(self._home_task_deadline,
+                       time.monotonic() + float(self.server.home_dock_laser_tag_timeout))
         while time.monotonic() < deadline:
             if self._recovery_canceled():
                 return False
@@ -3536,11 +3638,12 @@ class NavigationTaskManager:
             if yaw_error > yaw_tolerance:
                 if not self._direct_align_yaw(
                         tag_yaw, yaw_tolerance,
-                        min(self.server.home_dock_back_in_align_timeout,
-                            max(1.0, deadline - time.monotonic())),
+                        self.server.home_dock_back_in_align_timeout,
                         self.server.home_dock_back_in_align_min_speed,
                         self.server.home_dock_back_in_align_max_speed,
-                        f'{label} front yaw'):
+                        f'{label} front yaw', hard_deadline=deadline, dock_turn=True):
+                    if self._go_home_failure is None and not self._recovery_canceled():
+                        self._go_home_failure = ('DOCKING_FAILED', 'Laser front yaw alignment failed.')
                     return False
                 continue
 
@@ -3601,11 +3704,13 @@ class NavigationTaskManager:
         return distance, generation
 
     def _measure_laser_dock_reverse_distance(self, label):
-        deadline = time.monotonic() + 2.5
+        deadline = min(self._home_task_deadline, time.monotonic() + 2.5)
         samples = []
         last_generation = -1
         self._stop_direct_cmd()
         while time.monotonic() < deadline and len(samples) < 5:
+            if self._recovery_canceled():
+                return None
             measured = self._laser_dock_scan_distance()
             if measured is not None and measured[1] != last_generation:
                 samples.append(measured[0])
@@ -3675,9 +3780,10 @@ class NavigationTaskManager:
             self._reverse_slip_watch = {
                 'time': now, 'odom': odom, 'map': map_xy, 'laser': laser_distance}
             return False
-        return reverse_motion_stalled(
+        self._reverse_slip_confirmed = reverse_motion_stalled(
             odom_travel, progress, now - float(watch['time']),
             self.server.home_dock_laser_stall_window_sec)
+        return self._reverse_slip_confirmed
 
     def _reverse_laser_dock_until_charge(
             self, label, target_yaw, target_pose, reverse_distance):
@@ -3760,7 +3866,7 @@ class NavigationTaskManager:
     def _run_laser_dock_fallback(self, map_pose):
         label = 'Laser dock fallback'
         if not self._prepare_laser_dock_tag0(map_pose, label):
-            return 'failed'
+            return 'canceled' if self._recovery_canceled() else 'failed'
         reverse_distance = self._measure_laser_dock_reverse_distance(label)
         if reverse_distance is None:
             logger.warning(
@@ -3768,15 +3874,30 @@ class NavigationTaskManager:
                 'continuing to yaw turn and reverse until charge',
                 label)
         back_yaw = self._home_back_in_yaw(float(map_pose.get('theta', 0.0)))
+        if self._recovery_canceled():
+            return 'canceled'
+        if self._home_task_deadline - time.monotonic() <= STOP_CHECK_SEC:
+            self._go_home_failure = ('RETURN_HOME_TIMEOUT', 'No time left for docking turn.')
+            return 'failed'
         if not self._direct_align_yaw(
                 back_yaw, self.server.home_dock_back_in_yaw_tolerance,
                 self.server.home_dock_back_in_align_timeout,
                 self.server.home_dock_back_in_align_min_speed,
                 self.server.home_dock_back_in_align_max_speed,
-                f'{label} back-in yaw'):
+                f'{label} back-in yaw', dock_turn=True):
+            if self._recovery_canceled():
+                return 'canceled'
+            if self._go_home_failure is None:
+                self._go_home_failure = ('DOCKING_FAILED', 'Laser back-in yaw alignment failed.')
+            return 'failed'
+        if self._recovery_canceled():
+            return 'canceled'
+        if self.server._pose_navigation_locked():
+            self._go_home_failure = ('localization_not_trusted', 'Reverse requires trusted localization.')
             return 'failed'
         frozen_pose = self._freeze_home_dock_pose_in_odom(map_pose)
         if frozen_pose is None:
+            self._go_home_failure = ('DOCKING_LOCALIZATION_FAILED', 'Dock frame unavailable before reverse.')
             return 'failed'
         result = self._reverse_laser_dock_until_charge(
             label, self._home_back_in_yaw(float(frozen_pose['theta'])),
@@ -4093,7 +4214,6 @@ class NavigationTaskManager:
 
     def _align_front_camera_yaw(self, target_theta):
         timeout_sec = self._go_home_camera_yaw_timeout(target_theta)
-        timeout_sec = min(timeout_sec, max(0.0, self._home_task_deadline - time.monotonic()))
         if timeout_sec <= 0:
             return False
         max_speed = max(0.24, float(self.server.home_dock_direct_align_max_speed))
@@ -4105,7 +4225,7 @@ class NavigationTaskManager:
                 timeout_sec,
                 self.server.home_dock_direct_align_min_speed,
                 max_speed,
-                "Go-home front camera yaw")
+                "Go-home front camera yaw", dock_turn=True)
         finally:
             self.server._set_docking_collision_bypass(False, "go_home_camera_yaw_done")
 
@@ -4681,7 +4801,7 @@ class NavigationTaskManager:
             self.server.queue_final_align_min_speed,
             self.server.queue_final_align_max_speed,
             f"Queue segment {idx}/{total} {tag_label} yaw",
-            gain=self.server.queue_final_direct_yaw_gain, stop_on_motion_block=True)
+            gain=self.server.queue_final_direct_yaw_gain, stop_on_motion_block=True, hard_deadline=deadline if deadline is not None else math.inf)
 
     def _finalize_queue_segment_pose_impl(self, idx, total, target_x, target_y, target_theta, tag=None):
         if self._backup_search_context() is None:

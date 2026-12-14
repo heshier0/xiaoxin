@@ -43,7 +43,9 @@ from robot_server.bag_recorder import BagRecorder
 from robot_server.navigation_data_health import NavigationDataHealth
 from robot_server.navigation_log import emit_event, tf_change
 from robot_server.localization_health import evaluate_amcl_freshness
-from robot_server.dock_slip import failed_dock_prior, pose_within_slip_corridor
+from robot_server.dock_slip import (
+    REVERSE_SLIP_BODY_MIN_M, failed_dock_prior, odom_body_motion, pose_within_slip_corridor,
+)
 
 from slam_control.site_paths import bag_dir, map_dir, state_dir, log_dir
 
@@ -514,7 +516,6 @@ class NavigationServer:
         self._amcl_bootstrap_state = 'idle'
         self._amcl_bootstrap_monitor_started = False
         self._docking_pose_snapshot = None
-        self._docking_pose_restore_on_end = False
 
         self.amcl_startup_xy_std = _env_float(
             'ROBOT_AMCL_STARTUP_XY_STD', 0.02)
@@ -1806,23 +1807,31 @@ class NavigationServer:
             for axis, name, output, actual, output_min, zero_max, unit in (
                     ('vx', '线速度', linear, measured[0], 0.01, 0.003, 'm/s'),
                     ('wz', '角速度', angular, measured[1], 0.03, 0.01, 'rad/s')):
-                if (not math.isfinite(output) or not math.isfinite(actual) or
-                        abs(output) < output_min or abs(actual) > zero_max):
+                if not math.isfinite(output) or not math.isfinite(actual):
                     pending.pop(axis, None)
                     continue
+                moving_without_command = abs(output) <= zero_max and abs(actual) >= (
+                    0.02 if axis == 'vx' else 0.05)
+                stalled = abs(output) >= output_min and abs(actual) <= zero_max
+                if not (moving_without_command or stalled):
+                    pending.pop(axis, None)
+                    continue
+                kind = 'uncommanded_motion' if moving_without_command else 'no_response'
                 state = pending.get(axis)
-                if state is None or now - state['last_sample'] > 0.5:
-                    state = pending[axis] = {'since': now, 'last_logged': -math.inf}
+                if state is None or state['kind'] != kind or now - state['last_sample'] > 0.5:
+                    state = pending[axis] = {'since': now, 'last_logged': -math.inf, 'kind': kind}
                 state['last_sample'] = now
                 duration = now - state['since']
                 if duration < 2.0 or now - state['last_logged'] < 10.0:
                     continue
                 state['last_logged'] = now
+                description = (f'{name}输出接近0但里程计仍有反馈' if moving_without_command
+                               else f'有{name}输出但里程计实测接近0')
                 warnings.append({
-                    'axis': axis, 'command_topic': '/cmd_vel', 'feedback_topic': '/odom',
+                    'kind': kind, 'axis': axis, 'command_topic': '/cmd_vel', 'feedback_topic': '/odom',
                     'output_velocity': output, 'measured_velocity': actual, 'unit': unit,
                     'duration_sec': duration, 'odom_age_sec': age, 'sampled_at': time.time(),
-                    'summary': (f'有{name}输出但里程计实测接近0：'
+                    'summary': (f'{description}：'
                                 f'输出={output:.4f}{unit}，实测={actual:.4f}{unit}，'
                                 f'持续={duration:.1f}s，反馈年龄={age:.3f}s；'
                                 '底盘执行或反馈异常原因待核实'),
@@ -1846,31 +1855,40 @@ class NavigationServer:
         with self._motion_lock:
             self._latest_foot_state = received, stamp_ns, stamp_age, msg
 
-    def _foot_state_evidence(self, now):
-        """只在告警时读取最后一条底盘状态，避免阻塞速度与里程计回调。"""
+    def _foot_state_snapshot(self, now):
+        """停稳检查与诊断共用同一帧和时间有效性规则。"""
         with self._motion_lock:
             sample = self._latest_foot_state
         if sample is None:
-            return {'status': 'unavailable'}, '/foot_state 暂无数据'
+            return {'status': 'unavailable'}
         received, stamp_ns, stamp_age, msg = sample
         age = now - received
         source_age = stamp_age + age
         evidence = {'stamp_ns': stamp_ns, 'age_sec': round(age, 3),
                     'source_age_sec': round(source_age, 3)}
         if not (0.0 <= age <= 0.5 and stamp_ns > 0 and -0.05 <= source_age <= 0.5):
-            return {**evidence, 'status': 'stale'}, '/foot_state 数据时间无效或已过期'
+            return {**evidence, 'status': 'stale'}
         wheels = {joint.name: {
             'speed_rpm': joint.speed, 'position_mm': joint.pos, 'servo_state': joint.servo_state,
             'run_state': joint.run_state, 'error_code': joint.error_code}
             for joint in msg.joints if joint.name in {'left_wheel', 'right_wheel'}}
         status = 'fresh' if len(wheels) == 2 else 'incomplete'
+        return {**evidence, 'status': status, 'wheels': wheels}
+
+    def _foot_state_evidence(self, now):
+        evidence = self._foot_state_snapshot(now)
+        if evidence['status'] == 'unavailable':
+            return evidence, '/foot_state 暂无数据'
+        if evidence['status'] == 'stale':
+            return evidence, '/foot_state 数据时间无效或已过期'
+        wheels = evidence['wheels']
         details = [
             f'{label}轮速={wheel["speed_rpm"]}rpm、位置={wheel["position_mm"]}mm、'
             f'伺服={wheel["servo_state"]}、运行={wheel["run_state"]}、错误码={wheel["error_code"]}'
             if wheel is not None else f'{label}缺失'
             for label, wheel in (('左轮', wheels.get('left_wheel')),
                                  ('右轮', wheels.get('right_wheel')))]
-        return {**evidence, 'status': status, 'wheels': wheels}, '/foot_state ' + '，'.join(details)
+        return evidence, '/foot_state ' + '，'.join(details)
 
     def _motion_log_snapshot(self):
         now = time.monotonic()
@@ -1890,6 +1908,7 @@ class NavigationServer:
             else:
                 measured = None
         return {'velocity_chain': chain, 'odom_age_sec': odom_age, 'odom': measured,
+                'alarm_state': self._alarm_snapshot(now),
                 'map_pose': getattr(self, '_amcl_last_pose', None)}
 
     def _navigation_event(self, event, **fields):
@@ -1969,6 +1988,14 @@ class NavigationServer:
             self._latest_odom = msg
             self._latest_odom_time = time.monotonic()
 
+    def _alarm_snapshot(self, now):
+        # 组合消息接收时间不代表单个硬件寄存器的更新时间。
+        received, values = getattr(self, '_alarm_observation', (None, {}))
+        return {'message_age_sec': None if received is None else round(now - received, 3),
+                'values': values,
+                'unknown': [key for key in ('urgent_stop', 'front_collision', 'back_collision')
+                            if values.get(key) not in (0, 1)]}
+
     def _alarm_state_callback(self, msg):
         try:
             data = json.loads(msg.data)
@@ -1982,9 +2009,9 @@ class NavigationServer:
             self.task_manager.emergency_stop()
         values = {key: data.get(key, {}).get('value') for key in (
             'urgent_stop', 'front_collision', 'back_collision', 'charge_state')}
-        previous_values = getattr(self, '_last_logged_hardware', None)
+        previous_values = getattr(self, '_alarm_observation', (None, None))[1]
+        self._alarm_observation = (time.monotonic(), values)
         if values != previous_values:
-            self._last_logged_hardware = values
             self._navigation_event('hardware_state_changed', source='/alarm_state',
                                    previous=previous_values, current=values)
         try:
@@ -2809,6 +2836,11 @@ class NavigationServer:
         )
 
     def _get_latest_odom_pose(self, max_age=None):
+        sample = self._odom_sample(max_age)
+        return sample[0] if sample else None
+
+    def _odom_sample(self, max_age):
+        # 位姿、速度、源时间取自同一帧，避免重复读旧帧时误判停稳。
         with self._odom_lock:
             msg = self._latest_odom
             received_at = self._latest_odom_time
@@ -2821,11 +2853,12 @@ class NavigationServer:
                  msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9) <= float(max_age))
         ):
             return None
-        return (
-            float(msg.pose.pose.position.x),
-            float(msg.pose.pose.position.y),
-            self._yaw_from_odom(msg),
-        )
+        pose = (float(msg.pose.pose.position.x), float(msg.pose.pose.position.y),
+                self._yaw_from_odom(msg))
+        velocity = msg.twist.twist
+        twist = (velocity.linear.x, velocity.linear.y, velocity.angular.z)
+        stamp = msg.header.stamp
+        return pose, twist, stamp.sec * 1_000_000_000 + stamp.nanosec
 
     def _snapshot_odom_map_baseline(self):
         odom_pose = self._get_latest_odom_pose()
@@ -3927,70 +3960,55 @@ class NavigationServer:
 
 
     def _begin_docking_localization(self):
-        """记住接近过程中的地图位姿。倒车开始时再固定一次起点。"""
+        """找码、前进和转向使用实时定位，只有进入倒车阶段才记录重锚起点。"""
         self._docking_pose_snapshot = None
-        self._docking_pose_restore_on_end = True
-        self._refresh_docking_pose_snapshot()
-        snapshot = self._docking_pose_snapshot or {}
-        if snapshot.get('map') is not None:
-            logger.info(
-                'Docking localization snapshot: x=%.3f y=%.3f yaw=%.3f',
-                *snapshot['map'])
         return True
 
-
-    def _refresh_docking_pose_snapshot(self):
-        if not self._docking_pose_restore_on_end:
-            return
-        pose = self._current_map_pose_or_none()
-        if pose is None:
-            return
-        self._docking_pose_snapshot = {
-            'map': pose,
-            'odom': self._get_latest_odom_pose(max_age=0.5),
-        }
-
-
     def _capture_reverse_localization_anchor(self):
-        """倒车一开始就冻结地图位姿和里程计，后面的空转不再改写这个起点。"""
-        if not self._docking_pose_restore_on_end:
-            return False
         pose = self._current_map_pose_or_none()
         odom = self._get_latest_odom_pose(max_age=0.5)
+        self._docking_pose_snapshot = {'map': pose, 'odom': odom}
         if pose is None or odom is None:
             logger.warning('倒车定位起点不完整: map=%s odom=%s', pose is not None, odom is not None)
             return False
-        self._docking_pose_snapshot = {'map': pose, 'odom': odom}
         logger.info(
             '倒车定位起点: map=(%.3f, %.3f, %.3f) odom=(%.3f, %.3f, %.3f)',
             *pose, *odom)
         return True
 
+    def _reverse_localization_consistent(self, snapshot):
+        """比较两个坐标系内相对倒车起点的运动，避免用旧位姿覆盖正常定位。"""
+        current_map = self._current_map_pose_or_none()
+        current_odom = self._get_latest_odom_pose(max_age=0.5)
+        if any(pose is None for pose in (snapshot['map'], snapshot['odom'], current_map, current_odom)):
+            return False
+        mx, my, myaw, _ = odom_body_motion(snapshot['map'], current_map)
+        ox, oy, oyaw, _ = odom_body_motion(snapshot['odom'], current_odom)
+        return (math.hypot(mx - ox, my - oy) < REVERSE_SLIP_BODY_MIN_M
+                and abs(self._normalize_angle(myaw - oyaw)) <= self.amcl_stable_yaw_rad
+                and self._amcl_runtime_health(require_converged=False, refresh_stale=True)[0])
 
-    def _set_docking_pose_restore(self, enabled):
-        self._docking_pose_restore_on_end = bool(enabled)
-
-
-    def _end_docking_localization(self):
-        restore = self._docking_pose_restore_on_end
+    def _end_docking_localization(self, reverse_slip=False):
         snapshot = self._docking_pose_snapshot
         self._docking_pose_snapshot = None
-        self._docking_pose_restore_on_end = False
-        if not restore:
+        if snapshot is None or self._pose_navigation_locked():
             return
-        self._navigation_event('docking_localization_restore_before')
         try:
-            if self._reanchor_after_unconfirmed_dock(snapshot):
+            if not reverse_slip and self._reverse_localization_consistent(snapshot):
+                logger.info('倒车未确认充电，定位健康且相对运动一致，保留当前 AMCL')
                 return
+            self._navigation_event('docking_localization_restore_before')
+            try:
+                if self._reanchor_after_unconfirmed_dock(snapshot):
+                    return
+            finally:
+                self._navigation_event('docking_localization_restore_after')
         except Exception:
-            logger.exception('充电失败后的定位重锚异常')
-        finally:
-            self._navigation_event('docking_localization_restore_after')
-        reason = 'Docking ended without confirmed charge; localization requires verification.'
+            logger.exception('倒车定位校验或重锚异常')
+        reason = 'Reverse docking localization could not be verified after re-anchoring.'
         self._set_manual_relocalization_required(True, reason)
         self._mark_pose_untrusted(reason)
         logger.warning(reason)
-
 
     def _reanchor_after_unconfirmed_dock(self, snapshot):
         """没充上电时，用倒车前地图位姿加里程计行程做一次激光收敛。"""
@@ -4015,6 +4033,8 @@ class NavigationServer:
         stable = self._wait_slip_reanchor(start_seq, prior, timeout_sec=8.0)
         if stable is None:
             logger.warning('充电失败后的定位重锚没有在里程计行程内收敛')
+            return False
+        if self._pose_navigation_locked():
             return False
         self._mark_pose_trusted(
             'AMCL re-anchored after unconfirmed docking from the pre-reverse pose')
@@ -4075,7 +4095,7 @@ class NavigationServer:
         Charging success must never be revoked because AMCL re-anchoring fails;
         failure only leaves localization untrusted until it recovers.
         """
-        self._set_docking_pose_restore(False)
+        self._docking_pose_snapshot = None
         try:
             dock_pose = None
             if isinstance(home_pose, dict):

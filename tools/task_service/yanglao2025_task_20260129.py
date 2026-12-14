@@ -1229,7 +1229,8 @@ def navigation_failure_recoverable(result):
         'DOCKING_CLIENT_UNAVAILABLE', 'DOCKING_CANCEL_FAILED',
         'RETURN_HOME_REQUESTED', 'RETURN_HOME_TIMEOUT', 'COSTMAP_REFRESH_TIMEOUT',
         'RECOVERY_ERROR', 'NAV2_CANCEL_TIMEOUT', 'NAVIGATION_REQUEST_REJECTED',
-        'POINT_RETRY_EXHAUSTED',
+        'POINT_RETRY_EXHAUSTED', 'POINT_HEALTH_TIMEOUT',
+        'STOP_NOT_CONFIRMED', 'UNEXPECTED_TRANSLATION',
         'robot_busy', 'localization_not_ready', 'startup_localization_pending', 'relocalization_pending',
     }
 
@@ -1250,6 +1251,7 @@ def navigation_failure_waits_for_data(result):
         'HEALTH_RECOVERY_EXHAUSTED', 'FINALIZE_LOCALIZATION_UNAVAILABLE',
         'NAV2_CANCEL_TIMEOUT', 'RECOVERY_ERROR', 'NAVIGATION_FAILED',
         'RECOVERY_EXHAUSTED', 'FINALIZE_NAVIGATION_FAILED',
+        'STOP_NOT_CONFIRMED', 'UNEXPECTED_TRANSLATION',
         'FINALIZE_ERROR', 'NAVIGATION_REQUEST_REJECTED', 'robot_busy',
         'localization_not_ready', 'startup_localization_pending', 'relocalization_pending'}
 
@@ -1259,27 +1261,45 @@ def should_skip_failed_point(point, result):
 
 
 def wait_navigation_ready(cancel_event, max_wait_time=60):
-    """两次确认旧动作结束且导航数据恢复；接口缺字段时不放行。"""
+    return _wait_navigation_health(cancel_event, max_wait_time) is None
+
+
+def _wait_navigation_health(cancel_event, max_wait_time, point=None):
+    """一次等待只有一个期限。巡检点等待期间同步核对任务归属和返航请求。"""
     deadline = time.monotonic() + max_wait_time
     stable = 0
+    reason = 'navigation_unavailable'
     while time.monotonic() < deadline:
         if cancel_event.is_set():
-            return False
-        state = query_robot_nav_state()
-        if state:
-            result = state.get('task_result') or {}
-            if result.get('reason_code') == 'EMERGENCY_STOP':
-                return False
-            ready = (state.get('navigation') or {}).get('continuation') or {}
-            stable = stable + 1 if ready.get('ready') is True else 0
-            if stable >= 2:
-                return True
-        else:
-            stable = 0
-        if cancel_event.wait(1.0):
-            return False
-    logger.error('等待动作结束及导航健康恢复超时，保留保护停车')
-    return False
+            return 'TASK_CANCELED'
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        state = query_robot_nav_state(timeout=min(10.0, remaining)) or {}
+        previous = state.get('task_result') or {}
+        if cancel_event.is_set():
+            return 'TASK_CANCELED'
+        if previous.get('reason_code') == 'EMERGENCY_STOP':
+            return 'EMERGENCY_STOP'
+        if point is not None:
+            if (previous.get('task_id') is not None and
+                    str(previous['task_id']) != str(point.get('task_id'))):
+                return 'TASK_OWNERSHIP_CHANGED'
+            if return_home_requested.is_set():
+                return 'RETURN_HOME_REQUESTED'
+        continuation = (state.get('navigation') or {}).get('continuation') or {}
+        reason = continuation.get('reason') or 'navigation_not_confirmed'
+        stable = stable + 1 if continuation.get('ready') is True else 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if stable >= 2:
+            return None
+        if cancel_event.wait(min(1.0, remaining)):
+            return 'TASK_CANCELED'
+    logger.error('等待动作结束及导航健康恢复超时，保留保护停车，最后原因=%s', reason)
+    return 'POINT_HEALTH_TIMEOUT'
+
 
 
 @contextmanager
@@ -1488,21 +1508,23 @@ def execute_navigation_point(nav_data, cancel_event):
                     'attempt_count': attempt}
         logger.warning('点位 %s 等待导航数据恢复，暂不跳点：%s',
                        payload.get('task_point_name'), result.get('reason_code'))
-        while True:
-            if cancel_event.is_set():
-                return {**result, 'status': 'CANCELED', 'reason_code': 'TASK_CANCELED'}
-            if return_home_requested.is_set():
-                return {**result, 'reason_code': 'RETURN_HOME_REQUESTED'}
-            state = query_robot_nav_state() or {}
-            previous = state.get('task_result') or {}
-            if (previous.get('task_id') is not None and
-                    str(previous.get('task_id')) != str(payload.get('task_id'))):
-                return {**result, 'status': 'CANCELED', 'reason_code': 'TASK_OWNERSHIP_CHANGED'}
-            if previous.get('reason_code') == 'EMERGENCY_STOP':
-                return {**previous, 'status': 'INTERRUPTED'}
-            if wait_navigation_ready(cancel_event):
-                break
-            cancel_event.wait(1.0)
+        failure = _wait_navigation_health(cancel_event, 60, point=payload)
+        if failure:
+            status = 'FAILED'
+            if failure in {'TASK_CANCELED', 'TASK_OWNERSHIP_CHANGED'}:
+                status = 'CANCELED'
+            elif failure == 'EMERGENCY_STOP':
+                status = 'INTERRUPTED'
+            reason = {
+                'POINT_HEALTH_TIMEOUT': '等待停稳及导航健康恢复超过60秒',
+                'TASK_CANCELED': '巡检已取消',
+                'TASK_OWNERSHIP_CHANGED': '任务已被接管',
+                'RETURN_HOME_REQUESTED': '已请求提前返航',
+                'EMERGENCY_STOP': '硬件保护触发',
+            }[failure]
+            return {**result, 'status': status, 'reason_code': failure,
+                    'reason': f"{reason}，此前故障={result.get('reason_code')}",
+                    'last_reason_code': result.get('reason_code'), 'attempt_count': attempt}
         payload = {**payload, 'attempt_id': uuid.uuid4().hex}
 
 
@@ -1984,9 +2006,9 @@ def update_task_state(task_id: str, state: int, failure=None, point=None):
 
 
 # ===================== 机器人状态查询 =====================
-def query_robot_nav_state(attempt_id=None):
+def query_robot_nav_state(attempt_id=None, timeout=10):
     try:
-        response = requests.get(ROBOT_NAV_STATE_URL, timeout=10,
+        response = requests.get(ROBOT_NAV_STATE_URL, timeout=timeout,
                                 **({'params': {'attempt_id': attempt_id}} if attempt_id else {}))
         if response.status_code == 200:
             nav_state = response.json()
