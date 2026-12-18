@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # NavigationServer.py
 import os
+import hashlib
+import numpy as np
 import time
 import threading
 import logging
@@ -44,7 +46,7 @@ from robot_server.navigation_data_health import NavigationDataHealth
 from robot_server.navigation_log import emit_event, tf_change
 from robot_server.localization_health import evaluate_amcl_freshness
 from robot_server.dock_slip import (
-    REVERSE_SLIP_BODY_MIN_M, failed_dock_prior, odom_body_motion, pose_within_slip_corridor,
+    REVERSE_SLIP_BODY_MIN_M, scan_landmarks, scans_coincide, failed_dock_prior, odom_body_motion, pose_within_slip_corridor,
 )
 
 from slam_control.site_paths import bag_dir, map_dir, state_dir, log_dir
@@ -78,7 +80,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-20261209-core-recovery-r20"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-20261217-dock-recovery-r23"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -424,10 +426,6 @@ HOME_DOCK_LASER_LATERAL_ABORT = float(os.environ.get(
     "ROBOT_HOME_DOCK_LASER_LATERAL_ABORT", "0.05"))
 HOME_DOCK_LASER_STALL_WINDOW_SEC = float(os.environ.get(
     "ROBOT_HOME_DOCK_LASER_STALL_WINDOW_SEC", "2.0"))
-HOME_DOCK_LASER_STALL_MIN_PROGRESS = float(os.environ.get(
-    "ROBOT_HOME_DOCK_LASER_STALL_MIN_PROGRESS", "0.01"))
-HOME_DOCK_LASER_AMCL_MAX_AGE_SEC = float(os.environ.get(
-    "ROBOT_HOME_DOCK_LASER_AMCL_MAX_AGE_SEC", "1.0"))
 HOME_DOCK_LASER_CHARGE_CONFIRM_SEC = float(os.environ.get(
     "ROBOT_HOME_DOCK_LASER_CHARGE_CONFIRM_SEC", "1.0"))
 GO_HOME_BEHAVIOR_TREE = os.environ.get(
@@ -513,6 +511,8 @@ class NavigationServer:
         self._amcl_bootstrap_lock = threading.Lock()
         self._amcl_bootstrap_thread = None
         self._amcl_bootstrap_generation = None
+        self._amcl_startup_odom = None
+        self._amcl_restart_count = 0
         self._amcl_bootstrap_state = 'idle'
         self._amcl_bootstrap_monitor_started = False
         self._docking_pose_snapshot = None
@@ -649,7 +649,7 @@ class NavigationServer:
         self.raw_cmd_vel_pub = self.navigator.create_publisher(Twist, DOCK_DIRECT_CMD_TOPIC, 10)
         self.velocity_owner_pub = self.navigator.create_publisher(
             String, '/navigation/velocity_owner', 10)
-        self.navigator.create_timer(0.1, self._publish_velocity_owner)
+        self.navigator.create_timer(0.1, self._monitor_velocity_owner)
         self.navigator.create_timer(1.0, self._log_active_navigation_tf)
         self.docking_collision_bypass_pub = self.navigator.create_publisher(
             Bool, '/docking_collision_bypass', 10)
@@ -902,10 +902,6 @@ class NavigationServer:
             HOME_DOCK_LASER_LATERAL_ABORT)
         self.home_dock_laser_stall_window_sec = max(
             0.5, HOME_DOCK_LASER_STALL_WINDOW_SEC)
-        self.home_dock_laser_stall_min_progress = max(
-            0.002, HOME_DOCK_LASER_STALL_MIN_PROGRESS)
-        self.home_dock_laser_amcl_max_age_sec = max(
-            0.2, HOME_DOCK_LASER_AMCL_MAX_AGE_SEC)
         self.home_dock_laser_charge_confirm_sec = max(
             0.2, HOME_DOCK_LASER_CHARGE_CONFIRM_SEC)
         self.go_home_behavior_tree = GO_HOME_BEHAVIOR_TREE
@@ -980,6 +976,8 @@ class NavigationServer:
             '/amcl_pose',
             self._amcl_pose_callback,
             20)
+        self._localization_active_client = self.navigator.create_client(
+            Trigger, '/lifecycle_manager_localization/is_active')
         self._amcl_nomotion_update_client = self.navigator.create_client(
             Empty, '/request_nomotion_update')
 
@@ -1143,6 +1141,7 @@ class NavigationServer:
                 self._pose_trusted.is_set() and not self._pose_navigation_locked()),
             'process_state': process_state,
             'startup_state': self._amcl_bootstrap_state,
+            'startup_restarts': self._amcl_restart_count,
         }
         executor_ok, executor_reason = self._executor_health()
         status['executor_healthy'] = executor_ok
@@ -1168,36 +1167,97 @@ class NavigationServer:
 
 
 
-    def _wait_static_map_received(
-            self, timeout_sec, localization_generation=None):
-        with self._static_map_lock:
-            map_generation = self._static_map_expected_generation
-        if localization_generation is None:
-            localization_generation = self._current_localization_generation()
-        deadline = time.monotonic() + max(0.1, float(timeout_sec))
-        while time.monotonic() < deadline:
-            if (
-                    localization_generation is not None
-                    and localization_generation !=
-                    self._current_localization_generation()
-            ):
-                return False
-            with self._static_map_lock:
-                if self._static_map_expected_generation != map_generation:
+    def _wait_localization_startup(self, generation):
+        """地图到达不代表 AMCL 已激活，使用现有执行器异步确认整组状态。"""
+        client = self._localization_active_client
+        deadline = time.monotonic() + self.amcl_startup_timeout_sec
+        pending = None
+        probe_at = 0.0
+        try:
+            while time.monotonic() < deadline:
+                if (generation != self._current_localization_generation()
+                        or self._shutdown_requested.is_set() or self._executor_failed.is_set()):
                     return False
-                if (
-                        self._static_map_received
-                        and self._static_map_received_generation ==
-                        map_generation
-                ):
+                if self._amcl_startup_odom is None:
+                    self._amcl_startup_odom = self._get_latest_odom_pose(max_age=1.0)
+                with self._static_map_lock:
+                    mapped = (self._static_map_received and
+                              self._static_map_received_generation == generation)
+                try:
+                    if pending is not None and pending.done():
+                        response = pending.result()
+                        pending = None
+                        if response.success and mapped:
+                            return True
+                    if mapped and time.monotonic() >= probe_at and client.service_is_ready():
+                        probe_at = time.monotonic() + 1.0
+                        if pending is not None:
+                            pending.cancel()
+                        pending = client.call_async(Trigger.Request())
+                except RuntimeError as error:
+                    pending = None
+                    logger.warning('定位生命周期查询失败，将在启动期限内重试: %s', error)
+                self._shutdown_requested.wait(0.1)
+            return False
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+
+    def _ensure_startup_localization(self, generation):
+        while True:
+            try:
+                ready = self._wait_localization_startup(generation)
+            except Exception:
+                logger.exception('查询定位生命周期失败')
+                if generation != self._current_localization_generation():
+                    return False
+                self._amcl_bootstrap_state = 'lifecycle_failed'
+                self._mark_pose_untrusted('定位生命周期查询异常', generation)
+                return False
+            with self._relocalization_transaction_lock:
+                if (generation != self._current_localization_generation()
+                        or self._shutdown_requested.is_set()):
+                    return False
+                healthy, reason = self._executor_health()
+                if not healthy:
+                    self._amcl_bootstrap_state = 'executor_failed'
+                    self._mark_pose_untrusted(reason, generation)
+                    return False
+                if (not self._startup_dock_prior_still_safe()
+                        or self._manual_relocalization_required
+                        or self._get_motion_snapshot()['motion_action_active']
+                        or ((not ready or self._amcl_restart_count)
+                            and not self._amcl_stationary_since_sample(
+                                {'odom_pose': self._amcl_startup_odom}))):
+                    self._amcl_bootstrap_state = 'manual_pose_required'
+                    self._mark_pose_untrusted('定位启动期间无法确认桩位仍安全', generation)
+                    return False
+                if ready:
                     return True
-            time.sleep(0.1)
-        return False
-
-
-
-
-
+                with self._static_map_lock:
+                    mapped = self._static_map_received_generation == generation
+                reason = '定位生命周期未激活' if mapped else '静态地图等待超时'
+                self._mark_pose_untrusted(reason, generation)
+                if self._amcl_restart_count >= 2:
+                    self._amcl_bootstrap_state = 'lifecycle_failed' if mapped else 'waiting_map'
+                    logger.error('定位启动重试耗尽 generation=%s reason=%s', generation, reason)
+                    return False
+                self._amcl_restart_count += 1
+                self._amcl_bootstrap_state = 'restarting_localization'
+                logger.warning('定位启动恢复 generation=%s attempt=%s/2 reason=%s',
+                               generation, self._amcl_restart_count, reason)
+                with self._static_map_lock:
+                    self._static_map_received = False
+                    self._static_map_received_generation = None
+                try:
+                    if self.navigation_manager.restart_localization():
+                        self._amcl_bootstrap_state = 'running'
+                        continue
+                except OSError:
+                    logger.exception('定位进程组重启失败')
+                self._amcl_bootstrap_state = 'lifecycle_failed'
+                self._mark_pose_untrusted('无法安全重启定位进程组', generation)
+                return False
 
     def _cache_reported_pose(self, x, y, theta):
         if not all(math.isfinite(v) for v in (x, y, theta)):
@@ -1255,25 +1315,7 @@ class NavigationServer:
         self._set_localization_mode(
             'amcl_startup_initializing', 'amcl_params.yaml', generation)
         try:
-            if not self._wait_static_map_received(
-                    self.amcl_startup_timeout_sec, generation):
-                executor_ok, executor_reason = self._executor_health()
-                with self._static_map_lock:
-                    expected_map_generation = self._static_map_expected_generation
-                    received_map_generation = self._static_map_received_generation
-                if not executor_ok:
-                    self._amcl_bootstrap_state = 'executor_failed'
-                    self._mark_pose_untrusted(executor_reason, generation)
-                    return False
-                self._amcl_bootstrap_state = 'waiting_map'
-                self._mark_pose_untrusted(
-                    'AMCL startup waiting for static map', generation)
-                logger.warning(
-                    'AMCL startup map wait expired: executor_alive=%s '
-                    'localization_generation=%s expected_map_generation=%s '
-                    'received_map_generation=%s',
-                    self.spin_thread.is_alive(), generation,
-                    expected_map_generation, received_map_generation)
+            if not self._ensure_startup_localization(generation):
                 return False
 
             pose = self._resolve_startup_pose()
@@ -1785,10 +1827,11 @@ class NavigationServer:
         if topic == '/cmd_vel':
             self._log_motion_feedback_mismatch(now, float(msg.linear.x), float(msg.angular.z))
         manager = getattr(self, 'task_manager', None)
-        if (topic == '/cmd_vel' and manager is not None and manager.active.is_set() and
-                now - getattr(self, '_last_motion_log', 0.0) >= 2.0):
-            self._last_motion_log = now
-            self._navigation_event('motion_sample', motion=self._motion_log_snapshot())
+        if topic == '/cmd_vel' and manager is not None and manager.active.is_set():
+            manager.check_wheel_feedback((float(msg.linear.x), float(msg.angular.z)))
+            if now - getattr(self, '_last_motion_log', 0.0) >= 2.0:
+                self._last_motion_log = now
+                self._navigation_event('motion_sample', motion=self._motion_log_snapshot())
 
     def _log_motion_feedback_mismatch(self, now, linear, angular):
         """仅记录最终输出与新鲜里程计的持续偏差，不介入运动控制。"""
@@ -1862,7 +1905,8 @@ class NavigationServer:
         if sample is None:
             return {'status': 'unavailable'}
         received, stamp_ns, stamp_age, msg = sample
-        age = now - received
+        # 读取前可能恰有新帧到达，以拿到快照的时间为准。
+        age = (time.monotonic() if received > now else now) - received
         source_age = stamp_age + age
         evidence = {'stamp_ns': stamp_ns, 'age_sec': round(age, 3),
                     'source_age_sec': round(source_age, 3)}
@@ -1872,7 +1916,7 @@ class NavigationServer:
             'speed_rpm': joint.speed, 'position_mm': joint.pos, 'servo_state': joint.servo_state,
             'run_state': joint.run_state, 'error_code': joint.error_code}
             for joint in msg.joints if joint.name in {'left_wheel', 'right_wheel'}}
-        status = 'fresh' if len(wheels) == 2 else 'incomplete'
+        status = 'fresh' if len(msg.joints) == len(wheels) == 2 else 'incomplete'
         return {**evidence, 'status': status, 'wheels': wheels}
 
     def _foot_state_evidence(self, now):
@@ -2262,6 +2306,13 @@ class NavigationServer:
         with self._navigation_status_lock:
             self._navigation_phase = phase
 
+    def _monitor_velocity_owner(self):
+        # 即使轮速和速度话题同时静默，也每 100 ms 检查一次并及时撤销授权。
+        manager = getattr(self, 'task_manager', None)
+        if manager is not None and manager.active.is_set():
+            manager.check_wheel_feedback()
+        self._publish_velocity_owner()
+
     def _publish_velocity_owner(self):
         manager = getattr(self, 'task_manager', None)
         owner = getattr(manager, '_velocity_owner', 'idle')
@@ -2275,6 +2326,8 @@ class NavigationServer:
                 owner = 'idle'
         if getattr(self, '_docking_collision_bypass_active', False):
             owner = 'docking'
+        if manager is not None and manager._cancel_requested.is_set():
+            owner = 'idle'
         message = String()
         message.data = owner
         self.velocity_owner_pub.publish(message)
@@ -2314,6 +2367,7 @@ class NavigationServer:
                 (abs(linear) >= 0.003 or abs(angular) >= 0.01)
             )
         return {
+            "foot_state": self._foot_state_snapshot(time.monotonic()),
             "active_actions": active_actions,
             "nav_action_active": any(
                 name in active_actions
@@ -3964,13 +4018,114 @@ class NavigationServer:
         self._docking_pose_snapshot = None
         return True
 
-    def _capture_reverse_localization_anchor(self):
+    def _dock_scan(self):
+        with self._scan_lock:
+            scan, received = self._last_scan, self._last_scan_monotonic
+        if scan is None or not 0 <= time.monotonic() - received <= .5:
+            return None
+        stamp = scan.header.stamp.sec * 1_000_000_000 + scan.header.stamp.nanosec
+        if not -.05 <= time.time() - stamp * 1e-9 <= .5:
+            return None
+        points = scan_landmarks(scan)
+        return (stamp, points) if points is not None else None
+
+    def _dock_reference_key(self, expected):
+        with self._static_map_lock:
+            if not self._static_map_received:
+                return None
+            grid = self.static_map_checker
+            digest = hashlib.sha256(grid.map_data.tobytes())
+            digest.update(repr((grid.width, grid.height, grid.resolution,
+                                grid.origin_x, grid.origin_y, tuple(round(v, 6) + 0. for v in expected))).encode())
+            return digest.hexdigest()
+
+    def _save_dock_reference(self, expected):
+        """仅在真实充电且桩位定位收敛后更新同一地图的激光参照。"""
+        scan = self._dock_scan()
+        key = self._dock_reference_key(expected)
+        if (not key or scan is None or not self._is_charge_signal_active()
+                or self.task_manager._stop_sample(time.monotonic()) is None):
+            return
+        path = os.path.join(self.state_dir_path, 'confirmed_dock_scan.npz')
+        np.savez(path + '.tmp.npz', key=key, points=scan[1])
+        os.replace(path + '.tmp.npz', path)
+        logger.info('已记录确认充电时的桩位激光参照，点数=%d', len(scan[1]))
+
+    def _recover_near_dock(self, snapshot):
+        """只在定位未锁定、已停稳且独立扫描吻合时验证近桩候选，不改充电状态。"""
+        manager = self.task_manager
+        deadline = min(manager._home_task_deadline, time.monotonic() + 10.)
+        if (self._pose_navigation_locked() or not self._pose_trusted.is_set()
+                or not manager._wait_retrace_stop(min(deadline, time.monotonic() + 1.5), passive=True)):
+            return False
+        dock = self._dock_startup_pose_from_home_pose(self._load_home_pose_from_current_map())
+        if not dock or snapshot['map'] is None or snapshot['odom'] is None:
+            return False
+        expected = (dock['x'], dock['y'], dock['theta'])
+        current = self._get_latest_odom_pose(max_age=.35)
+        if current is None:
+            return False
+        forward, lateral, dyaw, travel = odom_body_motion(snapshot['odom'], current)
+        distance = snapshot['distance']
+        if (not all(math.isfinite(v) for v in (*expected, *snapshot['map'], forward, lateral, dyaw))
+                or forward >= 0 or abs(lateral) > .15 or abs(dyaw) > .25
+                or math.dist(snapshot['map'][:2], expected[:2]) > self.home_dock_laser_max_reverse_distance
+                or abs(self._normalize_angle(snapshot['map'][2] - expected[2])) > .25
+                or (distance is not None and abs(travel - distance) > .12)):
+            return False
+        path = os.path.join(self.state_dir_path, 'confirmed_dock_scan.npz')
+        if not os.path.isfile(path):
+            logger.warning('缺少已确认充电时的激光参照，拒绝假定已到桩')
+            return False
+        with np.load(path, allow_pickle=False) as record:
+            if record['key'].item() != self._dock_reference_key(expected):
+                return False
+            reference = record['points']
+        first = self._dock_scan()
+        stopped = manager._stop_sample(time.monotonic())
+        if (not first or not stopped or manager._recovery_canceled()
+                or self._pose_navigation_locked() or self._localization_switching.is_set()
+                or not scans_coincide(reference, first[1], check_distance=.20)):
+            return False
+        generation = self._current_localization_generation()
+        self._navigation_localization_ready.clear()
+        ok, reason, seq = self._publish_amcl_prior(*expected, .08, .08)
+        if not ok:
+            logger.warning('近桩重定位先验发布失败：%s', reason)
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining < 1.:
+            return False
+        stable = self._wait_amcl_convergence(seq, min(8., remaining), expected_pose=expected,
+                                             max_seed_distance=.12, max_seed_yaw=.12)
+        last = self._dock_scan()
+        end = manager._stop_sample(time.monotonic())
+        if (stable is None or last is None or last[0] <= first[0] or end is None
+                or end[1] <= stopped[1] or end[2] <= stopped[2] or end[3] != stopped[3]
+                or math.dist(end[0][:2], stopped[0][:2]) > .01
+                or abs(self._normalize_angle(end[0][2] - stopped[0][2])) > .02
+                or not scans_coincide(reference, last[1], check_distance=.20)
+                or self._current_localization_generation() != generation
+                or self._localization_switching.is_set() or self._shutdown_requested.is_set()
+                or self._pose_navigation_locked() or not self._pose_trusted.is_set()
+                or manager._recovery_canceled() or time.monotonic() > deadline):
+            return False
+        with self._charge_signal_lock:
+            self._dock_departure_pending = True
+        self._navigation_localization_ready.set()
+        logger.info('近桩激光与静止定位验证通过，充电仍未确认，定位=%s', stable)
+        return True
+
+    def _capture_reverse_localization_anchor(self, reverse_distance=None):
         pose = self._current_map_pose_or_none()
         odom = self._get_latest_odom_pose(max_age=0.5)
-        self._docking_pose_snapshot = {'map': pose, 'odom': odom}
+        self._docking_pose_snapshot = None
         if pose is None or odom is None:
+            if reverse_distance is None:
+                self._docking_pose_snapshot = {'map': pose, 'odom': odom, 'distance': None}
             logger.warning('倒车定位起点不完整: map=%s odom=%s', pose is not None, odom is not None)
             return False
+        self._docking_pose_snapshot = {'map': pose, 'odom': odom, 'distance': reverse_distance}
         logger.info(
             '倒车定位起点: map=(%.3f, %.3f, %.3f) odom=(%.3f, %.3f, %.3f)',
             *pose, *odom)
@@ -3989,26 +4144,23 @@ class NavigationServer:
                 and self._amcl_runtime_health(require_converged=False, refresh_stale=True)[0])
 
     def _end_docking_localization(self, reverse_slip=False):
+        """倒车收尾只按充电信号决定定位。
+
+        已有充电接触时用充电桩默认位姿重置。没有充电信号时保留当前位姿，
+        行程上限或里程计与扫描不一致都不把定位标成不可信。
+        成功回桩的路径会先清掉倒车起点并完成桩位重置，这里看到空起点就不再做第二次。
+        """
         snapshot = self._docking_pose_snapshot
         self._docking_pose_snapshot = None
         if snapshot is None or self._pose_navigation_locked():
             return
-        try:
-            if not reverse_slip and self._reverse_localization_consistent(snapshot):
-                logger.info('倒车未确认充电，定位健康且相对运动一致，保留当前 AMCL')
-                return
-            self._navigation_event('docking_localization_restore_before')
-            try:
-                if self._reanchor_after_unconfirmed_dock(snapshot):
-                    return
-            finally:
-                self._navigation_event('docking_localization_restore_after')
-        except Exception:
-            logger.exception('倒车定位校验或重锚异常')
-        reason = 'Reverse docking localization could not be verified after re-anchoring.'
-        self._set_manual_relocalization_required(True, reason)
-        self._mark_pose_untrusted(reason)
-        logger.warning(reason)
+        if self._is_charge_signal_active():
+            logger.info('倒车结束已有充电信号，按充电桩默认位姿重置')
+            self._on_docking_charge_confirmed(self._load_home_pose_from_current_map())
+            return
+        logger.info(
+            '倒车结束没有充电信号，保留当前位姿（reverse_slip=%s）',
+            bool(reverse_slip))
 
     def _reanchor_after_unconfirmed_dock(self, snapshot):
         """没充上电时，用倒车前地图位姿加里程计行程做一次激光收敛。"""
@@ -4146,6 +4298,10 @@ class NavigationServer:
             self._startup_dock_drift_reported = False
             self._mark_pose_trusted(
                 'AMCL re-anchored from confirmed charging dock contact')
+            try:
+                self._save_dock_reference(expected)
+            except Exception:
+                logger.exception('保存激光参照失败，保留已确认的充电与定位结果')
             self._navigation_localization_ready.set()
             logger.info(
                 'Post-dock AMCL re-anchor READY: pose=(%.3f, %.3f, %.3f)',
@@ -4181,7 +4337,10 @@ class NavigationServer:
         with self._amcl_bootstrap_lock:
             if self._amcl_bootstrap_thread is not None and self._amcl_bootstrap_thread.is_alive():
                 return False
-            self._amcl_bootstrap_generation = generation
+            if self._amcl_bootstrap_generation != generation:
+                self._amcl_restart_count = 0
+                self._amcl_startup_odom = None
+                self._amcl_bootstrap_generation = generation
             self._amcl_bootstrap_thread = threading.Thread(
                 target=self._restore_initial_pose_when_ready,
                 args=(generation,),

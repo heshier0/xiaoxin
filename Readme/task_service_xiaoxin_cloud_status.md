@@ -295,3 +295,16 @@ ROBOT_QUEUE_STUCK_SPIN_TIMEOUT
 ROBOT_QUEUE_STUCK_TIMEOUT
 ```
 </details>
+## 2026-12-16 底盘反馈保护
+
+单点、队列、独立返航在创建运动线程前检查双轮反馈，离桩前再次核对。无效任务保留 attempt_id 并直接写入 FAILED 终态。运行中每 100 ms 及收到最终 /cmd_vel 时检查，故障撤销速度授权、发送零速并取消动作。内部停车不会把故障改成人工取消，急停优先。/nav_state 的 motion.foot_state 提供当前双轮快照，历史故障以对应 task_result 为准。
+
+| reason_code | 判定 |
+|---|---|
+| FOOT_STATE_UNAVAILABLE | 未收到 /foot_state |
+| FOOT_STATE_STALE | 接收年龄超过 0.5 秒、源年龄超出 -0.05 到 0.5 秒或时间戳无效 |
+| FOOT_STATE_INCOMPLETE | 未同时收到唯一的 left_wheel 和 right_wheel |
+| WHEEL_DRIVER_ERROR | 任一轮 error_code 非零 |
+| WHEEL_NO_RESPONSE | 最终输出线速度绝对值至少 0.01 m/s 或角速度绝对值至少 0.03 rad/s，间隔不超过 0.5 秒，连续 2 秒双轮转速为零且轮位不变 |
+
+上述阈值是实现默认值。轮速反馈采用消息头时间，当前发布端未填写关节 valid 字段。只对最终输出计时，安全链停车不累计。故障不进入点位数据重试、跳点或自动返航，任务服务使用既有 PROTECTED 分支。用户确认云端保留 taskStatus=3，failureCode、failureReason 携带故障码和中文原因，有点位时附带 taskPointIndex、pointName。云端界面是否展示这些字段取决于服务端。

@@ -6,6 +6,7 @@ import fcntl
 import os
 import signal
 import sys
+import threading
 
 from rclpy.utilities import remove_ros_args
 
@@ -77,12 +78,16 @@ def main():
     try:
         if core is not None:
             core.start()
+            threading.Thread(target=server.task_manager.monitor_idle_navigation_core,
+                             name='IdleNav2Monitor', daemon=True).start()
         server.start(use_thread=False)
     finally:
+        server._shutdown_requested.set()
         if core is not None:
             core.close()
         server._bag_recorder.close()
-        navigation_manager.carto.stop()
+        with server._relocalization_transaction_lock:
+            navigation_manager.carto.stop()
         server.shutdown()
 
 if __name__ == "__main__":

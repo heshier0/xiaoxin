@@ -11,6 +11,28 @@ import time
 logger = logging.getLogger(__name__)
 
 
+def stop_process_group(process, deadline):
+    # launch 已退出也要核对整个组，避免旧控制器与新控制器同时发布。
+    for sig, grace in ((signal.SIGINT, 4.0), (signal.SIGTERM, 1.0), (signal.SIGKILL, 1.0)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            process.poll()
+            return True
+        until = min(deadline, time.monotonic() + grace)
+        while time.monotonic() < until:
+            process.poll()
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        if time.monotonic() >= deadline:
+            break
+    logger.error('无法确认旧进程组已退出，不启动新进程 PID=%s', process.pid)
+    return False
+
+
 class NavigationProcess:
     def __init__(self):
         self._process = None
@@ -33,27 +55,10 @@ class NavigationProcess:
         process = self._process
         if process is None:
             return False
-        # launch 已退出也要核对整个组，避免旧控制器与新控制器同时发布。
-        for sig, grace in ((signal.SIGINT, 4.0), (signal.SIGTERM, 1.0), (signal.SIGKILL, 1.0)):
-            try:
-                os.killpg(process.pid, sig)
-            except ProcessLookupError:
-                process.poll()
-                self._process = None
-                return True
-            until = min(deadline, time.monotonic() + grace)
-            while time.monotonic() < until:
-                process.poll()
-                try:
-                    os.killpg(process.pid, 0)
-                except ProcessLookupError:
-                    self._process = None
-                    return True
-                time.sleep(0.05)
-            if time.monotonic() >= deadline:
-                break
-        logger.error('无法确认旧导航核心进程组已退出，保留停车 PID=%s', process.pid)
-        return False
+        if not stop_process_group(process, deadline):
+            return False
+        self._process = None
+        return True
 
     def restart(self, deadline):
         with self._lock:

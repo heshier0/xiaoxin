@@ -26,6 +26,7 @@ from rclpy.executors import SingleThreadedExecutor
 
 from slam_control.site_paths import default_map_prefix
 
+from robot_server.navigation_process import stop_process_group
 from robot_server.robot_navigator import BasicNavigator, TaskResult
 
 
@@ -99,6 +100,19 @@ class SlamProcessManager:
             self._mode_state = 'LOCALIZATION'
             self._mode_updated_at = time.time()
         return 1
+
+    def restart_localization(self):
+        """只重建当前定位组，不清理其他进程或切换地图。"""
+        with self._mode_lock:
+            if (self._mode_state != 'LOCALIZATION' or not self.current_map_file
+                    or self.carto.mode != 'loc' or self.carto.process is None):
+                return False
+            if not stop_process_group(self.carto.process, time.monotonic() + 7.0):
+                return False
+            self.carto.process = None
+            self.carto._launch('loc', self.current_map_file)
+            self._mode_updated_at = time.time()
+            return True
 
     def switch_localization_config(self, configuration_basename):
         if not self.current_map_file:
@@ -377,6 +391,9 @@ class SimpleCartographerStarter:
             self.stop()
 
         self._cleanup_stale_processes(mode)
+        return self._launch(mode, map_file, configuration_basename)
+
+    def _launch(self, mode, map_file, configuration_basename=None):
 
         cmd = self._build_command(mode, map_file, configuration_basename=configuration_basename)
         logger.info(f"启动: {' '.join(cmd)}")
@@ -385,7 +402,7 @@ class SimpleCartographerStarter:
         self._mapping_failed = threading.Event()
         self.mode = mode
         self.process = subprocess.Popen(
-            cmd, preexec_fn=os.setsid,
+            cmd, start_new_session=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )

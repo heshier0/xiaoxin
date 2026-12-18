@@ -1,10 +1,9 @@
-"""倒车打滑判定，以及充电未确认时的定位重锚范围。
-
-里程计在涨、地图位姿和前方净空几乎不动时，轮子是在空转。
-重锚以倒车开始时的地图位姿为中心，只允许激光在这段里程计位移附近收敛。
-"""
+"""倒车独立激光观测与未确认充电时的定位约束。"""
 
 import math
+
+import numpy as np
+from scipy.spatial import cKDTree
 
 
 REVERSE_SLIP_ODOM_MIN_M = 0.08
@@ -22,34 +21,36 @@ def normalize_angle(angle):
     return math.atan2(math.sin(float(angle)), math.cos(float(angle)))
 
 
-def reverse_motion_stalled(odom_travel, body_progress, elapsed, window):
-    """里程计已走出死区，车体观测仍停在原地，并且持续达到窗口。"""
-    if body_progress is None:
-        return False
-    if not all(math.isfinite(float(value)) for value in (
-            odom_travel, body_progress, elapsed, window)):
-        return False
-    if float(elapsed) < float(window) or float(window) <= 0.0:
-        return False
-    return (
-        float(odom_travel) >= REVERSE_SLIP_ODOM_MIN_M and
-        float(body_progress) < REVERSE_SLIP_BODY_MIN_M)
-
-
-def body_progress(map_start, map_now, laser_start, laser_now):
-    """车体是否真的在动：地图位移，或前方障碍变远（正在后退离开）。"""
-    progress = []
-    if map_start is not None and map_now is not None:
-        progress.append(math.hypot(
-            float(map_now[0]) - float(map_start[0]),
-            float(map_now[1]) - float(map_start[1])))
-    if laser_start is not None and laser_now is not None:
-        opening = float(laser_now) - float(laser_start)
-        if opening > 0.0:
-            progress.append(opening)
-    if not progress or not all(math.isfinite(value) for value in progress):
+def scan_landmarks(scan):
+    """只取车体外稳定量程，保留雷达坐标系，比较同一传感器的两帧。"""
+    r = np.asarray(scan.ranges, dtype=float)
+    angle = scan.angle_min + np.arange(r.size) * scan.angle_increment
+    valid = np.isfinite(r) & (r >= max(.55, scan.range_min)) & (r < min(8., scan.range_max))
+    angle, r = angle[valid], r[valid]
+    if r.size < 100 or not np.isfinite(angle).all():
         return None
-    return max(progress)
+    # 左右侧和前方都要有回波，单面墙无法确定沿墙位置。
+    if any(np.count_nonzero(section) < 15 for section in
+           (angle < -.6, abs(angle) <= .6, angle > .6)):
+        return None
+    return np.column_stack((r * np.cos(angle), r * np.sin(angle)))
+
+
+def scans_coincide(reference, current, *, check_distance):
+    """双向最近邻核对，并拒绝平移后同样吻合的退化观测。"""
+    if reference is None or current is None:
+        return False
+    tree = cKDTree(reference)
+    def overlap(points):
+        return float(np.mean(tree.query(points, distance_upper_bound=.07)[0] < .07))
+    score = overlap(current)
+    if score < .80 or np.mean(cKDTree(current).query(reference)[0] < .07) < .80:
+        return False
+    for dx, dy in ((check_distance, 0.), (-check_distance, 0.),
+                   (0., check_distance), (0., -check_distance)):
+        if overlap(current + (dx, dy)) > score - .10:
+            return False
+    return True
 
 
 def odom_body_motion(odom_start, odom_end):

@@ -12,15 +12,21 @@ from geometry_msgs.msg import PoseStamped, Twist
 from slam_control.motion_safety import forward_scan_is_safe, rotation_scan_is_safe, scan_pose_sweep_is_safe, rotation_sweep_angle, FOOTPRINT_FRONT, FOOTPRINT_HALF_WIDTH
 from robot_server.navigation_errors import PoseUnavailableError
 from robot_server.dock_slip import (
-    REVERSE_SLIP_BODY_MIN_M,
-    body_progress,
-    reverse_motion_stalled,
+    REVERSE_SLIP_ODOM_MIN_M, scans_coincide,
 )
 from robot_server.navigation_log import emit_event, motion_summary, failure_summary
 from slam_control.recent_retrace import relative_pose, retrace_progress, MAX_BACKUP_DISTANCE, BACKUP_SPEED, BACKUP_RESET_DISTANCE
 
 
 logger = logging.getLogger("NavigationTaskManager")
+
+# 仅处理消费节点断报，TF、传感器和定位报错仍由各自的保护流程处理。
+IDLE_NAV2_HEARTBEAT_FAILURES = {
+    'local_costmap_unavailable', 'local_costmap_stale',
+    'global_costmap_unavailable', 'global_costmap_stale',
+    'controller_health_unavailable_or_stale',
+}
+IDLE_NAV2_HEARTBEAT_WINDOW_SEC = 30.0
 
 LEAVE_CHARGER_DISPLAY_SEC = float(os.environ.get("ROBOT_LEAVE_CHARGER_DISPLAY_SEC", "2.0"))
 
@@ -167,6 +173,9 @@ class NavigationTaskManager:
         self.nav_thread = None
         self.active = threading.Event()
         self._cancel_requested = threading.Event()
+        self._wheel_failure = None
+        self._wheel_cancel_pending = False
+        self._wheel_stall = None
         self._lifecycle_lock = threading.RLock()
         self._last_queue_summary = None
         self._last_queue_summary_lock = threading.Lock()
@@ -389,6 +398,9 @@ class NavigationTaskManager:
             self._log_task_id = uuid.uuid4().hex
             self._log_nav2_action_id = None
             self._cancel_requested.clear()
+            self._wheel_failure = None
+            self._wheel_cancel_pending = False
+            self._wheel_stall = None
             self._navigation_failure = None
             self._navigation_core_restart_attempted = False
             self._navigation_core_restarted_at = None
@@ -397,9 +409,6 @@ class NavigationTaskManager:
             self._home_task_deadline = math.inf
             with self._recovery_lock:
                 self._recovery_status = {'level': 0, 'state': 'idle'}
-            release_dock_guard = getattr(self.server, '_release_startup_dock_guard', None)
-            if release_dock_guard is not None:
-                release_dock_guard()
             self.active.set()
             self.server._set_state(self.RobotState.NAVIGATING)
             self._log_event('task_started', request=task_context or {})
@@ -424,11 +433,97 @@ class NavigationTaskManager:
             return None
         return result
 
+    def _wheel_feedback_failure(self, command=None):
+        now = time.monotonic()
+        foot = self.server._foot_state_snapshot(now)
+        if foot['status'] == 'unavailable':
+            return 'FOOT_STATE_UNAVAILABLE', '底盘反馈缺失，未收到 /foot_state'
+        if foot['status'] == 'stale':
+            return 'FOOT_STATE_STALE', (
+                f"底盘反馈超时或时间戳无效，/foot_state 接收年龄 {foot['age_sec']} 秒，"
+                f"源数据年龄 {foot['source_age_sec']} 秒")
+        if foot['status'] != 'fresh':
+            return 'FOOT_STATE_INCOMPLETE', '底盘反馈不完整，/foot_state 必须包含唯一的左轮和右轮'
+        wheels = foot['wheels']
+        for name, wheel in wheels.items():
+            if wheel['error_code']:
+                return 'WHEEL_DRIVER_ERROR', f"底盘 {name} 驱动报错，错误码 {wheel['error_code']}"
+        if command is None:
+            return None
+
+        # 只累计安全链最终非零输出，短脉冲、停车、轮速或轮位变化均打断计时。
+        vx, wz = command
+        if ((abs(vx) < 0.01 and abs(wz) < 0.03) or
+                any(w['speed_rpm'] != 0 for w in wheels.values())):
+            self._wheel_stall = None
+            return None
+        positions = tuple(wheels[name]['position_mm'] for name in ('left_wheel', 'right_wheel'))
+        previous = self._wheel_stall
+        since = now
+        if previous and 0 <= now - previous[1] <= 0.5 and positions == previous[2]:
+            since = previous[0]
+        self._wheel_stall = (since, now, positions)
+        if now - since >= 2.0:
+            return 'WHEEL_NO_RESPONSE', (
+                f'底盘持续 {now - since:.1f} 秒有速度输出但双轮转速为零、轮位未变化，'
+                f'vx={vx:.3f} m/s，wz={wz:.3f} rad/s')
+        return None
+
+    def check_wheel_feedback(self, command=None):
+        # ROS 回调不能等待正在取消的 Nav2 或对桩服务，否则其应答也无法执行。
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return
+        try:
+            if not self.active.is_set() or self._cancel_requested.is_set():
+                return
+            failure = self._wheel_feedback_failure(command)
+            if not failure:
+                return
+            self._wheel_failure = failure
+            self._wheel_cancel_pending = True
+            self._cancel_requested.set()
+            self._velocity_owner = 'idle'
+            self._publish_direct_cmd()
+            threading.Thread(target=self._cancel_wheel_fault, args=(self._log_task_id,),
+                             name='WheelFeedbackStop', daemon=True).start()
+        finally:
+            self._lifecycle_lock.release()
+
+    def _cancel_wheel_fault(self, task_id):
+        with self._lifecycle_lock:
+            if self.active.is_set() and self._log_task_id == task_id and self._wheel_cancel_pending:
+                self._wheel_cancel_pending = False
+                try:
+                    self.cancel()
+                except Exception:
+                    logger.exception('底盘异常停车时取消动作失败')
+
     def _start_task(self, mode, data, task_context=None):
         if not self._claim_task(task_context):
             return False
         self._log_event('task_request', mode=mode, request=data)
+        if mode == 'WAYPOINTS':
+            raw_waypoints = (
+                data.get('waypoints') or data.get('pose') or []
+                if isinstance(data, dict) else data
+            )
+            self._set_last_queue_summary({
+                'total': len(raw_waypoints) if isinstance(raw_waypoints, (list, tuple)) else 0,
+                'completed': [],
+                'failed': [],
+                'skipped': [],
+                'status': 'running',
+            })
         try:
+            failure = self._wheel_feedback_failure()
+            if failure:
+                self._record_departure('REJECTED', '离桩未执行：' + failure[1])
+                self._navigation_failure = failure
+                self._finish_task(self.TaskResult.FAILED, mode, task_context)
+                return True
+            release_dock_guard = getattr(self.server, '_release_startup_dock_guard', None)
+            if release_dock_guard is not None:
+                release_dock_guard()
             self.nav_thread = threading.Thread(
                 target=self.run_go_home_task if mode == 'GO_HOME' else self.run_navigation_task,
                 args=(data, task_context) if mode == 'GO_HOME' else (mode, data, task_context),
@@ -445,7 +540,13 @@ class NavigationTaskManager:
         """各入口共用终态与释放顺序，收尾异常也必须释放本轮占用。"""
         server = self.server
         with self._lifecycle_lock:
-            if self._cancel_requested.is_set():
+            # 内部停车沿用取消通道，但终态必须保留故障；物理急停由结果锁优先保护。
+            if self._wheel_failure:
+                # 工作线程可能先于取消线程退出，释放任务前仍要完成动作取消。
+                self._cancel_wheel_fault(self._log_task_id)
+                result = self.TaskResult.FAILED
+                self._navigation_failure = self._go_home_failure = self._wheel_failure
+            elif self._cancel_requested.is_set():
                 result = self.TaskResult.CANCELED
             try:
                 if mode == 'WAYPOINTS':
@@ -543,6 +644,10 @@ class NavigationTaskManager:
             distance, completion_distance)
         server._leaving_charger_display_until = time.time() + max(
             0.0, LEAVE_CHARGER_DISPLAY_SEC)
+        failure = self._wheel_feedback_failure()
+        if failure:
+            self._record_departure('REJECTED', '离桩未执行：' + failure[1])
+            self._motion_feedback_failure(*failure)
         server._set_state(self.RobotState.LEAVING_CHARGER)
         self._record_departure(
             'RUNNING', f'正在离桩：需里程计确认前移{completion_distance:.3f}m',
@@ -570,18 +675,6 @@ class NavigationTaskManager:
         self.active.set()
         server._set_navigation_phase("nav2")
         nav_result = self.TaskResult.FAILED
-        if mode == 'WAYPOINTS':
-            raw_waypoints = (
-                data.get('waypoints') or data.get('pose') or []
-                if isinstance(data, dict) else data
-            )
-            self._set_last_queue_summary({
-                'total': len(raw_waypoints) if isinstance(raw_waypoints, (list, tuple)) else 0,
-                'completed': [],
-                'failed': [],
-                'skipped': [],
-                'status': 'running',
-            })
         try:
             if self._cancel_requested.is_set():
                 nav_result = self.TaskResult.CANCELED
@@ -1697,7 +1790,7 @@ class NavigationTaskManager:
                for w in foot.get('wheels', {}).values()):
             return None
         if foot['status'] != 'fresh':
-            return (pose, stamp, None, None) if stationary_twist(twist) else None
+            return None
         wheels = foot['wheels']
         vx, vy, wz = twist
         if not stationary_twist(twist) and not (
@@ -1706,11 +1799,12 @@ class NavigationTaskManager:
         positions = tuple(wheels[name]['position_mm'] for name in ('left_wheel', 'right_wheel'))
         return pose, stamp, foot['stamp_ns'], positions
 
-    def _wait_retrace_stop(self, deadline):
+    def _wait_retrace_stop(self, deadline, *, passive=False):
         # 观察窗内要求源时间推进、轮位不变和位姿稳定，重复帧不能累计成停稳。
         anchor = previous = None
         while time.monotonic() < deadline and not self._recovery_canceled():
-            self._publish_direct_cmd()
+            if not passive:
+                self._publish_direct_cmd()
             now = time.monotonic()
             sample = self._stop_sample(now, observe_window=True)
             if sample is None:
@@ -1718,12 +1812,12 @@ class NavigationTaskManager:
             else:
                 pose, stamp, wheel_stamp, positions = sample
                 if (anchor is None or positions != anchor[3] or stamp < previous[1] or
-                        (wheel_stamp is not None and wheel_stamp < previous[2]) or
+                        wheel_stamp < previous[2] or
                         math.hypot(pose[0] - anchor[0][0], pose[1] - anchor[0][1]) > 0.003 or
                         abs(self.server._normalize_angle(pose[2] - anchor[0][2])) > 0.01):
                     anchor, stable_since = sample, now
                 elif (now - stable_since >= 0.3 and stamp - anchor[1] >= 300_000_000 and
-                      (wheel_stamp is None or wheel_stamp - anchor[2] >= 300_000_000)):
+                      wheel_stamp - anchor[2] >= 300_000_000):
                     return True
                 previous = sample
             time.sleep(0.05)
@@ -1931,6 +2025,81 @@ class NavigationTaskManager:
             return False
         self._recovery_event(2, 'backup_completed', f'odom_backward={moved:.3f} target=0.100')
         return True
+
+    def monitor_idle_navigation_core(self):
+        """空闲时仅处理导航核心心跳中断，每次持续故障最多重启一次。"""
+        lost_since = healthy_since = None
+        attempted = False
+        server = self.server
+        while not server._shutdown_requested.wait(1.0):
+            if server._executor_failed.is_set():
+                return
+            try:
+                now = time.monotonic()
+                data = server._nav2_data_monitor.snapshot()
+                if data['ready']:
+                    lost_since = None
+                    if attempted:
+                        if healthy_since is None:
+                            healthy_since = now
+                        elif now - healthy_since >= IDLE_NAV2_HEARTBEAT_WINDOW_SEC:
+                            attempted = False
+                            self._log_event('idle_nav2_heartbeat_restored')
+                    continue
+                healthy_since = None
+                if (attempted or self.active.is_set() or
+                        not server._navigation_localization_ready.is_set() or
+                        data['reason'] not in IDLE_NAV2_HEARTBEAT_FAILURES):
+                    lost_since = None
+                    continue
+                if lost_since is None:
+                    lost_since = now
+                elif now - lost_since >= IDLE_NAV2_HEARTBEAT_WINDOW_SEC:
+                    attempted = self._restart_idle_navigation_core()
+                    lost_since = None
+            except Exception:
+                lost_since = healthy_since = None
+                logger.exception('空闲导航核心监测异常')
+
+    def _idle_restart_allowed(self):
+        server = self.server
+        if (server._shutdown_requested.is_set() or server._executor_failed.is_set()
+                or server._localization_switching.is_set() or server._pose_navigation_locked()
+                or not server._navigation_localization_ready.is_set() or not server._pose_trusted.is_set()
+                or self.active.is_set() or self._recovery_canceled()
+                or server._get_state() not in (self.RobotState.IDLE, self.RobotState.CHARGING)
+                or server._docking_collision_bypass_active or server.docking_client is None
+                or not server.docking_client.can_yield_motion()
+                or not self.navigator.isTaskComplete()):
+            return False
+        motion = server._get_motion_snapshot()
+        return not motion['motion_action_active'] and not motion['cmd_vel_active']
+
+    def _restart_idle_navigation_core(self):
+        """与定位切换、任务认领互斥。只观察停稳，不抢占速度控制。"""
+        server = self.server
+        with server._relocalization_transaction_lock, self._lifecycle_lock:
+            if (not self._idle_restart_allowed()
+                    or not self._wait_retrace_stop(time.monotonic() + 1.0, passive=True)):
+                logger.warning('导航心跳持续中断，未确认空闲停稳，暂缓重启')
+                return False
+            diagnostics = self.health_snapshot()
+            if (diagnostics['nav2_data']['reason'] not in IDLE_NAV2_HEARTBEAT_FAILURES
+                    or not self._idle_restart_allowed()):
+                return False
+            self._log_event('idle_nav2_restart', diagnostics=diagnostics)
+            try:
+                if server.navigation_core.restart(time.monotonic() + 10.0):
+                    self.navigator.forget_stopped_navigation_goals()
+                    logger.info('空闲导航核心已重启，等待新地图、控制器及碰撞监控就绪')
+                else:
+                    logger.error('空闲导航核心重启失败，本次故障不再自动重启')
+            except Exception:
+                logger.exception('空闲导航核心重启异常，本次故障不再自动重启')
+            finally:
+                # 旧进程退出期间的末帧不能替代新进程的健康反馈。
+                self._navigation_core_restarted_at = time.monotonic()
+            return True
 
     def _restart_navigation_core_after_timeout(self, deadline):
         core = getattr(self.server, 'navigation_core', None)
@@ -2253,7 +2422,7 @@ class NavigationTaskManager:
         # 两个入口共用本轮预算；独立返航传入离桩前建立的期限。
         self._home_task_deadline = deadline if deadline is not None else time.monotonic() + DEFAULT_RETURN_HOME_DURATION_SEC
         self._reverse_anchor_taken = False
-        self._reverse_slip_confirmed = False
+        self._reverse_abnormal = False
         self._reverse_slip_watch = None
         self._go_home_failure = None
         self._navigation_failure = None
@@ -2332,7 +2501,8 @@ class NavigationTaskManager:
                             capture()
                         self._reverse_anchor_taken = True
                         self._reverse_slip_watch = None
-                    if self._reverse_slip_detected():
+                    if not server._is_charge_signal_active() and self._reverse_slip_detected():
+                        self._reverse_abnormal = True
                         logger.error(
                             '倒车打滑：里程计继续增加，车体位姿没有跟着移动，停止倒车')
                         if server.docking_client:
@@ -2418,7 +2588,8 @@ class NavigationTaskManager:
                         self._go_home_failure = ('DOCKING_CANCEL_FAILED', 'Docking controller did not stop.')
                 self._stop_direct_cmd()
                 if local_frame_held:
-                    server._end_docking_localization(reverse_slip=self._reverse_slip_confirmed)
+                    server._set_docking_collision_bypass(False, "go_home_stopped")
+                    server._end_docking_localization(reverse_slip=self._reverse_abnormal)
             finally:
                 try:
                     server._set_docking_collision_bypass(False, "go_home_finished")
@@ -3104,6 +3275,8 @@ class NavigationTaskManager:
                             requested_vx=linear_x, requested_wz=angular_z,
                             motion=self._motion_evidence())
         moving = abs(linear_x) > 1e-9 or abs(angular_z) > 1e-9
+        if moving and self._cancel_requested.is_set():
+            return
         if moving:
             self._velocity_owner = velocity_owner
             self._velocity_owner_time = time.monotonic()
@@ -3666,7 +3839,8 @@ class NavigationTaskManager:
             scan = self.server._last_scan
             scan_time = float(getattr(self.server, '_last_scan_monotonic', 0.0))
             generation = int(getattr(self.server, '_scan_generation', 0))
-        if scan is None or generation <= 0 or time.monotonic() - scan_time > 0.5:
+        if (scan is None or generation <= 0 or not 0 <= time.monotonic() - scan_time <= .5
+                or not -.05 <= time.time() - scan.header.stamp.sec - scan.header.stamp.nanosec * 1e-9 <= .5):
             return None
 
         max_x = (
@@ -3720,6 +3894,9 @@ class NavigationTaskManager:
             logger.error('%s failed: insufficient fresh centered laser samples', label)
             return None
         samples.sort()
+        if samples[-1] - samples[0] > .05:
+            logger.warning('%s 桩前测距波动超过 5 厘米，停止本轮倒车', label)
+            return None
         obstacle_distance = samples[len(samples) // 2]
         reverse_distance = (
             obstacle_distance - float(self.server.home_dock_laser_rear_contact_offset))
@@ -3734,134 +3911,101 @@ class NavigationTaskManager:
             label, obstacle_distance, reverse_distance)
         return reverse_distance
 
-    def _laser_dock_amcl_sample(self):
-        snapshot = getattr(self.server, '_amcl_snapshot', None)
-        if not callable(snapshot):
-            return None
-        sample = snapshot()
-        if not isinstance(sample, dict):
-            return None
-        try:
-            x = float(sample['x'])
-            y = float(sample['y'])
-            age = float(sample['age_sec'])
-        except (KeyError, TypeError, ValueError):
-            return None
-        if (
-            not all(math.isfinite(value) for value in (x, y, age)) or
-            age < 0.0 or
-            age > float(self.server.home_dock_laser_amcl_max_age_sec)
-        ):
-            return None
-        return x, y
-
     def _reverse_slip_detected(self):
-        """倒车空转：里程计在走，地图位姿和前方净空都没有跟上。"""
+        """轮式里程推进后比较独立激光帧，避免把跟随里程计漂移的地图位姿算作进展。"""
         odom = self.server._get_latest_odom_pose(max_age=0.5)
-        map_xy = None
-        try:
-            current_x, current_y, _current_yaw = self.navigator.getCurrentPose()
-            map_xy = (float(current_x), float(current_y))
-        except Exception:
-            map_xy = None
-        laser = self._laser_dock_scan_distance()
-        laser_distance = float(laser[0]) if laser else None
+        if odom is None:
+            self._reverse_slip_watch = None
+            return False
         now = time.monotonic()
         watch = self._reverse_slip_watch
-        if watch is None or watch.get('odom') is None or odom is None:
-            self._reverse_slip_watch = {
-                'time': now, 'odom': odom, 'map': map_xy, 'laser': laser_distance}
+        if watch is not None:
+            distance = math.dist(watch[1][:2], odom[:2])
+            if (distance < REVERSE_SLIP_ODOM_MIN_M or
+                    now - watch[0] < self.server.home_dock_laser_stall_window_sec):
+                return False
+        scan = self.server._dock_scan()
+        self._reverse_slip_watch = (now, odom, scan)
+        if watch is None or watch[2] is None or scan is None or scan[0] <= watch[2][0]:
             return False
-        odom_travel = math.hypot(
-            float(odom[0]) - float(watch['odom'][0]),
-            float(odom[1]) - float(watch['odom'][1]))
-        progress = body_progress(watch.get('map'), map_xy, watch.get('laser'), laser_distance)
-        if progress is not None and progress >= REVERSE_SLIP_BODY_MIN_M:
-            self._reverse_slip_watch = {
-                'time': now, 'odom': odom, 'map': map_xy, 'laser': laser_distance}
-            return False
-        self._reverse_slip_confirmed = reverse_motion_stalled(
-            odom_travel, progress, now - float(watch['time']),
-            self.server.home_dock_laser_stall_window_sec)
-        return self._reverse_slip_confirmed
+        return scans_coincide(watch[2][1], scan[1], check_distance=distance)
 
     def _reverse_laser_dock_until_charge(
             self, label, target_yaw, target_pose, reverse_distance):
-        # 测距不作接触判据，但整个倒车过程必须服从本轮返航总预算。
-        reverse_speed = abs(float(self.server.home_dock_laser_reverse_speed))
-        creep_speed = abs(float(self.server.home_dock_laser_contact_creep_speed))
-        reverse_logged = False
-        start_xy = None
-        capture = getattr(self.server, '_capture_reverse_localization_anchor', None)
-        if callable(capture):
-            capture()
+        server = self.server
+        if self._recovery_canceled():
+            self._stop_direct_cmd()
+            return None
+        if server._is_charge_signal_active():
+            self._stop_direct_cmd()
+            return True
+        if time.monotonic() >= self._home_task_deadline:
+            self._stop_direct_cmd()
+            self._go_home_failure = ('RETURN_HOME_TIMEOUT', '返航总期限已到')
+            return False
+        reverse_speed = server.home_dock_laser_reverse_speed
+        creep_speed = server.home_dock_laser_contact_creep_speed
+        margin = server.home_dock_laser_contact_creep_distance
+        limit = min(server.home_dock_laser_max_reverse_distance, reverse_distance + margin)
+        if (not math.isfinite(reverse_distance) or not .05 <= reverse_distance <= limit
+                or not server._capture_reverse_localization_anchor(reverse_distance)):
+            self._stop_direct_cmd()
+            self._go_home_failure = ('DOCKING_LOCALIZATION_FAILED', '倒车起点定位或里程计不可用')
+            return False
         self._reverse_slip_watch = None
+        # 两段速度各自计时，允许一个停滞观测窗的加减速余量。父期限始终有效。
+        budget = (reverse_distance / reverse_speed + (limit - reverse_distance) / creep_speed
+                  + server.home_dock_laser_stall_window_sec)
+        started = time.monotonic()
+        previous = None
+        traveled = 0.
+        logger.info('%s 倒车预计 %.3fm，行程上限 %.3fm，时间上限 %.2fs',
+                    label, reverse_distance, limit, budget)
         try:
             while True:
                 if self._recovery_canceled():
                     return None
-                if self.server._is_charge_signal_active():
-                    self._stop_direct_cmd()
-                    logger.info('%s charge contact received; stopping', label)
+                if server._is_charge_signal_active():
                     return True
-                if time.monotonic() >= self._home_task_deadline:
-                    self._go_home_failure = ('RETURN_HOME_TIMEOUT', 'Return-home budget expired during laser docking.')
+                now = time.monotonic()
+                if now >= self._home_task_deadline:
+                    self._reverse_abnormal = True
+                    self._go_home_failure = ('RETURN_HOME_TIMEOUT', '返航总期限已到')
                     return False
-
-                current = self.server._get_latest_odom_pose()
-                lateral = 0.0
-                yaw_error = 0.0
-                traveled = None
-                if current is not None and len(current) >= 3:
-                    if start_xy is None:
-                        start_xy = (float(current[0]), float(current[1]))
-                    traveled = self.server._distance_xy(
-                        start_xy[0], start_xy[1],
-                        float(current[0]), float(current[1]))
-                    _, lateral, _ = self._home_dock_frame_error(
-                        current[0], current[1], current[2], target_pose)
-                    yaw_error = self.server._normalize_angle(
-                        float(target_yaw) - float(current[2]))
-                if not reverse_logged:
-                    if current is not None and len(current) >= 3:
-                        logger.info(
-                            '%s reverse started after yaw acceptance; lateral %.3f m',
-                            label, lateral)
-                    else:
-                        logger.info(
-                            '%s reverse started after yaw acceptance; '
-                            'odometry unavailable',
-                            label)
-                    if reverse_distance is None:
-                        logger.info(
-                            '%s measured reverse distance unavailable; '
-                            'continuing until charge',
-                            label)
-                    else:
-                        logger.info(
-                            '%s measured reverse distance %.3f m is not a stop limit',
-                            label, float(reverse_distance))
-                    reverse_logged = True
-                speed = reverse_speed
-                if (
-                    reverse_distance is not None and
-                    traveled is not None and
-                    traveled >= float(reverse_distance)
-                ):
-                    speed = creep_speed
-                angular = (
-                    float(self.server.home_dock_laser_yaw_hold_gain) * yaw_error -
-                    float(self.server.home_dock_laser_lateral_hold_gain) * lateral)
-                angular_limit = abs(float(self.server.home_dock_laser_angular_max))
-                angular = max(-angular_limit, min(angular_limit, angular))
-                self._publish_direct_cmd(-speed, angular)
-                if self._reverse_slip_detected():
-                    logger.error(
-                        '%s 倒车打滑：里程计继续增加，车体位姿没有跟着移动', label)
+                current = server._get_latest_odom_pose(max_age=0.35)
+                if current is None or not all(math.isfinite(v) for v in current):
+                    self._go_home_failure = ('DOCKING_LOCALIZATION_FAILED', '倒车里程计缺失或过期')
+                    self._reverse_abnormal = True
                     return False
+                if previous is not None:
+                    traveled += math.dist(previous[:2], current[:2])
+                previous = current
+                if traveled >= limit or now - started >= budget or self._reverse_slip_detected():
+                    reason = ('行程上限' if traveled >= limit else
+                              '时间上限' if now - started >= budget else '激光检测到打滑')
+                    self._reverse_abnormal = True
+                    logger.warning('%s %s，停车等待充电信号，行程 %.3fm，耗时 %.2fs',
+                                   label, reason, traveled, now - started)
+                    break
+                _, lateral, _ = self._home_dock_frame_error(*current, target_pose)
+                yaw_error = server._normalize_angle(target_yaw - current[2])
+                angular = (server.home_dock_laser_yaw_hold_gain * yaw_error -
+                           server.home_dock_laser_lateral_hold_gain * lateral)
+                bound = server.home_dock_laser_angular_max
+                speed = creep_speed if traveled >= reverse_distance else reverse_speed
+                self._publish_direct_cmd(-speed, max(-bound, min(bound, angular)))
                 time.sleep(0.05)
         finally:
             self._stop_direct_cmd()
+        until = min(self._home_task_deadline, time.monotonic() + server.home_dock_laser_charge_confirm_sec)
+        while time.monotonic() < until:
+            if self._recovery_canceled():
+                return None
+            if server._is_charge_signal_active():
+                return True
+            time.sleep(0.05)
+        self._go_home_failure = ('DOCK_LASER_FALLBACK_FAILED', f'{reason}，停车后仍未确认充电')
+        return False
 
     def _run_laser_dock_fallback(self, map_pose):
         label = 'Laser dock fallback'
@@ -3869,10 +4013,8 @@ class NavigationTaskManager:
             return 'canceled' if self._recovery_canceled() else 'failed'
         reverse_distance = self._measure_laser_dock_reverse_distance(label)
         if reverse_distance is None:
-            logger.warning(
-                '%s measured reverse distance unavailable; '
-                'continuing to yaw turn and reverse until charge',
-                label)
+            self._go_home_failure = ('DOCK_LASER_FALLBACK_FAILED', '未取得有效倒车距离，禁止盲退')
+            return 'canceled' if self._recovery_canceled() else 'failed'
         back_yaw = self._home_back_in_yaw(float(map_pose.get('theta', 0.0)))
         if self._recovery_canceled():
             return 'canceled'

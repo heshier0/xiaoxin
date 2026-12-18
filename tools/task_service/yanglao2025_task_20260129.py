@@ -1282,7 +1282,9 @@ def _wait_navigation_health(cancel_event, max_wait_time, point=None):
         if previous.get('reason_code') == 'EMERGENCY_STOP':
             return 'EMERGENCY_STOP'
         if point is not None:
-            if (previous.get('task_id') is not None and
+            # 拒收时仍会返回上一轮的终态，只有正在执行的其他任务才算接管。
+            if (state.get('nav_task_active') is True and previous.get('status') == 'RUNNING' and
+                    previous.get('task_id') is not None and
                     str(previous['task_id']) != str(point.get('task_id'))):
                 return 'TASK_OWNERSHIP_CHANGED'
             if return_home_requested.is_set():
@@ -1506,14 +1508,14 @@ def execute_navigation_point(nav_data, cancel_event):
                     'reason': f'Point navigation failed after {attempt} attempts; last failure: {last_reason_code}.',
                     'last_reason_code': last_reason_code,
                     'attempt_count': attempt}
-        logger.warning('点位 %s 等待导航数据恢复，暂不跳点：%s',
-                       payload.get('task_point_name'), result.get('reason_code'))
+        logger.warning('点位 %s 等待导航数据恢复，暂不跳点：%s，详情=%s',
+                       payload.get('task_point_name'), result.get('reason_code'), result.get('reason'))
         failure = _wait_navigation_health(cancel_event, 60, point=payload)
         if failure:
             status = 'FAILED'
-            if failure in {'TASK_CANCELED', 'TASK_OWNERSHIP_CHANGED'}:
+            if failure == 'TASK_CANCELED':
                 status = 'CANCELED'
-            elif failure == 'EMERGENCY_STOP':
+            elif failure in {'EMERGENCY_STOP', 'TASK_OWNERSHIP_CHANGED'}:
                 status = 'INTERRUPTED'
             reason = {
                 'POINT_HEALTH_TIMEOUT': '等待停稳及导航健康恢复超过60秒',
