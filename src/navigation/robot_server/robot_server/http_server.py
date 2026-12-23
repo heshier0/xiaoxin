@@ -80,7 +80,7 @@ logging.basicConfig(
     force=True
 )
 logger = logging.getLogger("NavigationServer")
-NAVIGATION_BUILD_ID = "xiaoxin-nav-20261217-dock-recovery-r23"
+NAVIGATION_BUILD_ID = "xiaoxin-nav-20261221-dock-reanchor-r24"
 logger.propagate = True # 确保日志向上层传播
 
 
@@ -469,23 +469,28 @@ class DockingClient:
     def _call(client, timeout):
         deadline = time.monotonic() + max(0.0, timeout)
         if timeout <= 0 or not client.wait_for_service(timeout_sec=min(2.0, timeout)):
-            return False
+            return None
         if time.monotonic() >= deadline:
-            return False
+            return None
         future = client.call_async(Trigger.Request())
         while not future.done() and time.monotonic() < deadline:
             time.sleep(0.02)
         result = future.result() if future.done() else None
-        return bool(result and result.success)
+        return result if result and result.success else None
 
     def start_docking(self, timeout=10.0):
-        return self._call(self.start_client, timeout)
+        return bool(self._call(self.start_client, timeout))
 
     def cancel_docking(self, timeout=3.0):
-        return self._call(self.cancel_client, timeout)
+        return bool(self._call(self.cancel_client, timeout))
+
+    def finish_reverse(self):
+        """同一次停车应答同时确认控制器已退出、末次倒车是否走完。"""
+        result = self._call(self.cancel_client, 3.0)
+        return bool(result), bool(result and result.message == 'REVERSE_COMPLETED')
 
     def leave_charger(self, timeout=10.0):
-        return self._call(self.leave_client, timeout)
+        return bool(self._call(self.leave_client, timeout))
 
 def _env_float(name, default):
     try:
@@ -4112,6 +4117,9 @@ class NavigationServer:
             return False
         with self._charge_signal_lock:
             self._dock_departure_pending = True
+        self._startup_dock_prior = expected
+        self._startup_dock_guard_active = True
+        self._startup_dock_drift_reported = False
         self._navigation_localization_ready.set()
         logger.info('近桩激光与静止定位验证通过，充电仍未确认，定位=%s', stable)
         return True
@@ -4143,24 +4151,25 @@ class NavigationServer:
                 and abs(self._normalize_angle(myaw - oyaw)) <= self.amcl_stable_yaw_rad
                 and self._amcl_runtime_health(require_converged=False, refresh_stale=True)[0])
 
-    def _end_docking_localization(self, reverse_slip=False):
-        """倒车收尾只按充电信号决定定位。
-
-        已有充电接触时用充电桩默认位姿重置。没有充电信号时保留当前位姿，
-        行程上限或里程计与扫描不一致都不把定位标成不可信。
-        成功回桩的路径会先清掉倒车起点并完成桩位重置，这里看到空起点就不再做第二次。
-        """
+    def _end_docking_localization(self, reverse_completed=False):
+        """真实接触沿用充电重定位。无接触时仅在末端倒车完成后验证桩位。"""
         snapshot = self._docking_pose_snapshot
         self._docking_pose_snapshot = None
         if snapshot is None or self._pose_navigation_locked():
             return
         if self._is_charge_signal_active():
-            logger.info('倒车结束已有充电信号，按充电桩默认位姿重置')
             self._on_docking_charge_confirmed(self._load_home_pose_from_current_map())
             return
-        logger.info(
-            '倒车结束没有充电信号，保留当前位姿（reverse_slip=%s）',
-            bool(reverse_slip))
+        if not reverse_completed:
+            logger.info('倒车未完成，保留当前位姿')
+            return
+        try:
+            if self._recover_near_dock(snapshot):
+                return
+        except Exception:
+            logger.exception('倒车完成后桩位校验异常')
+        self._navigation_localization_ready.clear()
+        self._mark_pose_untrusted('倒车完成但未确认充电，桩位重定位未通过校验')
 
     def _reanchor_after_unconfirmed_dock(self, snapshot):
         """没充上电时，用倒车前地图位姿加里程计行程做一次激光收敛。"""

@@ -535,9 +535,10 @@ class AutoDockingNode(Node):
 
     def _cancel_cb(self, _request, response):
         self._stop()
+        completed = self.state == DockingState.FAILED and self.reverse_completed
         self._transition(DockingState.IDLE)
         response.success = True
-        response.message = 'Docking canceled'
+        response.message = 'REVERSE_COMPLETED' if completed else 'Docking canceled'
         return response
 
     def _leave_cb(self, _request, response):
@@ -554,6 +555,10 @@ class AutoDockingNode(Node):
         if self.state != new_state:
             self.get_logger().info(
                 'Docking state: %s -> %s' % (self.state.value, new_state.value))
+        # 仅末次爬行达到行程上限才算倒车完成，前移重试或里程计中断均不算。
+        self.reverse_completed = (
+            new_state == DockingState.FAILED and self.state == DockingState.CONTACT_CREEP
+            and self.reverse_travel >= self.reverse_limit_m)
         self.state = new_state
         self.state_started = time.monotonic()
         self.aligned_since = None

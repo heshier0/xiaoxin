@@ -2422,7 +2422,7 @@ class NavigationTaskManager:
         # 两个入口共用本轮预算；独立返航传入离桩前建立的期限。
         self._home_task_deadline = deadline if deadline is not None else time.monotonic() + DEFAULT_RETURN_HOME_DURATION_SEC
         self._reverse_anchor_taken = False
-        self._reverse_abnormal = False
+        self._reverse_completed = False
         self._reverse_slip_watch = None
         self._go_home_failure = None
         self._navigation_failure = None
@@ -2502,7 +2502,6 @@ class NavigationTaskManager:
                         self._reverse_anchor_taken = True
                         self._reverse_slip_watch = None
                     if not server._is_charge_signal_active() and self._reverse_slip_detected():
-                        self._reverse_abnormal = True
                         logger.error(
                             '倒车打滑：里程计继续增加，车体位姿没有跟着移动，停止倒车')
                         if server.docking_client:
@@ -2543,6 +2542,11 @@ class NavigationTaskManager:
                     stale_charging_logged = True
                 if docking_status == "FAILED" and docking_started:
                     logger.error("Docking failed after go-home pose alignment.")
+                    if last_docking_status in {"BACK_IN_CONTACT", "CONTACT_CREEP"}:
+                        docking_controller_stopped, self._reverse_completed = server.docking_client.finish_reverse()
+                        if not docking_controller_stopped:
+                            self._go_home_failure = ('DOCKING_CANCEL_FAILED', '倒车结束未确认控制器停车')
+                            return self.TaskResult.FAILED
                     if last_docking_status == "SEARCH_ARUCO":
                         if laser_fallback_enabled:
                             if not server.docking_client.cancel_docking():
@@ -2589,7 +2593,8 @@ class NavigationTaskManager:
                 self._stop_direct_cmd()
                 if local_frame_held:
                     server._set_docking_collision_bypass(False, "go_home_stopped")
-                    server._end_docking_localization(reverse_slip=self._reverse_abnormal)
+                    server._end_docking_localization(
+                        reverse_completed=self._reverse_completed and not self._recovery_canceled())
             finally:
                 try:
                     server._set_docking_collision_bypass(False, "go_home_finished")
@@ -3969,13 +3974,11 @@ class NavigationTaskManager:
                     return True
                 now = time.monotonic()
                 if now >= self._home_task_deadline:
-                    self._reverse_abnormal = True
                     self._go_home_failure = ('RETURN_HOME_TIMEOUT', '返航总期限已到')
                     return False
                 current = server._get_latest_odom_pose(max_age=0.35)
                 if current is None or not all(math.isfinite(v) for v in current):
                     self._go_home_failure = ('DOCKING_LOCALIZATION_FAILED', '倒车里程计缺失或过期')
-                    self._reverse_abnormal = True
                     return False
                 if previous is not None:
                     traveled += math.dist(previous[:2], current[:2])
@@ -3983,7 +3986,6 @@ class NavigationTaskManager:
                 if traveled >= limit or now - started >= budget or self._reverse_slip_detected():
                     reason = ('行程上限' if traveled >= limit else
                               '时间上限' if now - started >= budget else '激光检测到打滑')
-                    self._reverse_abnormal = True
                     logger.warning('%s %s，停车等待充电信号，行程 %.3fm，耗时 %.2fs',
                                    label, reason, traveled, now - started)
                     break
@@ -4004,6 +4006,7 @@ class NavigationTaskManager:
             if server._is_charge_signal_active():
                 return True
             time.sleep(0.05)
+        self._reverse_completed = traveled >= limit
         self._go_home_failure = ('DOCK_LASER_FALLBACK_FAILED', f'{reason}，停车后仍未确认充电')
         return False
 
